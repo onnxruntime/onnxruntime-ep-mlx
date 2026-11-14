@@ -840,6 +840,212 @@ def test_matmul_integer_bad_zero_point_replay_trace(tmp_path, k):
     assert [path["cache"] for path in paths] == ["MISS", "HIT", "HIT", "HIT"], paths
 
 
+@pytest.mark.parametrize("first_large", [False, True])
+def test_matmul_integer_decode_workspace_is_bounded(first_large):
+    k = 257
+    model, _ = _matmul_integer_decode_model(k, "none", np.uint8, np.uint8)
+    session = _large_integer_session(model)
+    feeds = {
+        "input_ids": np.array([[2]], np.int64),
+        "pk": np.zeros((1, 1, 16, 64), np.float32),
+        "pv": np.zeros((1, 1, 16, 64), np.float32),
+        "lengths": np.array([0], np.int32),
+        "total": np.array([1], np.int32),
+    }
+    small, large = (1, 3), (2048, 4097)
+    shapes = [large, small, small] if first_large else [small, small, large, small]
+    for rows, columns in shapes:
+        feeds["A"] = np.ones((rows, k), np.uint8)
+        feeds["B"] = np.ones((k, columns), np.uint8)
+        result = session.run(None, feeds)[-1]
+        assert result.shape == (rows, columns)
+        np.testing.assert_array_equal(result, np.full((rows, columns), k, np.int32))
+
+
+@pytest.mark.parametrize("first_large", [False, True])
+def test_matmul_integer_decode_workspace_guard_trace(tmp_path, first_large):
+    trace = tmp_path / "bounded_mmi_decode_trace.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_matmul_integer_decode_workspace_is_bounded[{first_large}]",
+         "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=180, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace),
+             "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0"},
+    )
+    paths = [event["args"] for event in json.loads(trace.read_text())
+             if event.get("cat") == "ep.path"
+             and "integer_aux" in event.get("args", {}).get("node_names", "")]
+    expected = ["eager", "decode", "decode"] if first_large else [
+        "decode", "decode", "eager", "decode",
+    ]
+    assert [path["path"] for path in paths] == expected, paths
+    assert paths[-1]["cache"] == "HIT", paths
+
+
+@pytest.mark.parametrize("constant_weight", [False, True])
+def test_matmul_integer_decode_chained_projections(constant_weight):
+    k = 512
+    data, _ = _matmul_integer_decode_model(k, "none", np.uint8, np.uint8)
+    model = onnx.load_from_string(data)
+    a = next(value for value in model.graph.input if value.name == "A")
+    a.name = "values"
+    a.type.tensor_type.elem_type = TensorProto.FLOAT
+    del model.graph.node[-2:]
+    del model.graph.output[-1]
+    if constant_weight:
+        b = next(value for value in model.graph.input if value.name == "B")
+        model.graph.input.remove(b)
+    model.graph.initializer.append(numpy_helper.from_array(np.array(0.001, np.float32), "gain"))
+    source = "values"
+    for index in range(3):
+        weight = f"B_{index}" if constant_weight else "B"
+        if constant_weight:
+            model.graph.initializer.append(numpy_helper.from_array(
+                np.full((k, k), index + 1, np.uint8), weight,
+            ))
+        model.graph.node.extend([
+            helper.make_node(
+                "DynamicQuantizeLinear", [source],
+                [f"quantized_{index}", f"scale_{index}", f"zero_{index}"],
+            ),
+            helper.make_node(
+                "MatMulInteger", [f"quantized_{index}", weight, f"zero_{index}"],
+                [f"integer_{index}"], name=f"integer_chained_{index}",
+            ),
+            helper.make_node("Cast", [f"integer_{index}"], [f"float_{index}"],
+                             to=TensorProto.FLOAT),
+            helper.make_node("Mul", [f"float_{index}", f"scale_{index}"], [f"scaled_{index}"]),
+            helper.make_node("Mul", [f"scaled_{index}", "gain"], [f"delta_{index}"]),
+            helper.make_node("Add", [source, f"delta_{index}"], [f"result_{index}"]),
+        ])
+        model.graph.output.append(helper.make_tensor_value_info(
+            f"result_{index}", TensorProto.FLOAT, ["rows", k],
+        ))
+        source = f"result_{index}"
+    data = model.SerializeToString()
+    session = _large_integer_session(data)
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    cpu = ort.InferenceSession(data, options, providers=["CPUExecutionProvider"])
+    rng = np.random.default_rng(42)
+    feeds = {
+        "input_ids": np.array([[2]], np.int64),
+        "pk": np.zeros((1, 1, 16, 64), np.float32),
+        "pv": np.zeros((1, 1, 16, 64), np.float32),
+        "lengths": np.array([0], np.int32),
+        "total": np.array([1], np.int32),
+    }
+    for rows in [1, 2, 1]:
+        feeds["values"] = rng.normal(size=(rows, k)).astype(np.float32)
+        if not constant_weight:
+            feeds["B"] = rng.integers(0, 256, (k, k), dtype=np.uint8)
+        actual = session.run(None, feeds)
+        expected = cpu.run(None, feeds)
+        for result, reference in zip(actual, expected):
+            np.testing.assert_allclose(result, reference, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("constant_weight", [False, True])
+def test_matmul_integer_decode_chained_projections_trace(tmp_path, constant_weight):
+    trace = tmp_path / "chained_integer_decode_trace.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_matmul_integer_decode_chained_projections[{constant_weight}]",
+         "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace),
+             "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0"},
+    )
+    paths = [event["args"] for event in json.loads(trace.read_text())
+             if event.get("cat") == "ep.path"
+             and "integer_chained_0" in event.get("args", {}).get("node_names", "")]
+    assert [path["path"] for path in paths] == ["decode"] * 3, paths
+    assert [path["cache"] for path in paths] == ["MISS", "HIT", "HIT"], paths
+
+
+def test_matmul_integer_decode_quantized_qkv():
+    k = 512
+    data, _ = _matmul_integer_decode_model(k, "none", np.uint8, np.uint8)
+    model = onnx.load_from_string(data)
+    a = next(value for value in model.graph.input if value.name == "A")
+    model.graph.input.remove(a)
+    b = next(value for value in model.graph.input if value.name == "B")
+    model.graph.input.remove(b)
+    attention = model.graph.node[1]
+    del model.graph.node[:]
+    del model.graph.output[-1]
+    del model.graph.initializer[:]
+    rng = np.random.default_rng(59)
+    model.graph.initializer.extend([
+        numpy_helper.from_array(rng.normal(size=(5, k)).astype(np.float32), "embedding"),
+        numpy_helper.from_array(np.array(0.001, np.float32), "gain"),
+        numpy_helper.from_array(np.array([-1, k], np.int64), "flat_shape"),
+        numpy_helper.from_array(np.array([1, 1, 64], np.int64), "qkv_shape"),
+    ])
+    model.graph.node.extend([
+        helper.make_node("Gather", ["embedding", "input_ids"], ["tokens"], axis=0),
+        helper.make_node("Reshape", ["tokens", "flat_shape"], ["values"]),
+    ])
+    for index in range(3):
+        weight = f"B_{index}"
+        model.graph.initializer.append(numpy_helper.from_array(
+            rng.integers(0, 256, (k, 64), dtype=np.uint8), weight,
+        ))
+        model.graph.node.extend([
+            helper.make_node(
+                "DynamicQuantizeLinear", ["values"],
+                [f"quantized_{index}", f"scale_{index}", f"zero_{index}"],
+            ),
+            helper.make_node(
+                "MatMulInteger", [f"quantized_{index}", weight, f"zero_{index}"],
+                [f"integer_{index}"], name=f"integer_qkv_{index}",
+            ),
+            helper.make_node("Cast", [f"integer_{index}"], [f"float_{index}"],
+                             to=TensorProto.FLOAT),
+            helper.make_node("Mul", [f"scale_{index}", "gain"], [f"combined_{index}"]),
+            helper.make_node("Mul", [f"float_{index}", f"combined_{index}"], [f"matrix_{index}"]),
+            helper.make_node("Reshape", [f"matrix_{index}", "qkv_shape"], [f"qkv_{index}"]),
+        ])
+        attention.input[index] = f"qkv_{index}"
+    model.graph.node.append(attention)
+    data = model.SerializeToString()
+    session = _large_integer_session(data)
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    cpu = ort.InferenceSession(data, options, providers=["CPUExecutionProvider"])
+    feeds = {
+        "input_ids": np.array([[2]], np.int64),
+        "pk": np.zeros((1, 1, 16, 64), np.float32),
+        "pv": np.zeros((1, 1, 16, 64), np.float32),
+        "lengths": np.array([0], np.int32),
+        "total": np.array([1], np.int32),
+    }
+    for step in range(3):
+        feeds["input_ids"] = np.array([[step + 1]], np.int64)
+        feeds["lengths"] = np.array([step], np.int32)
+        feeds["total"] = np.array([step + 1], np.int32)
+        for result, reference in zip(session.run(None, feeds), cpu.run(None, feeds)):
+            np.testing.assert_allclose(result, reference, rtol=1e-5, atol=1e-5)
+
+
+def test_matmul_integer_decode_quantized_qkv_trace(tmp_path):
+    trace = tmp_path / "quantized_qkv_decode_trace.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_matmul_integer_decode_quantized_qkv",
+         "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace),
+             "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0"},
+    )
+    paths = [event["args"] for event in json.loads(trace.read_text())
+             if event.get("cat") == "ep.path"
+             and "integer_qkv_0" in event.get("args", {}).get("node_names", "")]
+    assert [path["path"] for path in paths] == ["decode"] * 3, paths
+    assert [path["cache"] for path in paths] == ["MISS", "HIT", "HIT"], paths
+
+
 @pytest.mark.parametrize("k", [16, 513])
 def test_matmul_integer_rejects_bad_intermediate_zero_point(k):
     model = onnx.load_from_string(_large_matmul_integer_model(

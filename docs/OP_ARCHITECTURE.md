@@ -980,10 +980,10 @@ Known scalar and statically matched per-axis zero-point shapes use
 shape-polymorphic batched chunks in compiled decode, padding a partial final
 chunk with zero. Dynamic per-axis or unknown-rank zero points use shape-keyed
 capture with per-invocation validation; internally produced dynamic geometry
-falls back to eager execution. These forms can fragment a decoder. Outside
-shapeless decode, each batched partial tensor is limited to 64 MiB before
-reverting to sequential chunks, and the constant-weight Metal path caches an
-additional transposed weight.
+falls back to eager execution. These forms can fragment a decoder. Each batched
+partial tensor is limited to 64 MiB; oversized compiled decode replays fall
+back to sequential chunks. The constant-weight Metal path caches an additional
+transposed weight.
 Isolated matmuls may be slower than CPU even when keeping a decoder on MLX is
 faster.
 `ONNXRUNTIME_EP_MLX_NO_LARGE_MATMUL_INTEGER=1` disables the new K >256 claims;

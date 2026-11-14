@@ -819,10 +819,6 @@ pub fn try_compiled(
     let mut input = VectorArray::new();
     {
         let dyn_inputs = slot.get(unsafe { &*plan_ptr }).dyn_inputs.clone();
-        let has_gqa = unsafe { &*plan_ptr }
-            .nodes
-            .iter()
-            .any(|n| n.op_type == "GroupQueryAttention");
         let stable_cross_indices = if unsafe { &*plan_ptr }.stable_cross_cache_enabled {
             unsafe { &*plan_ptr }.stable_cross_ctx_indices.clone()
         } else {
@@ -831,6 +827,9 @@ pub fn try_compiled(
         for di in &dyn_inputs {
             let value = read_ctx_input_value(api, kctx, di.ctx_index)?;
             if let Some(array) = crate::device::array(unsafe { &*api }, value)? {
+                if cfg.shape_mode == ShapeMode::Shapeless && array.shape().contains(&0) {
+                    return Ok(false);
+                }
                 input.append(array.as_raw());
                 arena.push(array);
                 continue;
@@ -850,7 +849,7 @@ pub fn try_compiled(
             }
             // Empty boundaries can become read-only K/V through intermediate elementwise ops.
             // Never replay the decoder trace's total-S append or delta writeback for that call.
-            if has_gqa && shape.contains(&0) {
+            if cfg.shape_mode == ShapeMode::Shapeless && shape.contains(&0) {
                 return Ok(false);
             }
             let ishape: Vec<i32> = shape
@@ -998,10 +997,29 @@ pub fn try_compiled(
     } else {
         None
     };
-    let ext_len = slot.get(unsafe { &*plan_ptr }).ext_outputs.len();
-    if outs.size() != ext_len {
+    let compiled = slot.get(unsafe { &*plan_ptr });
+    let ext_len = compiled.ext_outputs.len();
+    let guard_count = compiled.workspace_guards;
+    if outs.size() != ext_len + guard_count {
         return Err("MLX compiled closure returned an unexpected output count".into());
     }
+    for i in 0..guard_count {
+        if !crate::ops::quant::matmul_integer_partial_fits(&outs.get(ext_len + i).shape()) {
+            log::debug!("MatMulInteger: compiled workspace exceeds the limit; using eager");
+            return Ok(false);
+        }
+    }
+    let outs = if guard_count == 0 {
+        outs
+    } else {
+        let mut values = VectorArray::new();
+        for i in 0..ext_len {
+            values.append(outs.get(i).as_raw());
+        }
+        // Do not keep guard-only partials alive across evaluation and copy-out.
+        drop(outs);
+        values
+    };
     let mut device_outputs = !borrowed_inputs && ext_len > 0;
     if device_outputs {
         for i in 0..ext_len {
@@ -1396,7 +1414,7 @@ fn trace_body(
         }
     }
 
-    let (res_raw, arena, kv_present) = {
+    let (res_raw, arena, kv_present, workspace_guards) = {
         let plan = unsafe { &mut *plan_ptr };
         let native_attention_decode = plan.native_attention_decode;
         let mut tc = TranslationContext::new(plan, api, kctx, stream);
@@ -1443,8 +1461,9 @@ fn trace_body(
 
         let res = tc.run_trace(&ext_outputs, cfg.contiguous_outputs)?;
         let kv_present = tc.take_compiled_kv_present();
+        let workspace_guards = tc.compiled_workspace_guard_count();
         let arena = tc.take_arena();
-        (res.into_raw(), arena, kv_present)
+        (res.into_raw(), arena, kv_present, workspace_guards)
         // `tc` dropped here (its arena already taken) — releases the plan borrow.
     };
 
@@ -1454,6 +1473,7 @@ fn trace_body(
     unsafe {
         let c = slot.get_mut(&mut *plan_ptr);
         c.trace_transient.extend(arena);
+        c.workspace_guards = workspace_guards;
         if cfg.delta_copyout {
             c.kv_present_names = kv_present;
         }

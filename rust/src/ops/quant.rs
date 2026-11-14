@@ -2008,6 +2008,9 @@ fn matmul_integer_large_batched(
         mlx::mlx_unflatten(res, b, 0, chunks.as_ptr(), chunks.len(), stream)
     })?;
     let partial = ctx.matmul(a, b)?;
+    if ctx.shapeless_compile() {
+        ctx.guard_compiled_workspace(partial);
+    }
     let partial = ctx.astype(partial, mlx::mlx_dtype__MLX_INT32)?;
     let result =
         ctx.emit(|res, stream| unsafe { mlx::mlx_sum_axis(res, partial, 0, false, stream) })?;
@@ -2015,13 +2018,20 @@ fn matmul_integer_large_batched(
     Ok(result)
 }
 
-fn matmul_integer_batched_fits(m: i32, k: i32, n: i32) -> bool {
+pub(crate) fn matmul_integer_partial_fits(shape: &[i64]) -> bool {
     const MAX_BATCHED_PARTIAL_ELEMENTS: i64 = 64 * 1024 * 1024 / 4;
+    shape.len() == 3
+        && shape
+            .iter()
+            .try_fold(1i64, |size, &dim| {
+                (dim > 0).then(|| size.checked_mul(dim)).flatten()
+            })
+            .is_some_and(|size| size <= MAX_BATCHED_PARTIAL_ELEMENTS)
+}
+
+fn matmul_integer_batched_fits(m: i32, k: i32, n: i32) -> bool {
     let chunks = (k + MAX_EXACT_ACCUM as i32 - 1) / MAX_EXACT_ACCUM as i32;
-    i64::from(m)
-        .checked_mul(i64::from(n))
-        .and_then(|size| size.checked_mul(i64::from(chunks)))
-        .is_some_and(|size| size <= MAX_BATCHED_PARTIAL_ELEMENTS)
+    matmul_integer_partial_fits(&[i64::from(chunks), i64::from(m), i64::from(n)])
 }
 
 fn matmul_integer_large_composed(
@@ -2064,6 +2074,11 @@ fn matmul_integer_large(
     let (az, az_mode) = matmul_integer_zero(ctx, node, 2, ctx.dtype_of(a), m)?;
     let (bz, bz_mode) = matmul_integer_zero(ctx, node, 3, ctx.dtype_of(b), n)?;
     if total == 0 {
+        if ctx.shapeless_compile() {
+            return Err(
+                "MatMulInteger: empty intermediate geometry requires eager execution".into(),
+            );
+        }
         return ctx.zeros(&[m, n], mlx::mlx_dtype__MLX_INT32);
     }
     let inputs = [a, b, az, bz];
