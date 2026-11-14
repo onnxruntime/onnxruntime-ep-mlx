@@ -58,7 +58,7 @@ regions have an acyclic dependency graph.
 
 ### 1.5 Fallback
 
-Unclaimed nodes run on ORT CPU. This includes both genuinely unsupported ops and forms that are deliberately excluded from the translator, such as asymmetric `GatherBlockQuantized` with `zero_points`.
+Unclaimed nodes run on ORT CPU. This includes both genuinely unsupported ops and forms that are deliberately excluded from the translator, such as `GatherBlockQuantized` with a non-last quantize axis.
 
 ---
 
@@ -73,7 +73,7 @@ The following table is the current support contract. Do not broaden claims witho
 | **RMSNormalization** | `ai.onnx` | Any valid suffix axis; broadcast scale; independent floating X/scale types | Fused last-axis vector form or composed statistics/affine | Live scale remains a dependency. Default epsilon is `1e-5`; explicit stash precision is honored. |
 | **LayerNormalization** | `ai.onnx` | Any valid suffix axis; broadcast scale/optional bias; optional mean/inverse-standard-deviation outputs | Fused last-axis vector Y-only form or composed statistics/affine | Statistics retain stash dtype. Float64 tensors or internal statistics use an isolated MLX CPU stream. |
 | **SkipSimplifiedLayerNormalization** | `com.microsoft` | `fp32`/`fp16`/`bf16` input/skip/gamma, optional bias, inverse statistic and residual output | skip-add + fused RMS normalization or composed saved statistics | Float32 accumulation; live RMS mean output remains unclaimed because its semantics are undefined upstream. |
-| **GatherBlockQuantized** | `com.microsoft` | int4 embedding, symmetric (3-input, `zp=8`) **and** asymmetric (4-input `zero_points`) | gather + int4 dequant | Symmetric: `w=(q-8)·scale`. Asymmetric: `w=(q-zp)·scale`. |
+| **GatherBlockQuantized** | `com.microsoft` | packed uint8 2/4/8-bit data, rank ≥2, `gather_axis=0`, last-axis quantization; default or packed `zero_points` | gather + block dequant | `w=(q-zp)·scale`; default `zp=2^(bits-1)`. |
 | **Softmax** | `ai.onnx` | any valid axis; `fp32`/`fp16`/`bf16` | `mlx_softmax_axis` / `mlx_softmax_axes` | Opset <13 normalizes the complete suffix starting at `axis` (default 1); opset >=13 normalizes one axis (default -1). Legacy multi-axis suffixes use shape-keyed compilation because MLX selects the lowering using singleton extents; single-axis forms retain shapeless compilation. |
 | **NonZero** | `ai.onnx` | schema 9/13; bool, all 8/16/32/64-bit signed/unsigned integers, fp16/fp32/fp64 and (schema 13) bf16 | provider-owned exact eager host scan + int64 MLX output | Live payload determines row-major coordinates and `[rank, count]` shape on every call. Scalar output is `[0, count]` per ONNX, unlike ORT 1.31 CPU's `[1, count]`. |
 | **Unique** | `ai.onnx` | schema 11; bool, all 8/16/32/64-bit signed/unsigned integers, fp16/fp32/fp64; flat or axis slices, scalar/unknown rank/empty shapes, all optional outputs | provider-owned exact eager host sort/group + byte-preserving MLX outputs | [Contracts and authority limits](UNIQUE.md). Live cardinality and exact metadata; recursive eager parent boundaries. Legal NaNs use deterministic NaN-last sorting; NumPy half-axis ordering disagreement is explicit. Future28 dispatch is preserved; bf16 Unique28 remains unclaimed/unvalidated. Native validation pending. |
@@ -1058,7 +1058,7 @@ backend limitation.
 
 ### 3.4 Quantized embedding gather
 
-`GatherBlockQuantized` is claimed for both the symmetric int4 embedding form (three inputs, `zp=8`, `w=(q-8)·scale`) and the asymmetric four-input form with explicit `zero_points` (`w=(q-zp)·scale`). The backend performs gather plus int4 dequant, uses the schema's default block size of 128, and returns zero slices for out-of-range indices as required by ORT 1.31. Bounds are checked before narrowing int64 indices, and the result retains the scale tensor's dtype.
+`GatherBlockQuantized` is claimed for packed uint8 data with `bits` 2, 4, or 8 (low bits first), rank ≥2 static data, `gather_axis=0`, and quantization along the last axis, following the ORT CUDA kernel. Without `zero_points` the offset is `2^(bits-1)`; explicit `zero_points` are packed per row with the same bit width and may be padded (`w=(q-zp)·scale`). Aligned rows dequantize per block by broadcasting; rank >2 tables are shape-keyed. The backend performs gather plus block dequant, uses the schema's default block size of 128, and returns zero slices for out-of-range indices as required by ORT 1.31. Bounds are checked before narrowing int64 indices, and the result retains the scale tensor's dtype.
 
 `GatedRMSNorm` supports the ORT 1.31 `activation` attribute: `silu` (default), its `swish` alias, and `sigmoid`. Unknown activations are not claimed. Dynamic leading dimensions are supported with a static feature width; compilation is shape-keyed because grouped reshapes capture concrete runtime geometry. `MRotaryEmbedding` likewise accepts dynamic batch/sequence dimensions with static head and rotary widths.
 
@@ -1227,7 +1227,7 @@ For the data that justified the pivot, see [`docs/MLX_EVALUATION.md`](./MLX_EVAL
 
 | Follow-up | Current behavior |
 |---|---|
-| `GatherBlockQuantized` with explicit `zero_points` | Not claimed; CPU fallback. |
+| `GatherBlockQuantized` with int4/uint4/FP8/FP4 data, a non-last quantize axis, or dynamic data shapes | Not claimed; CPU fallback. |
 | Additional decoder ops | Not claimed unless/until an MLX translation and tests are added. |
 | Further fp32 drift analysis | Current drift is accepted after the first 14 CPU-matching tokens; keep monitoring with E2E tests. |
 | Broader model-family coverage | Out of scope for the current claim table; CPU fallback remains the default. |

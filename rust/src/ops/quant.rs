@@ -10,8 +10,8 @@
 //!     Larger blocks with constant, safe quantization parameters use native dequantization with
 //!     repeated 128-element groups, followed by dense matmul. Other block sizes or live/intermediate
 //!     parameters use in-graph dequantization, preserving live dependencies during compiled replay.
-//!   * GatherBlockQuantized — int4 block-quantized embedding gather + dequant, SYMMETRIC (zp=8) and
-//!     ASYMMETRIC (explicit packed-int4 `zero_points`) forms.
+//!   * GatherBlockQuantized — packed uint8 2/4/8-bit block-quantized gather + dequant along axis 0,
+//!     with default (2^(bits-1)) or explicit packed `zero_points`.
 //!   * QuantizeLinear — y = saturate(round(x / scale) + zero_point).
 //!   * DequantizeLinear — y = (x - zero_point) * scale.
 //!   * DynamicQuantizeLinear — compute affine uint8 scale + zero point from x's [min,0]..[max,0] range.
@@ -1503,9 +1503,13 @@ fn matmulnbits_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
 
 fn gather_block_quantized_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let block = n.ints.get("block_size").copied().unwrap_or(128) as i32;
+    let bits = n.ints.get("bits").copied().unwrap_or(4);
     let idx_in = ctx.resolve(&n.inputs[1])?;
-    let data = ctx.resolve(&n.inputs[0])?; // uint8 [V, D/2]
-    let scales = ctx.resolve(&n.inputs[2])?; // f32 [V, nblocks]
+    let data = ctx.resolve(&n.inputs[0])?; // uint8 [V, ..., D*bits/8]
+    let scales = ctx.resolve(&n.inputs[2])?; // float [V, ..., nblocks]
+    let data_shape = ctx.shape_of(data);
+    let inner = &data_shape[1..data_shape.len() - 1];
+    let inner_rows: i32 = inner.iter().product();
 
     let ish = ctx.shape_of(idx_in);
     let mut bs: i32 = 1;
@@ -1525,58 +1529,85 @@ fn gather_block_quantized_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resu
     let safe_idx = ctx.where_(valid, idx64, zero_index)?;
     let idx = ctx.astype(safe_idx, mlx::mlx_dtype__MLX_INT32)?;
 
-    let g = gather_rows(ctx, data, idx)?; // [BS, D/2] uint8
-    let sg = gather_rows(ctx, scales, idx)?; // [BS, nblocks]
+    let rows = bs * inner_rows;
+    let g = gather_rows(ctx, data, idx)?; // [BS, ..., P] uint8
+    let g = ctx.reshape(g, &[rows, *data_shape.last().unwrap()])?;
+    let sg = gather_rows(ctx, scales, idx)?; // [BS, ..., nblocks]
+    let scale_blocks = *ctx.shape_of(scales).last().unwrap();
+    let sg = ctx.reshape(sg, &[rows, scale_blocks])?;
 
     let packed = ctx.shape_of(g)[1];
-    let d = packed * 2;
+    let lanes = (8 / bits) as i32;
+    let d = packed * lanes;
     let nblocks = (d + block - 1) / block;
 
-    let q = unpack_nibbles(ctx, g)?; // [BS, D] uint32
+    let q = if bits == 8 {
+        g
+    } else {
+        // One fused broadcast unpack: [R, P, 1] >> [lanes] & mask -> [R, P * lanes], low bits first.
+        let g3 = ctx.reshape(g, &[rows, packed, 1])?;
+        let shifts = ctx.emit(|res, s| unsafe {
+            mlx::mlx_arange(res, 0.0, 8.0, bits as f64, mlx::mlx_dtype__MLX_UINT8, s)
+        })?;
+        let shifted = ctx.binary(mlx::mlx_right_shift, g3, shifts)?;
+        let mask = ctx.scalar_f32(((1u32 << bits) - 1) as f32);
+        let mask = ctx.astype(mask, mlx::mlx_dtype__MLX_UINT8)?;
+        let q = ctx.binary(mlx::mlx_bitwise_and, shifted, mask)?;
+        ctx.reshape(q, &[rows, d])?
+    };
     let qf = ctx.astype(q, mlx::mlx_dtype__MLX_FLOAT32)?;
 
-    let centered = if present(n, 3) {
-        let zp_data = ctx.resolve(&n.inputs[3])?; // uint8 [V, nblocks/2] packed int4
-        let zpg = gather_rows(ctx, zp_data, idx)?; // [BS, nblocks/2]
-        let zp_un = unpack_nibbles(ctx, zpg)?; // [BS, 2*(nblocks/2)]
-        let zp_un = if ctx.shape_of(zp_un)[1] != nblocks {
-            let start = [0i32, 0];
-            let stop = [bs, nblocks];
-            let strides = [1i32, 1];
-            let sl = ctx.emit(|res, s| unsafe {
-                mlx::mlx_slice(
-                    res,
-                    zp_un,
-                    start.as_ptr(),
-                    start.len(),
-                    stop.as_ptr(),
-                    stop.len(),
-                    strides.as_ptr(),
-                    strides.len(),
-                    s,
-                )
-            })?;
-            ctx.contiguous(sl)?
-        } else {
-            zp_un
-        };
-        let zpf = ctx.astype(zp_un, mlx::mlx_dtype__MLX_FLOAT32)?;
-        let zp_full = broadcast_blocks(ctx, zpf, bs, nblocks, block)?;
-        let zp_full = trim_block_values(ctx, zp_full, bs, d)?;
-        sub(ctx, qf, zp_full)?
+    let zero_points = if present(n, 3) {
+        let zp_data = ctx.resolve(&n.inputs[3])?; // uint8 [V, ..., ceil(nblocks*bits/8)]
+        let zpg = gather_rows(ctx, zp_data, idx)?;
+        let zp_packed = *ctx.shape_of(zp_data).last().unwrap();
+        let zpg = ctx.reshape(zpg, &[rows, zp_packed])?;
+        let zp_un = unpack_bits(ctx, zpg, bits)?;
+        let zp_un = trim_block_values(ctx, zp_un, rows, nblocks)?;
+        Some(ctx.astype(zp_un, mlx::mlx_dtype__MLX_FLOAT32)?)
     } else {
-        let eight = f32(ctx, 8.0);
-        sub(ctx, qf, eight)?
+        None
     };
 
-    let sc_full = broadcast_blocks(ctx, sg, bs, nblocks, block)?;
-    let sc_full = trim_block_values(ctx, sc_full, bs, d)?;
-    let w = mul(ctx, centered, sc_full)?;
+    let w = if d == nblocks * block {
+        // Aligned rows dequantize per block via broadcasting, without materializing per-element
+        // scale/zero-point tables.
+        let q3 = ctx.reshape(qf, &[rows, nblocks, block])?;
+        let centered = match zero_points {
+            Some(zp) => {
+                let zp = ctx.reshape(zp, &[rows, nblocks, 1])?;
+                sub(ctx, q3, zp)?
+            }
+            None => {
+                let midpoint = f32(ctx, (1u32 << (bits - 1)) as f32);
+                sub(ctx, q3, midpoint)?
+            }
+        };
+        let s3 = ctx.reshape(sg, &[rows, nblocks, 1])?;
+        mul(ctx, centered, s3)?
+    } else {
+        let centered = match zero_points {
+            Some(zp) => {
+                let zp_full = broadcast_blocks(ctx, zp, rows, nblocks, block)?;
+                let zp_full = trim_block_values(ctx, zp_full, rows, d)?;
+                sub(ctx, qf, zp_full)?
+            }
+            None => {
+                let midpoint = f32(ctx, (1u32 << (bits - 1)) as f32);
+                sub(ctx, qf, midpoint)?
+            }
+        };
+        let sc_full = broadcast_blocks(ctx, sg, rows, nblocks, block)?;
+        let sc_full = trim_block_values(ctx, sc_full, rows, d)?;
+        mul(ctx, centered, sc_full)?
+    };
+    let w = ctx.reshape(w, &[bs, inner_rows * d])?;
     let valid = ctx.reshape(valid, &[bs, 1])?;
     let zero = ctx.scalar_f32(0.0);
     let w = ctx.where_(valid, w, zero)?;
 
     let mut oshape: Vec<i32> = ish.clone();
+    oshape.extend_from_slice(inner);
     oshape.push(d);
     let out = ctx.reshape(w, &oshape)?;
     let out_dtype = ctx.dtype_of(scales);
@@ -2305,16 +2336,22 @@ fn gather_block_quantized_compile_shape_safety_for(
     packed_data: i64,
     packed_zero_points: i64,
     block: i64,
+    bits: i64,
     has_zero_points: bool,
 ) -> CompileShapeSafety {
-    if packed_data <= 0 || block <= 0 || (has_zero_points && packed_zero_points <= 0) {
+    if packed_data <= 0
+        || block <= 0
+        || !matches!(bits, 2 | 4 | 8)
+        || (has_zero_points && packed_zero_points <= 0)
+    {
         return CompileShapeSafety::ShapeKeyedOnly {
             reason: QUANT_GEOMETRY_SHAPE_REASON,
         };
     }
-    let d = packed_data * 2;
+    let components = 8 / bits;
+    let d = packed_data * components;
     let nblocks = (d + block - 1) / block;
-    if d % block != 0 || (has_zero_points && packed_zero_points * 2 != nblocks) {
+    if d % block != 0 || (has_zero_points && packed_zero_points * components != nblocks) {
         CompileShapeSafety::ShapeKeyedOnly {
             reason: crate::registry::MLX_SLICE_SHAPE_REASON,
         }
@@ -2324,6 +2361,11 @@ fn gather_block_quantized_compile_shape_safety_for(
 }
 
 fn gather_block_quantized_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
+    if node.input_info(0).is_some_and(|data| data.shape.len() > 2) {
+        return CompileShapeSafety::ShapeKeyedOnly {
+            reason: QUANT_GEOMETRY_SHAPE_REASON,
+        };
+    }
     let packed_data = node
         .input_info(0)
         .and_then(|input| input.shape.last().copied())
@@ -2336,6 +2378,7 @@ fn gather_block_quantized_compile_shape_safety(node: &NodeView) -> CompileShapeS
         packed_data,
         packed_zero_points,
         node.int_attr("block_size", 128),
+        node.int_attr("bits", 4),
         node.input_present(3),
     )
 }
@@ -2445,13 +2488,18 @@ fn gather_block_quantized_claim(node: &NodeView) -> ClaimResult {
         (Some(d), Some(i), Some(s)) => (d, i, s),
         _ => deny!("missing tensor type/shape info on an input"),
     };
+    let bits = node.int_attr("bits", 4);
     require!(
-        data.shape.len() == 2
-            && data.shape[0] > 0
-            && data.shape[0] <= i32::MAX as i64
-            && data.shape[1] > 0
-            && data.shape[1] <= (i32::MAX / 2) as i64,
-        "only rank-2 data with a positive row count is supported"
+        matches!(bits, 2 | 4 | 8),
+        "bits={bits} is unsupported; uint8 data must use 2, 4, or 8 bits"
+    );
+    let rank = data.shape.len();
+    let components = 8 / bits;
+    require!(
+        rank >= 2
+            && data.shape.iter().all(|&d| d > 0)
+            && data.shape.iter().all(|&d| d <= i32::MAX as i64),
+        "data must have rank >= 2 and static positive dimensions that fit MLX i32 geometry"
     );
     if !is_uint8(data.dtype)
         || !is_int_index(idx.dtype)
@@ -2466,35 +2514,40 @@ fn gather_block_quantized_claim(node: &NodeView) -> ClaimResult {
             _ => deny!("zero_points must be uint8 when present"),
         }
     }
+    let r = rank as i64;
+    let gather_axis = node.int_attr("gather_axis", 0);
+    let quantize_axis = node.int_attr("quantize_axis", 1);
     require!(
-        node.int_attr("bits", 4) == 4,
-        "only 4-bit data is supported"
+        (gather_axis == 0 || gather_axis == -r) && (quantize_axis == r - 1 || quantize_axis == -1),
+        "uint8 data requires gather_axis=0 and quantize_axis=last; got gather_axis={gather_axis}, quantize_axis={quantize_axis} for rank {rank}"
     );
+    let block = node.int_attr("block_size", 128);
     require!(
-        matches!(node.int_attr("gather_axis", 0), 0 | -2)
-            && matches!(node.int_attr("quantize_axis", 1), 1 | -1),
-        "only gather_axis=0 and quantize_axis=1 are supported"
-    );
-    require!(
-        node.int_attr("block_size", 128) >= 16
-            && node.int_attr("block_size", 128) <= i32::MAX as i64
-            && (node.int_attr("block_size", 128) as u64).is_power_of_two(),
+        (16..=i32::MAX as i64).contains(&block) && (block as u64).is_power_of_two(),
         "block_size must be a power of two at least 16"
     );
-    let blocks = (data.shape[1] * 2 + node.int_attr("block_size", 128) - 1)
-        / node.int_attr("block_size", 128);
+    let d = data.shape[rank - 1] * components;
+    let blocks = (d + block - 1) / block;
     require!(
-        blocks * node.int_attr("block_size", 128) <= i32::MAX as i64,
+        data.shape[1..rank - 1]
+            .iter()
+            .product::<i64>()
+            .saturating_mul(blocks * block)
+            <= i32::MAX as i64,
         "expanded block geometry must fit MLX dimensions"
     );
+    let mut scale_shape = data.shape.clone();
+    scale_shape[rank - 1] = blocks;
     require!(
-        scales.shape == [data.shape[0], blocks],
-        "scales must have shape [rows, ceil(D/block_size)]"
+        scales.shape == scale_shape,
+        "scales must have shape {scale_shape:?} (data shape with last axis ceil(D/block_size))"
     );
     if let Some(zp) = node.input_info(3) {
+        let mut zp_shape = scale_shape;
+        zp_shape[rank - 1] = (blocks + components - 1) / components;
         require!(
-            zp.shape == [data.shape[0], (blocks + 1) / 2],
-            "zero_points must have shape [rows, ceil(blocks/2)]"
+            zp.shape == zp_shape,
+            "zero_points must have shape {zp_shape:?} ({components} packed values per byte)"
         );
     }
     Ok(())
@@ -3771,13 +3824,27 @@ mod compile_shape_safety_tests {
     #[test]
     fn gather_block_quantized_rejects_only_zero_point_trim_forms() {
         assert!(
-            gather_block_quantized_compile_shape_safety_for(256, 0, 128, false).allows_shapeless()
+            gather_block_quantized_compile_shape_safety_for(256, 0, 128, 4, false)
+                .allows_shapeless()
         );
         assert!(
-            gather_block_quantized_compile_shape_safety_for(256, 2, 128, true).allows_shapeless()
+            gather_block_quantized_compile_shape_safety_for(256, 2, 128, 4, true)
+                .allows_shapeless()
         );
         assert!(
-            !gather_block_quantized_compile_shape_safety_for(192, 2, 128, true).allows_shapeless()
+            !gather_block_quantized_compile_shape_safety_for(192, 2, 128, 4, true)
+                .allows_shapeless()
+        );
+        assert!(
+            gather_block_quantized_compile_shape_safety_for(256, 2, 128, 8, true)
+                .allows_shapeless()
+        );
+        assert!(
+            !gather_block_quantized_compile_shape_safety_for(256, 3, 128, 8, true)
+                .allows_shapeless()
+        );
+        assert!(
+            gather_block_quantized_compile_shape_safety_for(64, 1, 64, 2, true).allows_shapeless()
         );
     }
 
