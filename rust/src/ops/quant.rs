@@ -15,7 +15,7 @@
 //!   * QuantizeLinear — y = saturate(round(x / scale) + zero_point).
 //!   * DequantizeLinear — y = (x - zero_point) * scale.
 //!   * DynamicQuantizeLinear — compute affine uint8 scale + zero point from x's [min,0]..[max,0] range.
-//!   * MatMulInteger         — (A - a_zp) @ (B - b_zp), int32 (exact via a small-K fp32 GEMM gate).
+//!   * MatMulInteger         — (A - a_zp) @ (B - b_zp), exact int32 matrix products.
 //!   * ConvInteger           — conv(x - x_zp, w - w_zp), int32 (exact via a small-accumulation gate).
 //!   * QLinearMatMul         — dequant a,b -> matmul -> requantize to int8/uint8.
 //!   * QLinearConv           — dequant x,w -> conv (+int32 bias) -> requantize to int8/uint8.
@@ -26,6 +26,7 @@
 use std::os::raw::c_void;
 
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext, packed4_signed};
+use crate::mlx::metal::{self, Kernel};
 use crate::mlx::{Array, VectorArray};
 use crate::registry::{
     ClaimResult, CompileShapeSafety, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry,
@@ -1847,27 +1848,267 @@ fn dynamic_quantize_linear_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Res
 
 // ---- MatMulInteger ------------------------------------------------------------------------------
 
+fn matmul_integer_zero(
+    ctx: &mut TranslationContext,
+    n: &NodeDesc,
+    index: usize,
+    dtype: mlx::mlx_dtype,
+    axis: i32,
+) -> Result<(mlx::mlx_array, i32), MlxError> {
+    if !present(n, index) {
+        return Ok((ctx.scalar_i32(0), 0));
+    }
+    let value = ctx.resolve(&n.inputs[index])?;
+    let shape = ctx.shape_of(value);
+    if ctx.dtype_of(value) != dtype || !(shape.is_empty() || shape == [1] || shape == [axis]) {
+        return Err(format!(
+            "MatMulInteger: zero point input {index} must match its operand dtype and be scalar or length {axis}; correct its dtype or shape"
+        ));
+    }
+    let mode = if ctx.size_of(value) == 1 { 1 } else { 2 };
+    Ok((ctx.contiguous(value)?, mode))
+}
+
+fn matmul_integer_large_fallback(
+    ctx: &mut TranslationContext,
+    inputs: [mlx::mlx_array; 4],
+    modes: [i32; 2],
+    [m, k, n]: [i32; 3],
+) -> Result<mlx::mlx_array, MlxError> {
+    let [a, b, az, bz] = inputs;
+    let [az_mode, bz_mode] = modes;
+    let mut a = ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT32)?;
+    let mut b = ctx.astype(b, mlx::mlx_dtype__MLX_FLOAT32)?;
+    if az_mode != 0 {
+        let mut zero = ctx.astype(az, mlx::mlx_dtype__MLX_FLOAT32)?;
+        if az_mode == 2 {
+            zero = ctx.reshape(zero, &[m, 1])?;
+        }
+        a = sub(ctx, a, zero)?;
+    }
+    if bz_mode != 0 {
+        let mut zero = ctx.astype(bz, mlx::mlx_dtype__MLX_FLOAT32)?;
+        if bz_mode == 2 {
+            zero = ctx.reshape(zero, &[1, n])?;
+        }
+        b = sub(ctx, b, zero)?;
+    }
+    let mut result = None;
+    for start in (0..k).step_by(MAX_EXACT_ACCUM as usize) {
+        let end = (start + MAX_EXACT_ACCUM as i32).min(k);
+        let a_slice = ctx.slice(a, &[0, start], &[m, end])?;
+        let b_slice = ctx.slice(b, &[start, 0], &[end, n])?;
+        let partial = ctx.binary(mlx::mlx_matmul, a_slice, b_slice)?;
+        let partial = ctx.astype(partial, mlx::mlx_dtype__MLX_INT32)?;
+        result = Some(match result {
+            Some(sum) => add(ctx, sum, partial)?,
+            None => partial,
+        });
+    }
+    ctx.mark_composed("exact chunked MatMulInteger");
+    result.ok_or_else(|| {
+        "MatMulInteger: K must be positive; supply a nonempty contraction dimension".into()
+    })
+}
+
+fn matmul_integer_large_shapeless(
+    ctx: &mut TranslationContext,
+    inputs: [mlx::mlx_array; 4],
+    modes: [i32; 2],
+    k: i32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let [a, b, az, bz] = inputs;
+    let [az_mode, bz_mode] = modes;
+    let mut a = ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT32)?;
+    let mut b = ctx.astype(b, mlx::mlx_dtype__MLX_FLOAT32)?;
+    if az_mode != 0 {
+        let mut az = ctx.astype(az, mlx::mlx_dtype__MLX_FLOAT32)?;
+        if ctx.ndim(az) == 1 {
+            az = ctx.expand_dims(az, 1)?;
+        }
+        a = sub(ctx, a, az)?;
+    }
+    if bz_mode != 0 {
+        let mut bz = ctx.astype(bz, mlx::mlx_dtype__MLX_FLOAT32)?;
+        if ctx.ndim(bz) == 1 {
+            bz = ctx.expand_dims(bz, 0)?;
+        }
+        b = sub(ctx, b, bz)?;
+    }
+    let width = MAX_EXACT_ACCUM as i32;
+    let padding = (width - k % width) % width;
+    if padding != 0 {
+        let zero = ctx.scalar_f32(0.0);
+        let a_rows =
+            ctx.emit(|res, stream| unsafe { mlx::mlx_sum_axis(res, a, 1, true, stream) })?;
+        let a_rows = mul(ctx, a_rows, zero)?;
+        let a_zeros = ctx.zeros(&[1, padding], mlx::mlx_dtype__MLX_FLOAT32)?;
+        let a_zeros = add(ctx, a_rows, a_zeros)?;
+        a = ctx.concat2(a, a_zeros, 1)?;
+        let b_cols =
+            ctx.emit(|res, stream| unsafe { mlx::mlx_sum_axis(res, b, 0, true, stream) })?;
+        let b_cols = mul(ctx, b_cols, zero)?;
+        let b_zeros = ctx.zeros(&[padding, 1], mlx::mlx_dtype__MLX_FLOAT32)?;
+        let b_zeros = add(ctx, b_cols, b_zeros)?;
+        b = ctx.concat2(b, b_zeros, 0)?;
+    }
+    // Each 256-term centered int8 dot product has magnitude below 2^24.
+    let chunks = [(k + padding) / width, width];
+    let a = ctx.emit(|res, stream| unsafe {
+        mlx::mlx_unflatten(res, a, 1, chunks.as_ptr(), chunks.len(), stream)
+    })?;
+    let a = ctx.transpose(a, &[1, 0, 2])?;
+    let b = ctx.emit(|res, stream| unsafe {
+        mlx::mlx_unflatten(res, b, 0, chunks.as_ptr(), chunks.len(), stream)
+    })?;
+    let partial = ctx.matmul(a, b)?;
+    let partial = ctx.astype(partial, mlx::mlx_dtype__MLX_INT32)?;
+    let result =
+        ctx.emit(|res, stream| unsafe { mlx::mlx_sum_axis(res, partial, 0, false, stream) })?;
+    ctx.mark_composed("shape-polymorphic exact chunked MatMulInteger");
+    Ok(result)
+}
+
+fn matmul_integer_large(
+    ctx: &mut TranslationContext,
+    node: &NodeDesc,
+    a: mlx::mlx_array,
+    b: mlx::mlx_array,
+) -> Result<mlx::mlx_array, MlxError> {
+    let ashape = ctx.shape_of(a);
+    let bshape = ctx.shape_of(b);
+    if ashape.len() != 2 || bshape.len() != 2 || ashape[1] != bshape[0] {
+        return Err(format!(
+            "MatMulInteger: rank-2 operand shapes {ashape:?} and {bshape:?} must have matching inner dimensions; correct the inputs"
+        ));
+    }
+    let [m, k, n] = [ashape[0], ashape[1], bshape[1]];
+    if k <= MAX_EXACT_ACCUM as i32 || i64::from(k) > MAX_INT32_ACCUM {
+        return Err(format!(
+            "MatMulInteger: K={k} is outside the exact large-matrix range; use K in 257..={MAX_INT32_ACCUM}"
+        ));
+    }
+    let total = m.checked_mul(n).ok_or_else(|| {
+        format!(
+            "MatMulInteger: output shape [{m},{n}] exceeds MLX limits; reduce the matrix dimensions"
+        )
+    })?;
+    let (az, az_mode) = matmul_integer_zero(ctx, node, 2, ctx.dtype_of(a), m)?;
+    let (bz, bz_mode) = matmul_integer_zero(ctx, node, 3, ctx.dtype_of(b), n)?;
+    if total == 0 {
+        return ctx.zeros(&[m, n], mlx::mlx_dtype__MLX_INT32);
+    }
+    let inputs = [a, b, az, bz];
+    let modes = [az_mode, bz_mode];
+    if ctx.shapeless_compile() {
+        return matmul_integer_large_shapeless(ctx, inputs, modes, k);
+    }
+    if m > 4
+        || !metal::is_gpu(ctx)?
+        || std::env::var_os("ONNXRUNTIME_EP_MLX_NO_MATMUL_INTEGER_METAL")
+            .is_some_and(|value| value != "0" && !value.is_empty())
+    {
+        return matmul_integer_large_fallback(ctx, inputs, modes, [m, k, n]);
+    }
+    let a = ctx.contiguous(a)?;
+    if node.inputs[1].constant || node.inputs[1].source == Src::Initializer {
+        let Some(threads) = n.checked_mul(32) else {
+            return matmul_integer_large_fallback(ctx, inputs, modes, [m, k, n]);
+        };
+        let key = format!(
+            "{}#matmul_integer_transposed#{k}x{n}",
+            node.inputs[1].cache_key()
+        );
+        let b = if let Some(cached) = ctx.cache_get(&key) {
+            cached
+        } else {
+            let transposed = ctx.transpose(b, &[1, 0])?;
+            ctx.cache_contiguous(key, transposed)?
+        };
+        let y = Kernel {
+            name: c"mlx_matmul_integer_transposed_matvec",
+            source: include_str!("matmul/integer_matvec_transposed.metal"),
+            header: "",
+            templates: &[
+                ("M", m),
+                ("K", k),
+                ("N", n),
+                ("AZ_MODE", az_mode),
+                ("BZ_MODE", bz_mode),
+            ],
+            shape: &[m, n],
+            dtype: mlx::mlx_dtype__MLX_INT32,
+            grid: [threads, 1, 1],
+            group: [threads.min(256), 1, 1],
+        }
+        .run(ctx, &[("a", a), ("b", b), ("az", az), ("bz", bz)])?;
+        ctx.mark_fast("mlx_matmul_integer_transposed_matvec");
+        return Ok(y);
+    }
+    const SIMDGROUPS: i32 = 8;
+    let groups = (n - 1) / 128 + 1;
+    let split = (256 / groups).clamp(1, (k / (SIMDGROUPS * 16)).max(1));
+    let Some(grid_x) = groups.checked_mul(32) else {
+        return matmul_integer_large_fallback(ctx, inputs, modes, [m, k, n]);
+    };
+    if total.checked_mul(split).is_none() {
+        return matmul_integer_large_fallback(ctx, inputs, modes, [m, k, n]);
+    }
+    let b = ctx.contiguous(b)?;
+    let inputs = [("a", a), ("b", b), ("az", az), ("bz", bz)];
+    let partial_shape = [split, m, n];
+    let y = Kernel {
+        name: c"mlx_matmul_integer_matvec",
+        source: include_str!("matmul/integer_matvec.metal"),
+        header: "",
+        templates: &[
+            ("M", m),
+            ("K", k),
+            ("N", n),
+            ("AZ_MODE", az_mode),
+            ("BZ_MODE", bz_mode),
+            ("SIMDGROUPS", SIMDGROUPS),
+            ("SPLIT", split),
+        ],
+        shape: &partial_shape,
+        dtype: mlx::mlx_dtype__MLX_INT32,
+        grid: [grid_x, split * SIMDGROUPS, 1],
+        group: [32, SIMDGROUPS, 1],
+    }
+    .run(ctx, &inputs)?;
+    let y = if split == 1 {
+        ctx.reshape(y, &[m, n])?
+    } else {
+        ctx.emit(|res, stream| unsafe { mlx::mlx_sum_axis(res, y, 0, false, stream) })?
+    };
+    ctx.mark_fast("mlx_matmul_integer_matvec");
+    Ok(y)
+}
+
 fn matmul_integer_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let a0 = ctx.resolve(&n.inputs[0])?;
-    let mut a = ctx.astype(a0, mlx::mlx_dtype__MLX_FLOAT32)?;
     let b0 = ctx.resolve(&n.inputs[1])?;
+    if ctx.shape_of(a0).get(1).copied().unwrap_or(0) > MAX_EXACT_ACCUM as i32 {
+        let y = matmul_integer_large(ctx, n, a0, b0)?;
+        ctx.bind(&n.outputs[0], y);
+        return Ok(());
+    }
+    let mut a = ctx.astype(a0, mlx::mlx_dtype__MLX_FLOAT32)?;
     let mut b = ctx.astype(b0, mlx::mlx_dtype__MLX_FLOAT32)?;
 
     if present(n, 2) {
         let z0 = ctx.resolve(&n.inputs[2])?;
         let mut azp = ctx.astype(z0, mlx::mlx_dtype__MLX_FLOAT32)?;
-        let sz = ctx.size_of(azp);
-        if sz > 1 {
-            azp = ctx.reshape(azp, &[sz as i32, 1])?;
+        if ctx.ndim(azp) == 1 {
+            azp = ctx.expand_dims(azp, 1)?;
         }
         a = sub(ctx, a, azp)?;
     }
     if present(n, 3) {
         let z0 = ctx.resolve(&n.inputs[3])?;
         let mut bzp = ctx.astype(z0, mlx::mlx_dtype__MLX_FLOAT32)?;
-        let sz = ctx.size_of(bzp);
-        if sz > 1 {
-            bzp = ctx.reshape(bzp, &[1, sz as i32])?;
+        if ctx.ndim(bzp) == 1 {
+            bzp = ctx.expand_dims(bzp, 0)?;
         }
         b = sub(ctx, b, bzp)?;
     }
@@ -2162,6 +2403,8 @@ fn qlinear_conv_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), Mlx
 // ---- claim predicates ---------------------------------------------------------------------------
 
 const MAX_EXACT_ACCUM: i64 = 256;
+// Worst-case centered operands are each in [-255, 255].
+const MAX_INT32_ACCUM: i64 = i32::MAX as i64 / (255 * 255);
 
 fn is_uint8(t: ort::ONNXTensorElementDataType) -> bool {
     t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
@@ -2830,8 +3073,8 @@ fn matmul_integer_claim(node: &NodeView) -> ClaimResult {
         deny!("inputs must both be rank-2 matrices");
     }
     let k = a.shape[1];
-    if k <= 0 || k != b.shape[0] || k > MAX_EXACT_ACCUM {
-        deny!("inner dimensions must match and K must be 1..={MAX_EXACT_ACCUM}");
+    if k <= 0 || k != b.shape[0] || k > MAX_INT32_ACCUM {
+        deny!("inner dimensions must match and K must be 1..={MAX_INT32_ACCUM}");
     }
     if node.input_present(2) {
         match node.input_info(2) {
@@ -2851,7 +3094,73 @@ fn matmul_integer_claim(node: &NodeView) -> ClaimResult {
             ),
         }
     }
+    if k > MAX_EXACT_ACCUM {
+        require!(
+            std::env::var_os("ONNXRUNTIME_EP_MLX_NO_LARGE_MATMUL_INTEGER")
+                .is_none_or(|value| value == "0" || value.is_empty()),
+            "large MatMulInteger is disabled by ONNXRUNTIME_EP_MLX_NO_LARGE_MATMUL_INTEGER"
+        );
+        for (index, dtype, axis) in [(2, a.dtype, a.shape[0]), (3, b.dtype, b.shape[1])] {
+            if node.input_present(index) {
+                let info = node.input_info(index).expect("zero point validated above");
+                require!(
+                    info.dtype == dtype
+                        && (info.shape.is_empty()
+                            || info.shape == [1]
+                            || info.shape.len() == 1
+                                && (info.shape[0] == axis || info.shape[0] < 0 || axis < 0)),
+                    "zero point input {index} must match its operand dtype and be scalar or match its matrix axis"
+                );
+            }
+        }
+        require!(
+            a.shape[0] <= i32::MAX as i64
+                && b.shape[1] <= i32::MAX as i64
+                && (a.shape[0] < 0
+                    || b.shape[1] < 0
+                    || a.shape[0]
+                        .checked_mul(b.shape[1])
+                        .is_some_and(|v| v <= i32::MAX as i64)),
+            "MatMulInteger output geometry must fit MLX dimensions"
+        );
+    }
     Ok(())
+}
+
+fn matmul_integer_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
+    let k = node
+        .input_info(0)
+        .and_then(|a| a.shape.get(1).copied())
+        .unwrap_or(0);
+    let axes = [
+        node.input_info(0)
+            .and_then(|info| info.shape.first().copied()),
+        node.input_info(1)
+            .and_then(|info| info.shape.get(1).copied()),
+    ];
+    let static_zero_points = (2..4).all(|index| {
+        !node.input_present(index)
+            || (node.input_rank_known(index) == Some(true)
+                && node.input_info(index).is_some_and(|info| {
+                    info.shape.is_empty()
+                        || info.shape == [1]
+                        || axes[index - 2].is_some_and(|axis| axis > 0 && info.shape == [axis])
+                }))
+    });
+    let known_zero_ranks = (2..4)
+        .all(|index| !node.input_present(index) || node.input_rank_known(index) == Some(true));
+    let shape_keyed = if k > MAX_EXACT_ACCUM {
+        !static_zero_points
+    } else {
+        !known_zero_ranks
+    };
+    if shape_keyed {
+        CompileShapeSafety::ShapeKeyedOnly {
+            reason: "MatMulInteger specializes partial-block or zero-point geometry",
+        }
+    } else {
+        CompileShapeSafety::Shapeless
+    }
 }
 
 fn conv_attrs_ok(
@@ -3736,12 +4045,13 @@ pub fn register(registry: &mut OpRegistry) {
         dynamic_quantize_linear_op,
         dynamic_quantize_linear_claim,
     );
-    shapeless(
+    shape_classified(
         registry,
         "",
         "MatMulInteger",
         matmul_integer_op,
         matmul_integer_claim,
+        matmul_integer_compile_shape_safety,
     );
     shapeless(
         registry,

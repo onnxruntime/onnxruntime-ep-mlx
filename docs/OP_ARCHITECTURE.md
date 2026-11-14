@@ -69,6 +69,7 @@ The following table is the current support contract. Do not broaden claims witho
 | ONNX op | Domain | Claimed ONNX form | MLX op(s) | Notes |
 |---|---|---|---|---|
 | **MatMulNBits** | `com.microsoft` | 2/4/8-bit weights; power-of-two block size ≥16; fp32/fp16/bf16; optional zero points and output bias | quantized matmul or dequantize + matmul | See [quantized matmul](#31-quantized-matmul) for dispatch and fallbacks. |
+| **MatMulInteger** | `ai.onnx` | rank-2 int8/uint8 operands with matching static K in 1..=33025; optional scalar or per-row/per-column zero points | exact int32 Metal matvec or chunked fp32 matmul | Larger K and other ranks remain unclaimed. |
 | **GroupQueryAttention** | `com.microsoft` | 9-input separate-QKV form; matching `fp32`/`fp16`/`bf16` Q/K/V/past_k/past_v/cos/sin; `int32` `seqlens_k` and `total_seq`; RoPE applied in-op | `mlx_fast_scaled_dot_product_attention` + `mlx_fast_rope` | Writes present K/V back to the same ORT ctx outputs in `[B, kv_heads, total_seq, head]` native-float layout. This keeps prefill→decode KV handoff layout- and position-continuous. |
 | **RMSNormalization** | `ai.onnx` | Any valid suffix axis; broadcast scale; independent floating X/scale types | Fused last-axis vector form or composed statistics/affine | Live scale remains a dependency. Default epsilon is `1e-5`; explicit stash precision is honored. |
 | **LayerNormalization** | `ai.onnx` | Any valid suffix axis; broadcast scale/optional bias; optional mean/inverse-standard-deviation outputs | Fused last-axis vector Y-only form or composed statistics/affine | Statistics retain stash dtype. Float64 tensors or internal statistics use an isolated MLX CPU stream. |
@@ -967,6 +968,24 @@ without FP32 subnormals or potential affine overflow; FP32 asymmetric
 floating zero points and unsafe scales retain the original in-graph
 dequantization path. `ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT=1` selects
 that path for same-binary comparisons.
+
+`MatMulInteger` accepts rank-2 int8/uint8 matrices, including symbolic M/N and
+live weights or scalar/per-axis zero points. K must be static and match on both
+inputs. For K >256, small-row Metal kernels accumulate directly in int32; other
+forms sum exact fp32 products in chunks of at most 256, converting each chunk
+to int32 before accumulation. K ≤33025 guarantees that the full sum fits int32
+even for the largest centered 8-bit values; larger or unknown K is unclaimed.
+Known scalar and statically matched per-axis zero-point shapes use
+shape-polymorphic batched chunks in compiled decode, padding a partial final
+chunk with zero. Dynamic per-axis or unknown-rank zero points use shape-keyed
+capture and can fragment a decoder. The batched path materializes chunk outputs,
+and the constant-weight Metal path caches an additional transposed weight.
+Isolated matmuls may be slower than CPU even when keeping a decoder on MLX is
+faster.
+For K ≤256, per-axis zero points retain their live lengths in shapeless decode;
+unknown-rank zero points use shape-keyed capture.
+`ONNXRUNTIME_EP_MLX_NO_LARGE_MATMUL_INTEGER=1` disables the new K >256 claims;
+`ONNXRUNTIME_EP_MLX_NO_MATMUL_INTEGER_METAL=1` selects the composed path.
 
 ### 3.2 Attention and KV cache
 

@@ -394,6 +394,54 @@ def test_quantized_device_output_outlives_initializer_storage(monkeypatch, compi
     np.testing.assert_array_equal(state.numpy(), np.full((2, n), k * 0.25))
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("rows", [2, 7])
+def test_integer_device_output_outlives_cached_weights(monkeypatch, compiled, rows):
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "0" if compiled else "1")
+    rng = np.random.default_rng(rows)
+    k, n = 513, 17
+    a = rng.integers(0, 256, (rows, k), dtype=np.uint8)
+    weight = rng.integers(-128, 128, (k, n), dtype=np.int8)
+    zero = rng.integers(-128, 128, (n,), dtype=np.int8)
+    expected = ((a.astype(np.int64) - 117) @
+                (weight.astype(np.int64) - zero.astype(np.int64))).astype(np.int32)
+    graph = helper.make_graph(
+        [helper.make_node("MatMulInteger", ["a", "weight", "az", "bz"], ["y"])],
+        "device-integer-initializer",
+        [helper.make_tensor_value_info("a", TensorProto.UINT8, [rows, k])],
+        [helper.make_tensor_value_info("y", TensorProto.INT32, [rows, n])],
+        [
+            numpy_helper.from_array(weight, "weight"),
+            numpy_helper.from_array(np.array(117, np.uint8), "az"),
+            numpy_helper.from_array(zero, "bz"),
+        ],
+    )
+    proto = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 21)], ir_version=10,
+    )
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    model = ort.InferenceSession(
+        proto.SerializeToString(), options, providers=["MLXExecutionProvider"],
+        enable_fallback=False,
+    )
+    model.disable_fallback()
+    device_input = ort.OrtValue.ortvalue_from_shape_and_type(
+        a.shape, a.dtype, memory_info=memory_info()
+    )
+    device_input.update_inplace(a)
+    output = ort.OrtValue.ortvalue_from_shape_and_type(
+        [rows, n], np.int32, memory_info=memory_info()
+    )
+    binding = model.io_binding()
+    binding.bind_ortvalue_input("a", device_input)
+    binding.bind_ortvalue_output("y", output)
+    model.run_with_iobinding(binding)
+    del binding, model, device_input, proto, graph
+    gc.collect()
+    np.testing.assert_array_equal(output.numpy(), expected)
+
+
 def test_memory_pattern_offsets_across_partitions():
     graph = helper.make_graph(
         [
