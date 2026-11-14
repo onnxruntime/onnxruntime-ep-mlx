@@ -1869,6 +1869,52 @@ fn matmul_integer_zero(
     Ok((ctx.contiguous(value)?, mode))
 }
 
+pub(crate) fn needs_matmul_integer_validation(n: &NodeDesc) -> bool {
+    ((n.domain.is_empty() || n.domain == "ai.onnx")
+        && n.op_type == "MatMulInteger"
+        && (present(n, 2) || present(n, 3))
+        && !n.compile_shape_safety.allows_shapeless())
+        || n.subgraphs
+            .iter()
+            .any(|g| g.nodes.iter().any(needs_matmul_integer_validation))
+}
+
+pub(crate) fn validate_compiled_matmul_integer(
+    ctx: &mut TranslationContext,
+    nodes: &[NodeDesc],
+) -> Result<bool, MlxError> {
+    for n in nodes {
+        if n.subgraphs
+            .iter()
+            .any(|g| g.nodes.iter().any(needs_matmul_integer_validation))
+        {
+            return Ok(false);
+        }
+        if !needs_matmul_integer_validation(n) {
+            continue;
+        }
+        for (index, operand, axis) in [(2, 0, 0), (3, 1, 1)] {
+            if !present(n, index) {
+                continue;
+            }
+            if n.inputs[index].source == Src::Intermediate
+                || n.inputs[operand].source == Src::Intermediate
+            {
+                return Ok(false);
+            }
+            let value = ctx.resolve(&n.inputs[operand])?;
+            let shape = ctx.shape_of(value);
+            if shape.len() != 2 {
+                return Err(format!(
+                    "MatMulInteger: operand {operand} must be rank 2; correct its shape {shape:?}"
+                ));
+            }
+            matmul_integer_zero(ctx, n, index, ctx.dtype_of(value), shape[axis])?;
+        }
+    }
+    Ok(true)
+}
+
 fn matmul_integer_large_fallback(
     ctx: &mut TranslationContext,
     inputs: [mlx::mlx_array; 4],
@@ -1911,7 +1957,7 @@ fn matmul_integer_large_fallback(
     })
 }
 
-fn matmul_integer_large_shapeless(
+fn matmul_integer_large_batched(
     ctx: &mut TranslationContext,
     inputs: [mlx::mlx_array; 4],
     modes: [i32; 2],
@@ -1965,8 +2011,30 @@ fn matmul_integer_large_shapeless(
     let partial = ctx.astype(partial, mlx::mlx_dtype__MLX_INT32)?;
     let result =
         ctx.emit(|res, stream| unsafe { mlx::mlx_sum_axis(res, partial, 0, false, stream) })?;
-    ctx.mark_composed("shape-polymorphic exact chunked MatMulInteger");
+    ctx.mark_composed("batched exact chunked MatMulInteger");
     Ok(result)
+}
+
+fn matmul_integer_batched_fits(m: i32, k: i32, n: i32) -> bool {
+    const MAX_BATCHED_PARTIAL_ELEMENTS: i64 = 64 * 1024 * 1024 / 4;
+    let chunks = (k + MAX_EXACT_ACCUM as i32 - 1) / MAX_EXACT_ACCUM as i32;
+    i64::from(m)
+        .checked_mul(i64::from(n))
+        .and_then(|size| size.checked_mul(i64::from(chunks)))
+        .is_some_and(|size| size <= MAX_BATCHED_PARTIAL_ELEMENTS)
+}
+
+fn matmul_integer_large_composed(
+    ctx: &mut TranslationContext,
+    inputs: [mlx::mlx_array; 4],
+    modes: [i32; 2],
+    [m, k, n]: [i32; 3],
+) -> Result<mlx::mlx_array, MlxError> {
+    if matmul_integer_batched_fits(m, k, n) {
+        matmul_integer_large_batched(ctx, inputs, modes, k)
+    } else {
+        matmul_integer_large_fallback(ctx, inputs, modes, [m, k, n])
+    }
 }
 
 fn matmul_integer_large(
@@ -2001,19 +2069,21 @@ fn matmul_integer_large(
     let inputs = [a, b, az, bz];
     let modes = [az_mode, bz_mode];
     if ctx.shapeless_compile() {
-        return matmul_integer_large_shapeless(ctx, inputs, modes, k);
+        return matmul_integer_large_batched(ctx, inputs, modes, k);
     }
-    if m > 4
+    let constant_weight = node.inputs[1].constant || node.inputs[1].source == Src::Initializer;
+    let max_metal_rows = if constant_weight { 16 } else { 4 };
+    if m > max_metal_rows
         || !metal::is_gpu(ctx)?
         || std::env::var_os("ONNXRUNTIME_EP_MLX_NO_MATMUL_INTEGER_METAL")
             .is_some_and(|value| value != "0" && !value.is_empty())
     {
-        return matmul_integer_large_fallback(ctx, inputs, modes, [m, k, n]);
+        return matmul_integer_large_composed(ctx, inputs, modes, [m, k, n]);
     }
     let a = ctx.contiguous(a)?;
-    if node.inputs[1].constant || node.inputs[1].source == Src::Initializer {
+    if constant_weight {
         let Some(threads) = n.checked_mul(32) else {
-            return matmul_integer_large_fallback(ctx, inputs, modes, [m, k, n]);
+            return matmul_integer_large_composed(ctx, inputs, modes, [m, k, n]);
         };
         let key = format!(
             "{}#matmul_integer_transposed#{k}x{n}",
@@ -2049,10 +2119,10 @@ fn matmul_integer_large(
     let groups = (n - 1) / 128 + 1;
     let split = (256 / groups).clamp(1, (k / (SIMDGROUPS * 16)).max(1));
     let Some(grid_x) = groups.checked_mul(32) else {
-        return matmul_integer_large_fallback(ctx, inputs, modes, [m, k, n]);
+        return matmul_integer_large_composed(ctx, inputs, modes, [m, k, n]);
     };
     if total.checked_mul(split).is_none() {
-        return matmul_integer_large_fallback(ctx, inputs, modes, [m, k, n]);
+        return matmul_integer_large_composed(ctx, inputs, modes, [m, k, n]);
     }
     let b = ctx.contiguous(b)?;
     let inputs = [("a", a), ("b", b), ("az", az), ("bz", bz)];
@@ -2088,25 +2158,32 @@ fn matmul_integer_large(
 fn matmul_integer_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let a0 = ctx.resolve(&n.inputs[0])?;
     let b0 = ctx.resolve(&n.inputs[1])?;
-    if ctx.shape_of(a0).get(1).copied().unwrap_or(0) > MAX_EXACT_ACCUM as i32 {
+    let ashape = ctx.shape_of(a0);
+    let bshape = ctx.shape_of(b0);
+    if ashape.len() != 2 || bshape.len() != 2 || ashape[1] != bshape[0] {
+        return Err(format!(
+            "MatMulInteger: rank-2 operand shapes {ashape:?} and {bshape:?} must have matching inner dimensions; correct the inputs"
+        ));
+    }
+    if ashape[1] > MAX_EXACT_ACCUM as i32 {
         let y = matmul_integer_large(ctx, n, a0, b0)?;
         ctx.bind(&n.outputs[0], y);
         return Ok(());
     }
+    let (az, az_mode) = matmul_integer_zero(ctx, n, 2, ctx.dtype_of(a0), ashape[0])?;
+    let (bz, bz_mode) = matmul_integer_zero(ctx, n, 3, ctx.dtype_of(b0), bshape[1])?;
     let mut a = ctx.astype(a0, mlx::mlx_dtype__MLX_FLOAT32)?;
     let mut b = ctx.astype(b0, mlx::mlx_dtype__MLX_FLOAT32)?;
 
-    if present(n, 2) {
-        let z0 = ctx.resolve(&n.inputs[2])?;
-        let mut azp = ctx.astype(z0, mlx::mlx_dtype__MLX_FLOAT32)?;
+    if az_mode != 0 {
+        let mut azp = ctx.astype(az, mlx::mlx_dtype__MLX_FLOAT32)?;
         if ctx.ndim(azp) == 1 {
             azp = ctx.expand_dims(azp, 1)?;
         }
         a = sub(ctx, a, azp)?;
     }
-    if present(n, 3) {
-        let z0 = ctx.resolve(&n.inputs[3])?;
-        let mut bzp = ctx.astype(z0, mlx::mlx_dtype__MLX_FLOAT32)?;
+    if bz_mode != 0 {
+        let mut bzp = ctx.astype(bz, mlx::mlx_dtype__MLX_FLOAT32)?;
         if ctx.ndim(bzp) == 1 {
             bzp = ctx.expand_dims(bzp, 0)?;
         }
@@ -3128,10 +3205,6 @@ fn matmul_integer_claim(node: &NodeView) -> ClaimResult {
 }
 
 fn matmul_integer_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
-    let k = node
-        .input_info(0)
-        .and_then(|a| a.shape.get(1).copied())
-        .unwrap_or(0);
     let axes = [
         node.input_info(0)
             .and_then(|info| info.shape.first().copied()),
@@ -3147,16 +3220,9 @@ fn matmul_integer_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
                         || axes[index - 2].is_some_and(|axis| axis > 0 && info.shape == [axis])
                 }))
     });
-    let known_zero_ranks = (2..4)
-        .all(|index| !node.input_present(index) || node.input_rank_known(index) == Some(true));
-    let shape_keyed = if k > MAX_EXACT_ACCUM {
-        !static_zero_points
-    } else {
-        !known_zero_ranks
-    };
-    if shape_keyed {
+    if !static_zero_points {
         CompileShapeSafety::ShapeKeyedOnly {
-            reason: "MatMulInteger specializes partial-block or zero-point geometry",
+            reason: "MatMulInteger requires live zero-point shape validation",
         }
     } else {
         CompileShapeSafety::Shapeless
@@ -4081,11 +4147,19 @@ mod compile_shape_safety_tests {
     use super::{
         block_quantized_compile_shape_safety, block_shape_ok, claim_quant_axis,
         gather_block_quantized_compile_shape_safety,
-        gather_block_quantized_compile_shape_safety_for, matmulnbits_compile_shape_safety_for,
-        matmulnbits_host_values, quant_axis, quant_param_shape_ok,
+        gather_block_quantized_compile_shape_safety_for, matmul_integer_batched_fits,
+        matmulnbits_compile_shape_safety_for, matmulnbits_host_values, quant_axis,
+        quant_param_shape_ok,
     };
     use crate::registry::{CompileShapeSafety, NodeView};
     use crate::sys::ort;
+
+    #[test]
+    fn integer_batched_workspace_is_bounded_and_checked() {
+        assert!(matmul_integer_batched_fits(128, 4096, 8192));
+        assert!(!matmul_integer_batched_fits(129, 4096, 8192));
+        assert!(!matmul_integer_batched_fits(i32::MAX, 33025, i32::MAX));
+    }
 
     #[test]
     fn matmulnbits_reads_unaligned_host_scales() {

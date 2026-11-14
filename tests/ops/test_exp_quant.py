@@ -529,6 +529,8 @@ def _large_integer_reference(feeds, weight=None):
         (2, 513, 35, np.int8, np.uint8, "axis", "scalar", False),
         (3, 1025, 37, np.int8, np.int8, "axis", "axis", False),
         (5, 511, 13, np.uint8, np.int8, "axis", "axis", True),
+        (5, 513, 31, np.uint8, np.int8, "axis", "axis", False),
+        (16, 257, 17, np.int8, np.uint8, "axis", "axis", True),
         (17, 769, 33, np.int8, np.uint8, "scalar", "axis", False),
         (33, 257, 1, np.uint8, np.uint8, "axis", "axis", False),
     ],
@@ -547,7 +549,8 @@ def test_matmul_integer_large_exact(rows, k, columns, a_dtype, b_dtype, a_zp, b_
         np.testing.assert_array_equal(actual, expected)
 
 
-@pytest.mark.parametrize("rows,constant", [(1, True), (2, False), (6, True)])
+@pytest.mark.parametrize("rows,constant", [(1, True), (2, False), (6, True),
+                                          (16, True), (17, True)])
 @pytest.mark.parametrize("k", [259, 4097, 33025])
 def test_matmul_integer_large_full_range(rows, constant, k):
     weight = np.full((k, 2), 255, np.uint8)
@@ -613,37 +616,7 @@ def test_matmul_integer_large_live_geometry_trace(tmp_path):
     ], paths
 
 
-@pytest.mark.parametrize(
-    "k,zeros,a_dtype,b_dtype",
-    [
-        (512, "none", np.uint8, np.uint8),
-        (512, "scalar", np.uint8, np.uint8),
-        (512, "singleton", np.uint8, np.uint8),
-        (1024, "scalar", np.uint8, np.uint8),
-        (512, "scalar", np.uint8, np.int8),
-        (512, "scalar", np.int8, np.uint8),
-        (512, "scalar", np.int8, np.int8),
-        (32768, "scalar", np.uint8, np.uint8),
-        (257, "scalar", np.uint8, np.uint8),
-        (513, "scalar", np.uint8, np.uint8),
-        (33025, "scalar", np.uint8, np.uint8),
-        (512, "fixed-col", np.uint8, np.uint8),
-        (513, "fixed-col", np.uint8, np.uint8),
-        (513, "fixed-col", np.uint8, np.int8),
-        (512, "fixed-row", np.uint8, np.uint8),
-        (512, "fixed-row", np.int8, np.uint8),
-        (512, "unknown", np.uint8, np.uint8),
-        (16, "axis", np.uint8, np.uint8),
-        (16, "unknown", np.uint8, np.uint8),
-    ],
-    ids=["u8u8-none-512", "u8u8-scalar-512", "u8u8-singleton-512",
-         "u8u8-scalar-1024", "u8i8-scalar-512", "i8u8-scalar-512",
-         "i8i8-scalar-512", "u8u8-scalar-32768", "u8u8-scalar-257",
-         "u8u8-scalar-513", "u8u8-scalar-33025", "u8u8-fixed-col-512",
-         "u8u8-fixed-col-513", "u8i8-fixed-col-513", "u8u8-fixed-row-512",
-         "i8u8-fixed-row-512", "u8u8-unknown-512", "u8u8-axis-16", "u8u8-unknown-16"],
-)
-def test_matmul_integer_decode_live_geometry(k, zeros, a_dtype, b_dtype):
+def _matmul_integer_decode_model(k, zeros, a_dtype, b_dtype):
     rng = np.random.default_rng(k)
     embedding = rng.normal(0, 0.1, (5, 64)).astype(np.float32)
     names = ["A", "B"]
@@ -694,6 +667,42 @@ def test_matmul_integer_decode_live_geometry(k, zeros, a_dtype, b_dtype):
         opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
         ir_version=10,
     ).SerializeToString()
+    return model, embedding
+
+
+@pytest.mark.parametrize(
+    "k,zeros,a_dtype,b_dtype",
+    [
+        (512, "none", np.uint8, np.uint8),
+        (512, "scalar", np.uint8, np.uint8),
+        (512, "singleton", np.uint8, np.uint8),
+        (1024, "scalar", np.uint8, np.uint8),
+        (512, "scalar", np.uint8, np.int8),
+        (512, "scalar", np.int8, np.uint8),
+        (512, "scalar", np.int8, np.int8),
+        (32768, "scalar", np.uint8, np.uint8),
+        (257, "scalar", np.uint8, np.uint8),
+        (513, "scalar", np.uint8, np.uint8),
+        (33025, "scalar", np.uint8, np.uint8),
+        (512, "fixed-col", np.uint8, np.uint8),
+        (513, "fixed-col", np.uint8, np.uint8),
+        (513, "fixed-col", np.uint8, np.int8),
+        (512, "fixed-row", np.uint8, np.uint8),
+        (512, "fixed-row", np.int8, np.uint8),
+        (512, "unknown", np.uint8, np.uint8),
+        (16, "axis", np.uint8, np.uint8),
+        (16, "unknown", np.uint8, np.uint8),
+    ],
+    ids=["u8u8-none-512", "u8u8-scalar-512", "u8u8-singleton-512",
+         "u8u8-scalar-1024", "u8i8-scalar-512", "i8u8-scalar-512",
+         "i8i8-scalar-512", "u8u8-scalar-32768", "u8u8-scalar-257",
+         "u8u8-scalar-513", "u8u8-scalar-33025", "u8u8-fixed-col-512",
+         "u8u8-fixed-col-513", "u8i8-fixed-col-513", "u8u8-fixed-row-512",
+         "i8u8-fixed-row-512", "u8u8-unknown-512", "u8u8-axis-16", "u8u8-unknown-16"],
+)
+def test_matmul_integer_decode_live_geometry(k, zeros, a_dtype, b_dtype):
+    rng = np.random.default_rng(k)
+    model, embedding = _matmul_integer_decode_model(k, zeros, a_dtype, b_dtype)
     session = _large_integer_session(model)
     options = ort.SessionOptions()
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
@@ -747,7 +756,7 @@ def test_matmul_integer_decode_live_geometry(k, zeros, a_dtype, b_dtype):
 
 @pytest.mark.parametrize("case", ["u8u8-scalar-257", "u8u8-scalar-513",
                                  "u8u8-scalar-33025", "u8u8-scalar-512",
-                                 "u8u8-scalar-1024", "u8u8-axis-16",
+                                 "u8u8-scalar-1024",
                                  "u8u8-fixed-col-512", "u8u8-fixed-col-513",
                                  "u8i8-fixed-col-513", "u8u8-fixed-row-512",
                                  "i8u8-fixed-row-512"])
@@ -769,12 +778,12 @@ def test_matmul_integer_decode_live_geometry_trace(tmp_path, case):
     assert [path["cache"] for path in paths] == ["MISS", "HIT", "HIT", "n/a", "HIT", "HIT", "HIT"], paths
 
 
-@pytest.mark.parametrize("k", [16, 512])
-def test_matmul_integer_decode_unknown_zero_rank_trace(tmp_path, k):
+@pytest.mark.parametrize("case", ["u8u8-unknown-16", "u8u8-unknown-512", "u8u8-axis-16"])
+def test_matmul_integer_decode_dynamic_zero_shape_trace(tmp_path, case):
     trace = tmp_path / "large_mmi_unknown_zero_trace.json"
     subprocess.run(
         [sys.executable, "-m", "pytest",
-         f"{Path(__file__)}::test_matmul_integer_decode_live_geometry[u8u8-unknown-{k}]",
+         f"{Path(__file__)}::test_matmul_integer_decode_live_geometry[{case}]",
          "-q", "-p", "no:cacheprovider"],
         check=True, timeout=120, capture_output=True, text=True,
         env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace),
@@ -786,6 +795,90 @@ def test_matmul_integer_decode_unknown_zero_rank_trace(tmp_path, k):
     assert len(paths) == 7, paths
     assert all(path["path"] == "general" for path in paths if path["path"] != "eager"), paths
     assert any(path["cache"] == "RETRACE" for path in paths), paths
+
+
+@pytest.mark.parametrize("k", [16, 513])
+def test_matmul_integer_decode_rejects_bad_live_zero_points(k):
+    model, _ = _matmul_integer_decode_model(k, "axis", np.uint8, np.uint8)
+    session = _large_integer_session(model)
+    rng = np.random.default_rng(k)
+    feeds = {
+        "input_ids": np.array([[2]], np.int64),
+        "pk": np.zeros((1, 1, 16, 64), np.float32),
+        "pv": np.zeros((1, 1, 16, 64), np.float32),
+        "lengths": np.array([0], np.int32),
+        "total": np.array([1], np.int32),
+    }
+    feeds.update(_large_integer_feeds(rng, 1, k, 1, np.uint8, np.uint8, "axis", "axis",
+                                      live_weight=True))
+    for _ in range(2):
+        np.testing.assert_array_equal(session.run(None, feeds)[-1], _large_integer_reference(feeds))
+    for name, index in [("AZ", 2), ("BZ", 3)]:
+        valid = feeds[name]
+        feeds[name] = np.array([0, 1], np.uint8)
+        with pytest.raises(Exception, match=rf"zero point input {index}.*scalar or length 1"):
+            session.run(None, feeds)
+        feeds[name] = valid
+        np.testing.assert_array_equal(session.run(None, feeds)[-1], _large_integer_reference(feeds))
+
+
+@pytest.mark.parametrize("k", [16, 513])
+def test_matmul_integer_bad_zero_point_replay_trace(tmp_path, k):
+    trace = tmp_path / "invalid_mmi_decode_trace.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_matmul_integer_decode_rejects_bad_live_zero_points[{k}]",
+         "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace),
+             "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0"},
+    )
+    paths = [event["args"] for event in json.loads(trace.read_text())
+             if event.get("cat") == "ep.path"
+             and "integer_aux" in event.get("args", {}).get("node_names", "")]
+    assert [path["path"] for path in paths] == ["general"] * 4, paths
+    assert [path["cache"] for path in paths] == ["MISS", "HIT", "HIT", "HIT"], paths
+
+
+@pytest.mark.parametrize("k", [16, 513])
+def test_matmul_integer_rejects_bad_intermediate_zero_point(k):
+    model = onnx.load_from_string(_large_matmul_integer_model(
+        k, np.uint8, np.uint8, "axis", "none",
+    ))
+    model.graph.node[0].input[2] = "AZ_internal"
+    model.graph.node.insert(0, helper.make_node("Identity", ["AZ"], ["AZ_internal"]))
+    model.graph.value_info.append(
+        helper.make_tensor_value_info("AZ_internal", TensorProto.UINT8, ["rows"]),
+    )
+    session = _large_integer_session(model.SerializeToString())
+    rng = np.random.default_rng(k)
+    feeds = _large_integer_feeds(rng, 1, k, 3, np.uint8, np.uint8, "axis", "none",
+                                 live_weight=True)
+    np.testing.assert_array_equal(session.run(None, feeds)[0], _large_integer_reference(feeds))
+    valid = feeds["AZ"]
+    feeds["AZ"] = np.array([0, 1], np.uint8)
+    with pytest.raises(Exception, match=r"zero point input 2.*scalar or length 1"):
+        session.run(None, feeds)
+    feeds["AZ"] = valid
+    np.testing.assert_array_equal(session.run(None, feeds)[0], _large_integer_reference(feeds))
+
+
+@pytest.mark.parametrize("k", [16, 513])
+def test_matmul_integer_intermediate_zero_point_uses_eager(tmp_path, k):
+    trace = tmp_path / "intermediate_mmi_trace.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_matmul_integer_rejects_bad_intermediate_zero_point[{k}]",
+         "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace),
+             "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0"},
+    )
+    paths = [event["args"] for event in json.loads(trace.read_text())
+             if event.get("cat") == "ep.path"
+             and "integer_projection" in event.get("args", {}).get("node_names", "")]
+    assert len(paths) == 2, paths
+    assert all(path["path"] == "eager" for path in paths), paths
 
 
 @pytest.mark.parametrize("rows", [1, 7])
@@ -838,9 +931,10 @@ def test_matmul_integer_large_bad_live_zero_point():
     np.testing.assert_array_equal(session.run(None, feeds)[0], _large_integer_reference(feeds))
 
 
-def test_matmul_integer_large_overridable_weight():
+@pytest.mark.parametrize("rows", [2, 8, 16])
+def test_matmul_integer_large_overridable_weight(rows):
     rng = np.random.default_rng(318)
-    k, rows, columns = 513, 2, 9
+    k, columns = 513, 9
     default = _random_int8(rng, (k, columns), np.int8)
     model = _large_matmul_integer_model(
         k, np.uint8, np.int8, "scalar", "scalar", weight=default, overridable=True,

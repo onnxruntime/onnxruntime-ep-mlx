@@ -687,6 +687,20 @@ pub fn try_compiled(
             }
         }
     }
+    {
+        let nodes: Vec<_> = unsafe { &*plan_ptr }
+            .nodes
+            .iter()
+            .filter(|n| crate::ops::quant::needs_matmul_integer_validation(n))
+            .cloned()
+            .collect();
+        if !nodes.is_empty() {
+            let mut ctx = TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream);
+            if !crate::ops::quant::validate_compiled_matmul_integer(&mut ctx, &nodes)? {
+                return Ok(false);
+            }
+        }
+    }
     let general = &unsafe { &*plan_ptr }.general;
     let host_specialization_token = if slot == Slot::General
         && (general.control_flow_specialization_enabled

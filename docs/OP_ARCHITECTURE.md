@@ -971,19 +971,21 @@ that path for same-binary comparisons.
 
 `MatMulInteger` accepts rank-2 int8/uint8 matrices, including symbolic M/N and
 live weights or scalar/per-axis zero points. K must be static and match on both
-inputs. For K >256, small-row Metal kernels accumulate directly in int32; other
-forms sum exact fp32 products in chunks of at most 256, converting each chunk
-to int32 before accumulation. K ≤33025 guarantees that the full sum fits int32
+inputs. For K >256, Metal kernels directly accumulate in int32 for up to 16
+rows with constant weights or four rows with live weights; other forms sum exact
+fp32 products in chunks of at most 256, converting each chunk to int32 before
+accumulation. K ≤33025 guarantees that the full sum fits int32
 even for the largest centered 8-bit values; larger or unknown K is unclaimed.
 Known scalar and statically matched per-axis zero-point shapes use
 shape-polymorphic batched chunks in compiled decode, padding a partial final
 chunk with zero. Dynamic per-axis or unknown-rank zero points use shape-keyed
-capture and can fragment a decoder. The batched path materializes chunk outputs,
-and the constant-weight Metal path caches an additional transposed weight.
+capture with per-invocation validation; internally produced dynamic geometry
+falls back to eager execution. These forms can fragment a decoder. Outside
+shapeless decode, each batched partial tensor is limited to 64 MiB before
+reverting to sequential chunks, and the constant-weight Metal path caches an
+additional transposed weight.
 Isolated matmuls may be slower than CPU even when keeping a decoder on MLX is
 faster.
-For K ≤256, per-axis zero points retain their live lengths in shapeless decode;
-unknown-rank zero points use shape-keyed capture.
 `ONNXRUNTIME_EP_MLX_NO_LARGE_MATMUL_INTEGER=1` disables the new K >256 claims;
 `ONNXRUNTIME_EP_MLX_NO_MATMUL_INTEGER_METAL=1` selects the composed path.
 
