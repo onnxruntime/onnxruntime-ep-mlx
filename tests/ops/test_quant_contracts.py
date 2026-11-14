@@ -410,6 +410,32 @@ def test_matmulnbits_large_dequantized_weights(bits, dtype, zp_kind):
     np.testing.assert_array_equal(_large_nbits_session(model).run(None, feeds)[0], expected)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, ml_dtypes.bfloat16])
+@pytest.mark.parametrize("zp_kind", ["symmetric", "packed"])
+def test_matmulnbits_large_zero_negative_and_tiny_scales(dtype, zp_kind):
+    bits, block = 8, 256
+    model, feeds, codes, scales, zps, bias = _large_nbits_model(
+        bits, block, dtype, zp_kind, k=block
+    )
+    codes[:] = np.arange(block, dtype=np.uint8)[None, None, :]
+    if zp_kind == "packed":
+        zps[:, 0] = [0, 255, 1, 255, 1, 254, 0]
+    scales[:, 0] = np.array([0, -0.0, 2**-24, -(2**-24), 2**-126, 0.125, -0.125],
+                            dtype=dtype)
+    bias.fill(0)
+    replacements = {"b": _pack_nbits(codes, bits), "s": scales, "bias": bias}
+    if zp_kind == "packed":
+        replacements["zp"] = _pack_nbits(zps, bits)
+    for tensor in model.graph.initializer:
+        if tensor.name in replacements:
+            tensor.CopyFrom(numpy_helper.from_array(replacements[tensor.name], tensor.name))
+    feeds["a"] = np.eye(block, dtype=np.float32)[None]
+    expected = ((codes.astype(np.float32) - zps.astype(np.float32)[..., None])
+                * scales.astype(np.float32)[..., None]).astype(dtype).astype(np.float32)
+    expected = expected.reshape(codes.shape[0], -1).T[None]
+    np.testing.assert_array_equal(_large_nbits_session(model).run(None, feeds)[0], expected)
+
+
 @pytest.mark.parametrize("k", [1, 256, 257, 512])
 @pytest.mark.parametrize("zp_kind", ["symmetric", "packed"])
 def test_matmulnbits_large_full_and_partial_blocks(k, zp_kind):
