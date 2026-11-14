@@ -335,9 +335,10 @@ def test_float64_upload_reshape_download_and_session_lifetime():
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_quantized_device_output_outlives_initializer_storage(monkeypatch, compiled):
+@pytest.mark.parametrize("block", [32, 256])
+def test_quantized_device_output_outlives_initializer_storage(monkeypatch, compiled, block):
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "0" if compiled else "1")
-    k, n, block = 512, 128, 32
+    k, n = 512, 128
     graph = helper.make_graph(
         [
             helper.make_node(
