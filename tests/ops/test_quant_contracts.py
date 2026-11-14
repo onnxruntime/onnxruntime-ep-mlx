@@ -287,6 +287,385 @@ def test_matmulnbits_owned_branch_initializer_cache(vary):
         )
 
 
+def _pack_nbits(values, bits):
+    lanes = 8 // bits
+    missing = (-values.shape[-1]) % lanes
+    if missing:
+        values = np.pad(values, [(0, 0)] * (values.ndim - 1) + [(0, missing)])
+    result = np.zeros(values.shape[:-1] + (values.shape[-1] // lanes,), np.uint8)
+    for lane in range(lanes):
+        result |= values[..., lane::lanes] << (lane * bits)
+    return result
+
+
+def _large_nbits_model(bits, block, dtype, zp_kind, *, live=None, name="large_nbits",
+                       scale_override=None, k=None):
+    rng = np.random.default_rng(921)
+    k, n = (2 * block + 19 if k is None else k), 7
+    nblocks = (k + block - 1) // block
+    codes = rng.integers(0, 1 << bits, (n, nblocks, block), dtype=np.uint8)
+    scales = rng.uniform(1 / 512, 1 / 32, (n, nblocks)).astype(dtype)
+    if scale_override is not None:
+        scales.fill(scale_override)
+    zps = rng.integers(0, 1 << bits, (n, nblocks), dtype=np.uint8)
+    if zp_kind == "symmetric":
+        zps.fill(1 << (bits - 1))
+    elif zp_kind == "float":
+        zps = (zps.astype(np.float32) + 0.5).astype(dtype)
+    bias = (np.arange(n, dtype=np.float32) / 16).astype(dtype)
+    packed = _pack_nbits(codes, bits)
+    zp_input = _pack_nbits(zps, bits) if zp_kind == "packed" else zps
+    tensor_type = helper.np_dtype_to_tensor_dtype(scales.dtype)
+    tensors = {"b": packed, "s": scales, "bias": bias}
+    if zp_kind != "symmetric":
+        tensors["zp"] = zp_input
+    feeds = {"a": np.empty((1, 1, k), np.float32)}
+    inputs = [helper.make_tensor_value_info("a", TensorProto.FLOAT, [1, "M", k])]
+    initializers = []
+    for key, value in tensors.items():
+        if key == live:
+            feeds[key] = value.copy()
+            inputs.append(helper.make_tensor_value_info(
+                key, helper.np_dtype_to_tensor_dtype(value.dtype), list(value.shape)
+            ))
+        else:
+            initializers.append(numpy_helper.from_array(value, key))
+    nodes = []
+    activation = "a"
+    if dtype != np.float32:
+        nodes.append(helper.make_node("Cast", ["a"], ["a_compute"], to=tensor_type))
+        activation = "a_compute"
+    output = "y" if dtype == np.float32 else "y_compute"
+    nodes.append(helper.make_node(
+        "MatMulNBits",
+        [activation, "b", "s", "zp" if zp_kind != "symmetric" else "", "", "bias"],
+        [output], name=name, domain="com.microsoft", K=k, N=n, block_size=block, bits=bits,
+    ))
+    if dtype != np.float32:
+        nodes.append(helper.make_node("Cast", [output], ["y"], to=TensorProto.FLOAT))
+    model = helper.make_model(
+        helper.make_graph(nodes, name, inputs,
+                          [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, "M", n])],
+                          initializers),
+        opset_imports=[helper.make_opsetid("", 24), helper.make_opsetid("com.microsoft", 1)],
+        ir_version=11,
+    )
+    return model, feeds, codes, scales, zps, bias
+
+
+def _large_nbits_expected(x, codes, scales, zps, bias, dtype):
+    k = x.shape[-1]
+    weights = ((codes.astype(np.float32) - zps.astype(np.float32)[..., None])
+               * scales.astype(np.float32)[..., None]).astype(dtype).astype(np.float32)
+    weights = weights.reshape(codes.shape[0], -1)[:, :k]
+    activation = x.astype(dtype).astype(np.float32)
+    result = (activation @ weights.T).astype(dtype).astype(np.float32)
+    return (result + bias.astype(np.float32)).astype(dtype).astype(np.float32)
+
+
+def _large_nbits_session(model):
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    return ort.InferenceSession(
+        model.SerializeToString(), options, providers=["MLXExecutionProvider"]
+    )
+
+
+@pytest.mark.parametrize("bits", [2, 4, 8])
+@pytest.mark.parametrize("block", [256, 512])
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, ml_dtypes.bfloat16])
+@pytest.mark.parametrize("zp_kind", ["symmetric", "packed"])
+def test_matmulnbits_large_blocks_match_independent_reference(bits, block, dtype, zp_kind):
+    model, feeds, codes, scales, zps, bias = _large_nbits_model(bits, block, dtype, zp_kind)
+    session = _large_nbits_session(model)
+    rng = np.random.default_rng(17)
+    for rows in [1, 5, 33, 1]:
+        feeds["a"] = (rng.integers(-3, 4, (1, rows, feeds["a"].shape[-1])) / 8).astype(np.float32)
+        expected = _large_nbits_expected(feeds["a"], codes, scales, zps, bias, dtype)
+        actual = session.run(None, feeds)[0]
+        assert actual.shape == expected.shape and actual.dtype == np.float32
+        atol = 2e-5 if dtype == np.float32 else 0.04
+        rtol = 4e-5 if dtype == np.float32 else 0.015
+        np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("bits", [2, 4, 8])
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, ml_dtypes.bfloat16])
+@pytest.mark.parametrize("zp_kind", ["symmetric", "packed"])
+def test_matmulnbits_large_dequantized_weights(bits, dtype, zp_kind):
+    scale = 1 / 64 if dtype == np.float32 and zp_kind == "packed" else None
+    model, feeds, codes, scales, zps, bias = _large_nbits_model(
+        bits, 256, dtype, zp_kind, scale_override=scale
+    )
+    bias.fill(0)
+    for tensor in model.graph.initializer:
+        if tensor.name == "bias":
+            tensor.CopyFrom(numpy_helper.from_array(bias, "bias"))
+    k = feeds["a"].shape[-1]
+    feeds["a"] = np.eye(k, dtype=np.float32)[None]
+    expected = ((codes.astype(np.float32) - zps.astype(np.float32)[..., None])
+                * scales.astype(np.float32)[..., None]).astype(dtype).astype(np.float32)
+    expected = expected.reshape(codes.shape[0], -1)[:, :k].T[None]
+    np.testing.assert_array_equal(_large_nbits_session(model).run(None, feeds)[0], expected)
+
+
+@pytest.mark.parametrize("k", [1, 256, 257, 512])
+@pytest.mark.parametrize("zp_kind", ["symmetric", "packed"])
+def test_matmulnbits_large_full_and_partial_blocks(k, zp_kind):
+    model, feeds, codes, scales, zps, bias = _large_nbits_model(
+        2, 256, np.float32, zp_kind, scale_override=1 / 64, k=k
+    )
+    session = _large_nbits_session(model)
+    for rows in [1, 33, 1]:
+        feeds["a"] = np.ones((1, rows, k), np.float32)
+        expected = _large_nbits_expected(feeds["a"], codes, scales, zps, bias, np.float32)
+        np.testing.assert_array_equal(session.run(None, feeds)[0], expected)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("dtype", [np.float16, ml_dtypes.bfloat16])
+def test_matmulnbits_large_asymmetric_zero_point_precision(bits, dtype):
+    model, feeds, codes, scales, zps, bias = _large_nbits_model(
+        bits, 256, dtype, "packed", scale_override=0.1
+    )
+    zps.fill((1 << bits) - 2)
+    codes.fill((1 << bits) - 1)
+    bias.fill(0)
+    replacements = {"b": _pack_nbits(codes, bits), "zp": _pack_nbits(zps, bits), "bias": bias}
+    for tensor in model.graph.initializer:
+        if tensor.name in replacements:
+            tensor.CopyFrom(numpy_helper.from_array(replacements[tensor.name], tensor.name))
+    session = _large_nbits_session(model)
+    for rows in [1, 33, 1]:
+        feeds["a"] = np.zeros((1, rows, feeds["a"].shape[-1]), np.float32)
+        feeds["a"][..., 0] = 1
+        expected = np.full((1, rows, codes.shape[0]), float(scales[0, 0]), np.float32)
+        np.testing.assert_array_equal(session.run(None, feeds)[0], expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, ml_dtypes.bfloat16])
+@pytest.mark.parametrize("zp_kind", ["symmetric", "packed"])
+def test_matmulnbits_large_zero_weights_with_extreme_activations(dtype, zp_kind):
+    bits = 8
+    model, feeds, codes, _, zps, bias = _large_nbits_model(
+        bits, 256, dtype, zp_kind, scale_override=0.1
+    )
+    zp = 128 if zp_kind == "symmetric" else 254
+    codes.fill(zp)
+    zps.fill(zp)
+    bias.fill(0)
+    replacements = {"b": _pack_nbits(codes, bits), "bias": bias}
+    if zp_kind == "packed":
+        replacements["zp"] = _pack_nbits(zps, bits)
+    for tensor in model.graph.initializer:
+        if tensor.name in replacements:
+            tensor.CopyFrom(numpy_helper.from_array(replacements[tensor.name], tensor.name))
+    session = _large_nbits_session(model)
+    feeds["a"].fill(0)
+    feeds["a"][..., 0] = 60000 if dtype == np.float16 else 1e38
+    np.testing.assert_array_equal(session.run(None, feeds)[0], np.zeros((1, 1, 7), np.float32))
+    feeds["a"][..., 0] = np.inf
+    assert np.isnan(session.run(None, feeds)[0]).all()
+    codes.fill(zp + 1)
+    for tensor in model.graph.initializer:
+        if tensor.name == "b":
+            tensor.CopyFrom(numpy_helper.from_array(_pack_nbits(codes, bits), "b"))
+    assert np.isposinf(_large_nbits_session(model).run(None, feeds)[0]).all()
+
+
+@pytest.mark.parametrize("symmetric_first", [False, True])
+def test_matmulnbits_large_shared_scales_preserve_dtype(symmetric_first):
+    dtype, bits = ml_dtypes.bfloat16, 4
+    model, feeds, codes, scales, zps, bias = _large_nbits_model(
+        bits, 256, dtype, "packed", scale_override=0.1
+    )
+    zps.fill(14)
+    codes.fill(15)
+    bias.fill(0)
+    replacements = {"b": _pack_nbits(codes, bits), "zp": _pack_nbits(zps, bits), "bias": bias}
+    for tensor in model.graph.initializer:
+        if tensor.name in replacements:
+            tensor.CopyFrom(numpy_helper.from_array(replacements[tensor.name], tensor.name))
+
+    original = next(node for node in model.graph.node if node.op_type == "MatMulNBits")
+    symmetric = onnx.NodeProto()
+    symmetric.CopyFrom(original)
+    symmetric.name = "large_symmetric"
+    symmetric.input[3] = ""
+    symmetric.output[0] = "symmetric_compute"
+    position = next(i for i, node in enumerate(model.graph.node) if node.op_type == "MatMulNBits")
+    model.graph.node.insert(position if symmetric_first else position + 1, symmetric)
+    model.graph.node.append(helper.make_node("Cast", ["symmetric_compute"], ["symmetric"], to=TensorProto.FLOAT))
+    model.graph.output.append(helper.make_tensor_value_info("symmetric", TensorProto.FLOAT, [1, "M", 7]))
+
+    feeds["a"].fill(0)
+    feeds["a"][..., 0] = 1
+    asymmetric, symmetric = _large_nbits_session(model).run(None, feeds)
+    np.testing.assert_array_equal(asymmetric, np.full((1, 1, 7), float(scales[0, 0]), np.float32))
+    expected = np.array(7 * float(scales[0, 0]), dtype=dtype).astype(np.float32)
+    np.testing.assert_array_equal(symmetric, np.full((1, 1, 7), expected, np.float32))
+
+
+def test_matmulnbits_large_shared_scales_check_each_bit_width():
+    model, feeds, codes2, _, _, bias = _large_nbits_model(
+        2, 256, np.float16, "symmetric", scale_override=1000
+    )
+    other, _, codes8, _, _, _ = _large_nbits_model(
+        8, 256, np.float16, "symmetric", scale_override=1000
+    )
+    codes2.fill(2)
+    codes8.fill(128)
+    bias.fill(0)
+    replacements = {"b": _pack_nbits(codes2, 2), "bias": bias}
+    for tensor in model.graph.initializer:
+        if tensor.name in replacements:
+            tensor.CopyFrom(numpy_helper.from_array(replacements[tensor.name], tensor.name))
+    model.graph.initializer.append(numpy_helper.from_array(_pack_nbits(codes8, 8), "b8"))
+
+    nbits8 = next(node for node in other.graph.node if node.op_type == "MatMulNBits")
+    nbits8.name = "large_nbits8"
+    nbits8.input[1] = "b8"
+    nbits8.output[0] = "y8_compute"
+    position = next(i for i, node in enumerate(model.graph.node) if node.op_type == "MatMulNBits")
+    model.graph.node.insert(position + 1, nbits8)
+    model.graph.node.append(helper.make_node("Cast", ["y8_compute"], ["y8"], to=TensorProto.FLOAT))
+    model.graph.output.append(helper.make_tensor_value_info("y8", TensorProto.FLOAT, [1, "M", 7]))
+    feeds["a"].fill(0)
+    feeds["a"][..., 0] = 1
+    for actual in _large_nbits_session(model).run(None, feeds):
+        np.testing.assert_array_equal(actual, np.zeros((1, 1, 7), np.float32))
+
+
+def test_matmulnbits_large_shared_scales_check_each_zero_point():
+    bits = 4
+    model, feeds, codes, _, zps, bias = _large_nbits_model(
+        bits, 256, np.float32, "packed", scale_override=0.1
+    )
+    codes.fill(14)
+    zps.fill(8)
+    bias.fill(0)
+    replacements = {"b": _pack_nbits(codes, bits), "zp": _pack_nbits(zps, bits), "bias": bias}
+    for tensor in model.graph.initializer:
+        if tensor.name in replacements:
+            tensor.CopyFrom(numpy_helper.from_array(replacements[tensor.name], tensor.name))
+    zps.fill(14)
+    model.graph.initializer.append(numpy_helper.from_array(_pack_nbits(zps, bits), "zp14"))
+
+    original = next(node for node in model.graph.node if node.op_type == "MatMulNBits")
+    other = onnx.NodeProto()
+    other.CopyFrom(original)
+    other.name = "large_zp14"
+    other.input[3] = "zp14"
+    other.output[0] = "y14"
+    model.graph.node.append(other)
+    model.graph.output.append(helper.make_tensor_value_info("y14", TensorProto.FLOAT, [1, "M", 7]))
+    feeds["a"].fill(0)
+    feeds["a"][..., 0] = 1e38
+    first, second = _large_nbits_session(model).run(None, feeds)
+    np.testing.assert_allclose(first, np.full((1, 1, 7), np.float32(0.6e38)), rtol=1e-6)
+    np.testing.assert_array_equal(second, np.zeros((1, 1, 7), np.float32))
+
+
+@pytest.mark.parametrize("live", ["b", "s", "zp"])
+def test_matmulnbits_large_blocks_live_parameter_replay(live):
+    bits, block, dtype = 4, 256, np.float32
+    model, feeds, codes, scales, zps, bias = _large_nbits_model(
+        bits, block, dtype, "packed", live=live
+    )
+    session = _large_nbits_session(model)
+    rng = np.random.default_rng(17)
+    for rows in [1, 5, 1]:
+        feeds["a"] = (rng.integers(-3, 4, (1, rows, feeds["a"].shape[-1])) / 8).astype(np.float32)
+        expected = _large_nbits_expected(feeds["a"], codes, scales, zps, bias, dtype)
+        np.testing.assert_allclose(session.run(None, feeds)[0], expected, rtol=4e-5, atol=2e-5)
+        if live == "b":
+            codes = (codes + 1) & 15
+            feeds["b"] = _pack_nbits(codes, bits)
+        elif live == "s":
+            scales = scales * 0.5
+            feeds["s"] = scales
+        else:
+            zps = (zps + 1) & 15
+            feeds["zp"] = _pack_nbits(zps, bits)
+
+
+@pytest.mark.parametrize("parameter", ["b", "s", "zp"])
+def test_matmulnbits_large_overridable_initializers(parameter):
+    bits, dtype = 4, np.float32
+    model, feeds, codes, scales, zps, bias = _large_nbits_model(bits, 256, dtype, "packed")
+    default = next(tensor for tensor in model.graph.initializer if tensor.name == parameter)
+    model.graph.input.append(helper.make_tensor_value_info(
+        parameter, default.data_type, list(default.dims)
+    ))
+    feeds["a"].fill(0.125)
+    session = _large_nbits_session(model)
+    assert parameter in {value.name for value in session.get_overridable_initializers()}
+    for override in [False, True, False]:
+        weights, block_scales, zero_points = codes, scales, zps
+        feeds.pop(parameter, None)
+        if override and parameter == "b":
+            weights = (codes + 1) & 15
+            feeds["b"] = _pack_nbits(weights, bits)
+        elif override and parameter == "s":
+            block_scales = scales * 0.5
+            feeds["s"] = block_scales
+        elif override:
+            zero_points = (zps + 1) & 15
+            feeds["zp"] = _pack_nbits(zero_points, bits)
+        expected = _large_nbits_expected(feeds["a"], weights, block_scales, zero_points, bias, dtype)
+        np.testing.assert_allclose(session.run(None, feeds)[0], expected, rtol=4e-5, atol=2e-5)
+
+
+def test_matmulnbits_large_block_dispatch_probe(monkeypatch):
+    cases = [
+        ("large_fast_sym", 4, np.float32, "symmetric", None, None, False),
+        ("large_fast_packed", 2, np.float32, "packed", None, 1 / 64, False),
+        ("large_fast_packed_fp16", 8, np.float16, "packed", None, None, False),
+        ("large_live_weight", 4, np.float32, "packed", "b", None, False),
+        ("large_live_scale", 4, np.float32, "packed", "s", None, False),
+        ("large_live_zp", 4, np.float32, "packed", "zp", None, False),
+        ("large_float_zp", 4, np.float32, "float", None, None, False),
+        ("large_inexact_bias", 8, np.float32, "packed", None, 0.1, False),
+        ("large_nonfinite", 4, np.float32, "symmetric", None, np.inf, False),
+        ("large_subnormal", 4, np.float32, "symmetric", None, 1e-40, False),
+        ("large_overflow", 4, np.float16, "packed", None, 5000, False),
+        ("large_disabled", 4, np.float32, "symmetric", None, None, True),
+    ]
+    for name, bits, dtype, zp_kind, live, scale, disabled in cases:
+        if disabled:
+            monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT", "1")
+        else:
+            monkeypatch.delenv("ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT", raising=False)
+        model, feeds, *_ = _large_nbits_model(
+            bits, 256, dtype, zp_kind, live=live, name=name, scale_override=scale
+        )
+        feeds["a"].fill(0.125)
+        _large_nbits_session(model).run(None, feeds)
+
+
+def test_matmulnbits_large_block_actual_dispatch(tmp_path):
+    trace = tmp_path / "large-nbits.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_matmulnbits_large_block_dispatch_probe",
+         "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=180,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace)},
+    )
+    paths = {}
+    for event in json.loads(trace.read_text()):
+        args = event.get("args", {})
+        if event.get("cat") in {"op.fast", "op.composed"} and args.get("node", "").startswith("large_"):
+            paths[args["node"]] = (event["cat"], args.get("kernel"))
+    for name in ["large_fast_sym", "large_fast_packed", "large_fast_packed_fp16"]:
+        assert paths[name] == ("op.fast", "mlx_dequantize_large_block_matmul")
+    for name in ["large_live_weight", "large_live_scale", "large_live_zp", "large_float_zp",
+                 "large_inexact_bias", "large_nonfinite", "large_subnormal", "large_overflow",
+                 "large_disabled"]:
+        assert paths[name][0] == "op.composed", (name, paths)
+
+
 @pytest.mark.parametrize("op", ["QuantizeLinear", "DequantizeLinear"])
 @pytest.mark.parametrize("shape,axis", [([], 1), ([3], 0), ([3], -1), (["N"], -1)])
 @pytest.mark.parametrize("scalar_vector_param", [False, True])

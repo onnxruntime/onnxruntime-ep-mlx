@@ -77,6 +77,12 @@ Eligible BF16 INT4/INT8 prefill matmuls (block size 32/64/128, at least 32 rows)
 use stock MLX's FP16 compute path by default. Set
 `ONNXRUNTIME_EP_MLX_BF16_QMM_FP16=0` to disable it.
 
+Eligible constant `MatMulNBits` blocks of size 256 or larger use native MLX
+dequantization followed by dense matmul. Set
+`ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT=1` to compare the original path;
+eligibility and precision guards are described in the
+[operator guide](OP_ARCHITECTURE.md#31-quantized-matmul).
+
 Use [tracing](../examples/traces/README.md) to diagnose fallback, fragmentation,
 and compilation. Outputs are not bit-identical to ORT CPU; validate accuracy
 and latency for your model, including long generations.

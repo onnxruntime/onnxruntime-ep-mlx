@@ -6,9 +6,10 @@
 //!     packed uint8 or floating zero points and optional output bias. Dequant is
 //!     w = (q - zp) * scale. For immutable weights and MLX-supported group sizes
 //!     (32/64/128) the weight is repacked ONCE to MLX affine uint32 words + per-block scales/biases
-//!     and run through `mlx_quantized_matmul` (weights stay compressed — the decode memory win). For
-//!     other block sizes or live/intermediate weights, dequantization stays in the MLX graph
-//!     followed by dense matmul, preserving live-value dependencies during compiled replay.
+//!     and run through `mlx_quantized_matmul` (weights stay compressed — the decode memory win).
+//!     Larger blocks with constant, safe quantization parameters use native dequantization with
+//!     repeated 128-element groups, followed by dense matmul. Other block sizes or live/intermediate
+//!     parameters use in-graph dequantization, preserving live dependencies during compiled replay.
 //!   * GatherBlockQuantized — int4 block-quantized embedding gather + dequant, SYMMETRIC (zp=8) and
 //!     ASYMMETRIC (explicit packed-int4 `zero_points`) forms.
 //!   * QuantizeLinear — y = saturate(round(x / scale) + zero_point).
@@ -731,9 +732,8 @@ fn pad_last_dim(
     })
 }
 
-/// Repack ONNX Runtime's block-major uint8 weight to MLX affine uint32 words. Int4 stores two
-/// values per source byte and eight values per word; int8 stores one value per byte and four per
-/// word. Values are packed low-to-high along K. Cached (constant) or kept (dynamic).
+/// Repack ORT's block-major uint8 weight to MLX affine uint32 words. Two-, four-, and eight-bit
+/// values are packed low-to-high along K. Cached (constant) or kept (dynamic).
 fn matmulnbits_repack(
     ctx: &mut TranslationContext,
     n: &NodeDesc,
@@ -915,6 +915,14 @@ fn matmulnbits_scales(
     }
 }
 
+// The caller must provide `count` valid elements; initializer bytes may be unaligned.
+unsafe fn matmulnbits_host_values<T: Copy>(
+    data: *const c_void,
+    count: usize,
+) -> impl Iterator<Item = T> {
+    (0..count).map(move |index| unsafe { data.cast::<T>().add(index).read_unaligned() })
+}
+
 fn matmulnbits_symmetric_biases(
     ctx: &mut TranslationContext,
     n: &NodeDesc,
@@ -933,17 +941,19 @@ fn matmulnbits_symmetric_biases(
     if scales_ref.constant || scales_ref.source == Src::Initializer {
         let host = ctx.raw_host(scales_ref)?;
         let count = (big_n as usize) * (nblocks as usize);
-        if host.count != count {
-            return Err("MatMulNBits: scale count does not match N * nblocks".to_string());
+        if host.count != count || host.data.is_null() {
+            return Err(
+                "MatMulNBits: scales must contain N * nblocks values; check the block geometry"
+                    .to_string(),
+            );
         }
         let multiplier = -((1i64 << (bits - 1)) as f32);
         let shape = [big_n, nblocks];
         let biases = match host.dtype {
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
-                let values = unsafe { std::slice::from_raw_parts(host.data as *const u16, count) };
+                let values = unsafe { matmulnbits_host_values::<u16>(host.data, count) };
                 let biases: Vec<u16> = values
-                    .iter()
-                    .map(|&value| {
+                    .map(|value| {
                         half::f16::from_f32(half::f16::from_bits(value).to_f32() * multiplier)
                             .to_bits()
                     })
@@ -957,10 +967,9 @@ fn matmulnbits_symmetric_biases(
                 ctx.derived_initializer_array(scales_ref, bytes, &shape, host.dtype)?
             }
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
-                let values = unsafe { std::slice::from_raw_parts(host.data as *const u16, count) };
+                let values = unsafe { matmulnbits_host_values::<u16>(host.data, count) };
                 let biases: Vec<u16> = values
-                    .iter()
-                    .map(|&value| {
+                    .map(|value| {
                         half::bf16::from_f32(half::bf16::from_bits(value).to_f32() * multiplier)
                             .to_bits()
                     })
@@ -974,8 +983,8 @@ fn matmulnbits_symmetric_biases(
                 ctx.derived_initializer_array(scales_ref, bytes, &shape, host.dtype)?
             }
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
-                let values = unsafe { std::slice::from_raw_parts(host.data as *const f32, count) };
-                let biases: Vec<f32> = values.iter().map(|&value| value * multiplier).collect();
+                let values = unsafe { matmulnbits_host_values::<f32>(host.data, count) };
+                let biases: Vec<f32> = values.map(|value| value * multiplier).collect();
                 let bytes = unsafe {
                     std::slice::from_raw_parts(
                         biases.as_ptr().cast(),
@@ -1003,21 +1012,23 @@ fn matmulnbits_asymmetric_biases(
     nblocks: i32,
     bits: i64,
     scales2d: mlx::mlx_array,
+    promote_to_f32: bool,
 ) -> Result<mlx::mlx_array, MlxError> {
     let scales_ref = &n.inputs[2];
     let zp_ref = &n.inputs[3];
     let constant = (scales_ref.constant || scales_ref.source == Src::Initializer)
         && (zp_ref.constant || zp_ref.source == Src::Initializer);
     let key = format!(
-        "{}#{}#qab#{big_n}x{nblocks}b{bits}",
+        "{}#{}#qab#{big_n}x{nblocks}b{bits}{}",
         scales_ref.cache_key(),
-        zp_ref.cache_key()
+        zp_ref.cache_key(),
+        if promote_to_f32 { "#fp32" } else { "" }
     );
     if constant && let Some(biases) = ctx.cache_get(&key) {
         return Ok(biases);
     }
     let zp = ctx.resolve(zp_ref)?;
-    if constant && bits != 2 && ctx.dtype_of(zp) == mlx::mlx_dtype__MLX_UINT8 {
+    if constant && bits != 2 && ctx.dtype_of(zp) == mlx::mlx_dtype__MLX_UINT8 && !promote_to_f32 {
         let scales = ctx.raw_host(scales_ref)?;
         let zps = ctx.raw_host(zp_ref)?;
         let count = (big_n as usize) * (nblocks as usize);
@@ -1026,8 +1037,15 @@ fn matmulnbits_asymmetric_biases(
         } else {
             nblocks as usize
         };
-        if scales.count != count || zps.count != (big_n as usize) * zp_cols {
-            return Err("MatMulNBits: asymmetric scale/zero-point count mismatch".to_string());
+        if scales.count != count
+            || scales.data.is_null()
+            || zps.count != (big_n as usize) * zp_cols
+            || zps.data.is_null()
+        {
+            return Err(
+                "MatMulNBits: asymmetric scale/zero-point counts must match the block geometry"
+                    .to_string(),
+            );
         }
         let zp_values = unsafe { std::slice::from_raw_parts(zps.data as *const u8, zps.count) };
         let zp_at = |index: usize| -> f32 {
@@ -1047,12 +1065,10 @@ fn matmulnbits_asymmetric_biases(
         let shape = [big_n, nblocks];
         let biases = match scales.dtype {
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
-                let values =
-                    unsafe { std::slice::from_raw_parts(scales.data as *const u16, count) };
+                let values = unsafe { matmulnbits_host_values::<u16>(scales.data, count) };
                 let biases: Vec<u16> = values
-                    .iter()
                     .enumerate()
-                    .map(|(i, &value)| {
+                    .map(|(i, value)| {
                         half::f16::from_f32(-zp_at(i) * half::f16::from_bits(value).to_f32())
                             .to_bits()
                     })
@@ -1064,12 +1080,10 @@ fn matmulnbits_asymmetric_biases(
                 )
             }
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
-                let values =
-                    unsafe { std::slice::from_raw_parts(scales.data as *const u16, count) };
+                let values = unsafe { matmulnbits_host_values::<u16>(scales.data, count) };
                 let biases: Vec<u16> = values
-                    .iter()
                     .enumerate()
-                    .map(|(i, &value)| {
+                    .map(|(i, value)| {
                         half::bf16::from_f32(-zp_at(i) * half::bf16::from_bits(value).to_f32())
                             .to_bits()
                     })
@@ -1081,12 +1095,10 @@ fn matmulnbits_asymmetric_biases(
                 )
             }
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
-                let values =
-                    unsafe { std::slice::from_raw_parts(scales.data as *const f32, count) };
+                let values = unsafe { matmulnbits_host_values::<f32>(scales.data, count) };
                 let biases: Vec<f32> = values
-                    .iter()
                     .enumerate()
-                    .map(|(i, &value)| -zp_at(i) * value)
+                    .map(|(i, value)| -zp_at(i) * value)
                     .collect();
                 Array::from_data(
                     biases.as_ptr() as *const c_void,
@@ -1104,7 +1116,143 @@ fn matmulnbits_asymmetric_biases(
     let zpf = matmulnbits_zero_points(ctx, n, big_n, nblocks, bits)?;
     let zpf = ctx.astype(zpf, ctx.dtype_of(scales2d))?;
     let neg_zp = ctx.unary(mlx::mlx_negative, zpf)?;
-    mul(ctx, neg_zp, scales2d)
+    let biases = mul(ctx, neg_zp, scales2d)?;
+    if constant && promote_to_f32 {
+        ctx.cache_contiguous(key, biases)
+    } else {
+        Ok(biases)
+    }
+}
+
+fn matmulnbits_large_dequant_scale_key(
+    n: &NodeDesc,
+    big_n: i64,
+    nblocks: i32,
+    repeats: i32,
+    bits: i64,
+) -> String {
+    format!(
+        "{}#{}#large_dequant_scales#{big_n}x{nblocks}x{repeats}b{bits}",
+        n.inputs[2].cache_key(),
+        n.inputs
+            .get(3)
+            .filter(|_| present(n, 3))
+            .map(|input| input.cache_key())
+            .unwrap_or_default()
+    )
+}
+
+fn matmulnbits_large_dequant_supported(
+    ctx: &TranslationContext,
+    n: &NodeDesc,
+    big_n: i64,
+    nblocks: i32,
+    block: i64,
+    bits: i64,
+) -> Result<bool, MlxError> {
+    let constant =
+        |input: &crate::engine::TensorRef| input.constant || input.source == Src::Initializer;
+    if block <= 128
+        || block % 128 != 0
+        || !constant(&n.inputs[1])
+        || !constant(&n.inputs[2])
+        || std::env::var_os("ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT")
+            .is_some_and(|value| value != "0" && !value.is_empty())
+    {
+        return Ok(false);
+    }
+    let zero_points = if present(n, 3) {
+        if !constant(&n.inputs[3]) {
+            return Ok(false);
+        }
+        let host = ctx.raw_host(&n.inputs[3])?;
+        if !is_uint8(host.dtype) {
+            return Ok(false);
+        }
+        let pack = (8 / bits) as usize;
+        let cols = (nblocks as usize).div_ceil(pack);
+        let count = (big_n as usize) * cols;
+        if host.count != count || host.data.is_null() {
+            return Err(format!(
+                "MatMulNBits: packed zero points must contain {count} bytes; check the N and K block geometry"
+            ));
+        }
+        Some(unsafe { std::slice::from_raw_parts(host.data.cast::<u8>(), count) })
+    } else {
+        None
+    };
+    let repeats = (block / 128) as i32;
+    if ctx
+        .cache_get(&matmulnbits_large_dequant_scale_key(
+            n, big_n, nblocks, repeats, bits,
+        ))
+        .is_some()
+    {
+        return Ok(true);
+    }
+    let scales = ctx.raw_host(&n.inputs[2])?;
+    let count = (big_n as usize) * (nblocks as usize);
+    if scales.count != count || (count != 0 && scales.data.is_null()) {
+        return Err(format!(
+            "MatMulNBits: constant scales must contain {count} values; check the N and K block geometry"
+        ));
+    }
+    // Native affine dequantization forms q*scale and -zp*scale separately.
+    // Exclude nonfinite, underflow-prone, or overflowing intermediates.
+    let safe = |value: f32, limit: f32| {
+        value.is_finite()
+            && (value == 0.0 || value.abs() >= f32::MIN_POSITIVE)
+            && f64::from(value.abs()) * ((1u64 << bits) - 1) as f64 <= f64::from(limit)
+    };
+    let valid = match scales.dtype {
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+            let mut values = unsafe { matmulnbits_host_values::<u16>(scales.data, count) };
+            values.all(|v| safe(half::f16::from_bits(v).to_f32(), 65504.0))
+        }
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
+            let mut values = unsafe { matmulnbits_host_values::<u16>(scales.data, count) };
+            values.all(|v| {
+                safe(
+                    half::bf16::from_bits(v).to_f32(),
+                    f32::from_bits(0x7f7f0000),
+                )
+            })
+        }
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+            let values = unsafe { matmulnbits_host_values::<f32>(scales.data, count) };
+            values.enumerate().all(|(index, value)| {
+                if !safe(value, f32::MAX) {
+                    return false;
+                }
+                let Some(zps) = zero_points else {
+                    return true;
+                };
+                let pack = (8 / bits) as usize;
+                let cols = (nblocks as usize).div_ceil(pack);
+                let row = index / nblocks as usize;
+                let col = index % nblocks as usize;
+                let packed = zps[row * cols + col / pack];
+                let zp = (packed >> ((col % pack) * bits as usize)) & ((1u16 << bits) - 1) as u8;
+                f64::from(value * f32::from(zp)) == f64::from(value) * f64::from(zp)
+            })
+        }
+        _ => return Err("MatMulNBits: scales must be fp16, bf16, or fp32".to_string()),
+    };
+    Ok(valid)
+}
+
+fn matmulnbits_repeat_groups(
+    ctx: &mut TranslationContext,
+    values: mlx::mlx_array,
+    key: String,
+    repeats: i32,
+) -> Result<mlx::mlx_array, MlxError> {
+    if let Some(cached) = ctx.cache_get(&key) {
+        return Ok(cached);
+    }
+    let expanded =
+        ctx.emit(|res, stream| unsafe { mlx::mlx_repeat_axis(res, values, repeats, 1, stream) })?;
+    ctx.cache_contiguous(key, expanded)
 }
 
 fn matmulnbits_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
@@ -1132,17 +1280,62 @@ fn matmulnbits_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
 
     // Host repacking must never capture live boundary/intermediate bytes as trace constants.
     // Mutable weights use graph dequantization, including inside compiled replay.
-    let supported = matches!(block, 32 | 64 | 128)
-        && (n.inputs[1].constant || n.inputs[1].source == Src::Initializer);
+    let large_block = matmulnbits_large_dequant_supported(ctx, n, big_n, nblocks, block, bits)?;
+    let supported = large_block
+        || (matches!(block, 32 | 64 | 128)
+            && (n.inputs[1].constant || n.inputs[1].source == Src::Initializer));
     let y = if supported {
-        // Repacked uint32 weight + per-block scales/biases, shared by the explicit-FP16 prefill
-        // route and the activation-dtype `mlx_quantized_matmul` fallback.
+        // Reuse the packed uint32 weight and affine parameters across native paths.
         let w = matmulnbits_repack(ctx, n, big_n, k, block, bits)?;
-        let scales2d = matmulnbits_scales(ctx, n, big_n as i32, nblocks)?;
-        let biases = if has_zp {
-            matmulnbits_asymmetric_biases(ctx, n, big_n as i32, nblocks, bits, scales2d)?
+        let mut scales2d = matmulnbits_scales(ctx, n, big_n as i32, nblocks)?;
+        // Computing -zp*scale in fp16/bf16 can erase a large fraction of a
+        // near-zero weight. Dequantize with fp32 parameters, then round the weight to the
+        // activation dtype before the dense matmul.
+        let promote_to_f32 = large_block && has_zp && act_dt != mlx::mlx_dtype__MLX_FLOAT32;
+        if promote_to_f32 {
+            scales2d = ctx.cache_astype(
+                format!(
+                    "{}#large_dequant_fp32_scales#{big_n}x{nblocks}",
+                    n.inputs[2].cache_key()
+                ),
+                scales2d,
+                mlx::mlx_dtype__MLX_FLOAT32,
+            )?;
+        }
+        let mut biases = if has_zp {
+            matmulnbits_asymmetric_biases(
+                ctx,
+                n,
+                big_n as i32,
+                nblocks,
+                bits,
+                scales2d,
+                promote_to_f32,
+            )?
         } else {
             matmulnbits_symmetric_biases(ctx, n, big_n as i32, nblocks, bits, scales2d)?
+        };
+        let group = if large_block {
+            let repeats = (block / 128) as i32;
+            scales2d = matmulnbits_repeat_groups(
+                ctx,
+                scales2d,
+                matmulnbits_large_dequant_scale_key(n, big_n, nblocks, repeats, bits),
+                repeats,
+            )?;
+            let bias_key = format!(
+                "{}#{}#large_dequant_biases#{big_n}x{nblocks}x{repeats}b{bits}",
+                n.inputs[2].cache_key(),
+                n.inputs
+                    .get(3)
+                    .filter(|_| has_zp)
+                    .map(|input| input.cache_key())
+                    .unwrap_or_default()
+            );
+            biases = matmulnbits_repeat_groups(ctx, biases, bias_key, repeats)?;
+            128
+        } else {
+            block
         };
 
         if explicit_fp16_qmm_eligible(
@@ -1210,18 +1403,53 @@ fn matmulnbits_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
         } else {
             let a2 = ctx.reshape(a, &[m, k as i32])?;
             let a2 = pad_last_dim(ctx, a2, (padded_k - k) as i32, act_dt)?;
-            ctx.mark_fast("mlx_quantized_matmul");
-            quantized_matmul(ctx, a2, w, scales2d, biases, [block, bits], true)?
+            if large_block {
+                let group_size = mlx::mlx_optional_int_ {
+                    value: group as i32,
+                    has_value: true,
+                };
+                let bit_width = mlx::mlx_optional_int_ {
+                    value: bits as i32,
+                    has_value: true,
+                };
+                let output_dtype = mlx::mlx_optional_dtype {
+                    value: act_dt,
+                    has_value: true,
+                };
+                let empty = mlx::mlx_array {
+                    ctx: std::ptr::null_mut(),
+                };
+                let weight = ctx.emit(|res, stream| unsafe {
+                    mlx::mlx_dequantize(
+                        res,
+                        w,
+                        scales2d,
+                        biases,
+                        group_size,
+                        bit_width,
+                        c"affine".as_ptr(),
+                        empty,
+                        output_dtype,
+                        stream,
+                    )
+                })?;
+                let transposed = ctx.transpose(weight, &[1, 0])?;
+                ctx.mark_fast("mlx_dequantize_large_block_matmul");
+                ctx.binary(mlx::mlx_matmul, a2, transposed)?
+            } else {
+                ctx.mark_fast("mlx_quantized_matmul");
+                quantized_matmul(ctx, a2, w, scales2d, biases, [group, bits], true)?
+            }
         }
     } else {
         let a2 = ctx.reshape(a, &[m, k as i32])?;
         let a2 = pad_last_dim(ctx, a2, (padded_k - k) as i32, act_dt)?;
-        // Fallback (block_size mlx_quantized_matmul cannot handle, e.g. 16): dequantize in-graph.
+        // Unsupported block sizes or live/unsafe parameters stay in the graph.
         // Dequant + dense matmul run in the activation's float dtype (fp16/bf16 halves the weight
         // bytes + speeds the matmul; fp32 activations keep fp32 — no change).
         let comp_dt = compute_float_dtype(act_dt);
         ctx.mark_composed(format!(
-            "block_size {block} unsupported by mlx_quantized_matmul → dequant + dense matmul ({})",
+            "block_size {block} or live/unsafe quantization parameters require dequant + dense matmul ({})",
             crate::engine::dtype_name(comp_dt)
         ));
         let wpacked = ctx.resolve(&n.inputs[1])?;
@@ -3399,10 +3627,23 @@ mod compile_shape_safety_tests {
         block_quantized_compile_shape_safety, block_shape_ok, claim_quant_axis,
         gather_block_quantized_compile_shape_safety,
         gather_block_quantized_compile_shape_safety_for, matmulnbits_compile_shape_safety_for,
-        quant_axis, quant_param_shape_ok,
+        matmulnbits_host_values, quant_axis, quant_param_shape_ok,
     };
     use crate::registry::{CompileShapeSafety, NodeView};
     use crate::sys::ort;
+
+    #[test]
+    fn matmulnbits_reads_unaligned_host_scales() {
+        let mut bytes = [0u8; 16];
+        let offset = (0..4)
+            .find(|offset| !(bytes.as_ptr() as usize + offset).is_multiple_of(4))
+            .unwrap();
+        bytes[offset..offset + 4].copy_from_slice(&0.1f32.to_ne_bytes());
+        bytes[offset + 4..offset + 8].copy_from_slice(&(-32.0f32).to_ne_bytes());
+        let values =
+            unsafe { matmulnbits_host_values::<f32>(bytes.as_ptr().add(offset).cast(), 2) };
+        assert_eq!(values.collect::<Vec<_>>(), vec![0.1, -32.0]);
+    }
 
     #[test]
     fn packed_dq_never_enters_capture_even_inside_a_parent() {

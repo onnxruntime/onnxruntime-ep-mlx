@@ -148,7 +148,7 @@ The EP claims only the following ONNX op forms. All other ops remain on CPU.
 
 | ONNX op | Domain | Claimed form | MLX target(s) | Notes |
 |---|---|---|---|---|
-| **MatMulNBits** | `com.microsoft` | int4 block quantized weights, `bits=4`, `block_size=32` | `mlx_quantized_matmul` | Packed uint8 int4 weights are repacked once to MLX affine-quant format and cached persistently on the plan. |
+| **MatMulNBits** | `com.microsoft` | 2/4/8-bit raw packed weights, power-of-two blocks ≥16, fp32/fp16/bf16 | quantized matmul or dequantize + matmul | See the [operator guide](OP_ARCHITECTURE.md#31-quantized-matmul) for dispatch and fallbacks. |
 | **GroupQueryAttention** | `com.microsoft` | Separate/packed QKV; optional paired past caches, rotary caches, bias and Q/K norm; matching `fp32`/`fp16`/`bf16`; live `int32` sequence lengths; causal/bidirectional and local/sliding forms | `mlx_fast_scaled_dot_product_attention` + exact cache-based RoPE | Ragged entries use their own cache-write offsets and rotary positions. Single-batch causal decoder forms retain compiled replay; other supported geometry is eager. |
 | **RMSNormalization** | `ai.onnx` | `axis=-1`, `fp32`/`fp16`/`bf16` | `mlx_fast_rms_norm` | Gamma is cached from live context data on first run. |
 | **SkipSimplifiedLayerNormalization** | `com.microsoft` | supported floating input/skip/gamma | skip-add + `mlx_fast_rms_norm` | Preserves the residual+RMS behavior expected by decoder graphs. |
@@ -246,7 +246,7 @@ distinct from biased signed INT4. No floating cache-output substitution is used.
 
 The compiled plan caches immutable or effectively constant data instead of rebuilding it every token:
 
-- `MatMulNBits` uint8 int4 weights are repacked once to MLX affine-quant format.
+- Eligible constant `MatMulNBits` packed weights are viewed or repacked once in MLX affine format.
 - Cos/sin tables, gammas, embedding tables, and biases are cached once from live context data on first `Run`.
 - The cache belongs to the compiled plan so prefill and decode reuse the same converted data.
 

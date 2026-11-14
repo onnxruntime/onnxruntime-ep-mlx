@@ -68,7 +68,7 @@ The following table is the current support contract. Do not broaden claims witho
 
 | ONNX op | Domain | Claimed ONNX form | MLX op(s) | Notes |
 |---|---|---|---|---|
-| **MatMulNBits** | `com.microsoft` | int4 block quantized weights, `bits=4`, `block_size=32` | `mlx_quantized_matmul` | Packed uint8 int4 weights are repacked once to MLX affine-quant format and cached persistently on the compiled plan. |
+| **MatMulNBits** | `com.microsoft` | 2/4/8-bit weights; power-of-two block size ≥16; fp32/fp16/bf16; optional zero points and output bias | quantized matmul or dequantize + matmul | See [quantized matmul](#31-quantized-matmul) for dispatch and fallbacks. |
 | **GroupQueryAttention** | `com.microsoft` | 9-input separate-QKV form; matching `fp32`/`fp16`/`bf16` Q/K/V/past_k/past_v/cos/sin; `int32` `seqlens_k` and `total_seq`; RoPE applied in-op | `mlx_fast_scaled_dot_product_attention` + `mlx_fast_rope` | Writes present K/V back to the same ORT ctx outputs in `[B, kv_heads, total_seq, head]` native-float layout. This keeps prefill→decode KV handoff layout- and position-continuous. |
 | **RMSNormalization** | `ai.onnx` | Any valid suffix axis; broadcast scale; independent floating X/scale types | Fused last-axis vector form or composed statistics/affine | Live scale remains a dependency. Default epsilon is `1e-5`; explicit stash precision is honored. |
 | **LayerNormalization** | `ai.onnx` | Any valid suffix axis; broadcast scale/optional bias; optional mean/inverse-standard-deviation outputs | Fused last-axis vector Y-only form or composed statistics/affine | Statistics retain stash dtype. Float64 tensors or internal statistics use an isolated MLX CPU stream. |
@@ -863,7 +863,7 @@ Absent attributes are simply not present in the map, so a handler reads an optio
 
 `mlx_dtype_from_onnx()` maps every ONNX tensor element type `mlx-c` can carry to its `mlx_dtype`: `fp32`, `fp16`, **`bf16`**, `fp64`, the signed/unsigned integer widths (`int8/16/32/64`, `uint8/16/32/64`), and `bool`. It is used in input resolution, constant materialization, boundary casts, and copy-out, so **every tensor honors its actual dtype** rather than a hard-coded fp32.
 
-Because MLX carries the resolved dtype through its ops with no per-dtype code, the dtype-generic handlers (elementwise, activation, softmax, normalization, cast) work in fp32, fp16 **and** bf16 with a single implementation. `GroupQueryAttention` also accepts matching fp32/fp16/bf16 tensors end to end. `MatMulNBits` and `GatherBlockQuantized` remain fp32-only where their quantized representations match the cpu-recipe graph.
+Because MLX carries the resolved dtype through its ops with no per-dtype code, the dtype-generic handlers (elementwise, activation, softmax, normalization, cast) work in fp32, fp16 **and** bf16 with a single implementation. `GroupQueryAttention` and `MatMulNBits` also accept matching fp32/fp16/bf16 tensors end to end.
 
 ---
 
@@ -871,9 +871,22 @@ Because MLX carries the resolved dtype through its ops with no per-dtype code, t
 
 ### 3.1 Quantized matmul
 
-`MatMulNBits` is claimed only for the int4 block-32 form. The ONNX packed uint8 weight tensor is repacked once into the affine-quant layout MLX expects, then stored on the compiled plan for reuse across prefill and decode.
+`MatMulNBits` accepts 2/4/8-bit raw packed weights, power-of-two block sizes
+at least 16, symmetric or packed/floating zero points, and optional output
+bias. `g_idx` and prepacked layouts are not claimed. Constant weights with
+block size 32/64/128 use native affine quantized matmul.
 
-Runtime target: `mlx_quantized_matmul`.
+For blocks ≥256, constant weights/scales and absent or constant packed uint8
+zero points can use MLX's native 128-element-group dequantizer: each block's
+scale and affine bias are repeated across its groups, then the transient
+dequantized weight is multiplied using ordinary dense matmul. FP16/BF16
+asymmetric parameters are promoted to FP32 for dequantization and rounded back
+to the activation dtype before multiplication. The route requires finite scales
+without FP32 subnormals or potential affine overflow; FP32 asymmetric
+`scale * zero_point` must also be exactly representable. Live parameters,
+floating zero points and unsafe scales retain the original in-graph
+dequantization path. `ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT=1` selects
+that path for same-binary comparisons.
 
 ### 3.2 Attention and KV cache
 
