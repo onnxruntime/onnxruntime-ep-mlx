@@ -58,7 +58,7 @@ regions have an acyclic dependency graph.
 
 ### 1.5 Fallback
 
-Unclaimed nodes run on ORT CPU. This includes both genuinely unsupported ops and forms that are deliberately excluded from the translator, such as asymmetric `GatherBlockQuantized` with `zero_points`.
+Unclaimed nodes run on ORT CPU. This includes both genuinely unsupported ops and forms that are deliberately excluded from the translator, such as `GatherBlockQuantized` with a non-last quantize axis.
 
 ---
 
@@ -68,12 +68,13 @@ The following table is the current support contract. Do not broaden claims witho
 
 | ONNX op | Domain | Claimed ONNX form | MLX op(s) | Notes |
 |---|---|---|---|---|
-| **MatMulNBits** | `com.microsoft` | int4 block quantized weights, `bits=4`, `block_size=32` | `mlx_quantized_matmul` | Packed uint8 int4 weights are repacked once to MLX affine-quant format and cached persistently on the compiled plan. |
+| **MatMulNBits** | `com.microsoft` | 2/4/8-bit weights; power-of-two block size ≥16; fp32/fp16/bf16; optional zero points and output bias | quantized matmul or dequantize + matmul | See [quantized matmul](#31-quantized-matmul) for dispatch and fallbacks. |
+| **MatMulInteger** | `ai.onnx` | rank-2 int8/uint8 operands with matching static K in 1..=33025; optional scalar or per-row/per-column zero points | exact int32 Metal matvec or chunked fp32 matmul | Larger K and other ranks remain unclaimed. |
 | **GroupQueryAttention** | `com.microsoft` | 9-input separate-QKV form; matching `fp32`/`fp16`/`bf16` Q/K/V/past_k/past_v/cos/sin; `int32` `seqlens_k` and `total_seq`; RoPE applied in-op | `mlx_fast_scaled_dot_product_attention` + `mlx_fast_rope` | Writes present K/V back to the same ORT ctx outputs in `[B, kv_heads, total_seq, head]` native-float layout. This keeps prefill→decode KV handoff layout- and position-continuous. |
 | **RMSNormalization** | `ai.onnx` | Any valid suffix axis; broadcast scale; independent floating X/scale types | Fused last-axis vector form or composed statistics/affine | Live scale remains a dependency. Default epsilon is `1e-5`; explicit stash precision is honored. |
 | **LayerNormalization** | `ai.onnx` | Any valid suffix axis; broadcast scale/optional bias; optional mean/inverse-standard-deviation outputs | Fused last-axis vector Y-only form or composed statistics/affine | Statistics retain stash dtype. Float64 tensors or internal statistics use an isolated MLX CPU stream. |
 | **SkipSimplifiedLayerNormalization** | `com.microsoft` | `fp32`/`fp16`/`bf16` input/skip/gamma, optional bias, inverse statistic and residual output | skip-add + fused RMS normalization or composed saved statistics | Float32 accumulation; live RMS mean output remains unclaimed because its semantics are undefined upstream. |
-| **GatherBlockQuantized** | `com.microsoft` | int4 embedding, symmetric (3-input, `zp=8`) **and** asymmetric (4-input `zero_points`) | gather + int4 dequant | Symmetric: `w=(q-8)·scale`. Asymmetric: `w=(q-zp)·scale`. |
+| **GatherBlockQuantized** | `com.microsoft` | packed uint8 2/4/8-bit data, rank ≥2, `gather_axis=0`, last-axis quantization; default or packed `zero_points` | gather + block dequant | `w=(q-zp)·scale`; default `zp=2^(bits-1)`. |
 | **Softmax** | `ai.onnx` | any valid axis; `fp32`/`fp16`/`bf16` | `mlx_softmax_axis` / `mlx_softmax_axes` | Opset <13 normalizes the complete suffix starting at `axis` (default 1); opset >=13 normalizes one axis (default -1). Legacy multi-axis suffixes use shape-keyed compilation because MLX selects the lowering using singleton extents; single-axis forms retain shapeless compilation. |
 | **NonZero** | `ai.onnx` | schema 9/13; bool, all 8/16/32/64-bit signed/unsigned integers, fp16/fp32/fp64 and (schema 13) bf16 | provider-owned exact eager host scan + int64 MLX output | Live payload determines row-major coordinates and `[rank, count]` shape on every call. Scalar output is `[0, count]` per ONNX, unlike ORT 1.31 CPU's `[1, count]`. |
 | **Unique** | `ai.onnx` | schema 11; bool, all 8/16/32/64-bit signed/unsigned integers, fp16/fp32/fp64; flat or axis slices, scalar/unknown rank/empty shapes, all optional outputs | provider-owned exact eager host sort/group + byte-preserving MLX outputs | [Contracts and authority limits](UNIQUE.md). Live cardinality and exact metadata; recursive eager parent boundaries. Legal NaNs use deterministic NaN-last sorting; NumPy half-axis ordering disagreement is explicit. Future28 dispatch is preserved; bf16 Unique28 remains unclaimed/unvalidated. Native validation pending. |
@@ -943,7 +944,7 @@ Absent attributes are simply not present in the map, so a handler reads an optio
 
 `mlx_dtype_from_onnx()` maps every ONNX tensor element type `mlx-c` can carry to its `mlx_dtype`: `fp32`, `fp16`, **`bf16`**, `fp64`, the signed/unsigned integer widths (`int8/16/32/64`, `uint8/16/32/64`), and `bool`. It is used in input resolution, constant materialization, boundary casts, and copy-out, so **every tensor honors its actual dtype** rather than a hard-coded fp32.
 
-Because MLX carries the resolved dtype through its ops with no per-dtype code, the dtype-generic handlers (elementwise, activation, softmax, normalization, cast) work in fp32, fp16 **and** bf16 with a single implementation. `GroupQueryAttention` also accepts matching fp32/fp16/bf16 tensors end to end. `MatMulNBits` and `GatherBlockQuantized` remain fp32-only where their quantized representations match the cpu-recipe graph.
+Because MLX carries the resolved dtype through its ops with no per-dtype code, the dtype-generic handlers (elementwise, activation, softmax, normalization, cast) work in fp32, fp16 **and** bf16 with a single implementation. `GroupQueryAttention` and `MatMulNBits` also accept matching fp32/fp16/bf16 tensors end to end.
 
 ---
 
@@ -951,9 +952,42 @@ Because MLX carries the resolved dtype through its ops with no per-dtype code, t
 
 ### 3.1 Quantized matmul
 
-`MatMulNBits` is claimed only for the int4 block-32 form. The ONNX packed uint8 weight tensor is repacked once into the affine-quant layout MLX expects, then stored on the compiled plan for reuse across prefill and decode.
+`MatMulNBits` accepts 2/4/8-bit raw packed weights, power-of-two block sizes
+at least 16, symmetric or packed/floating zero points, and optional output
+bias. `g_idx` and prepacked layouts are not claimed. Constant weights with
+block size 32/64/128 use native affine quantized matmul.
 
-Runtime target: `mlx_quantized_matmul`.
+For blocks ≥256, constant weights/scales and absent or constant packed uint8
+zero points can use MLX's native 128-element-group dequantizer: each block's
+scale and affine bias are repeated across its groups, then the transient
+dequantized weight is multiplied using ordinary dense matmul. FP16/BF16
+asymmetric parameters are promoted to FP32 for dequantization and rounded back
+to the activation dtype before multiplication. The route requires finite scales
+without FP32 subnormals or potential affine overflow; FP32 asymmetric
+`scale * zero_point` must also be exactly representable. Live parameters,
+floating zero points and unsafe scales retain the original in-graph
+dequantization path. `ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT=1` selects
+that path for same-binary comparisons.
+
+`MatMulInteger` accepts rank-2 int8/uint8 matrices, including symbolic M/N and
+live weights or scalar/per-axis zero points. K must be static and match on both
+inputs. For K >256, Metal kernels directly accumulate in int32 for up to 16
+rows with constant weights or four rows with live weights; other forms sum exact
+fp32 products in chunks of at most 256, converting each chunk to int32 before
+accumulation. K ≤33025 guarantees that the full sum fits int32
+even for the largest centered 8-bit values; larger or unknown K is unclaimed.
+Known scalar and statically matched per-axis zero-point shapes use
+shape-polymorphic batched chunks in compiled decode, padding a partial final
+chunk with zero. Dynamic per-axis or unknown-rank zero points use shape-keyed
+capture with per-invocation validation; internally produced dynamic geometry
+falls back to eager execution. These forms can fragment a decoder. Each batched
+partial tensor is limited to 64 MiB; oversized compiled decode replays fall
+back to sequential chunks. The constant-weight Metal path caches an additional
+transposed weight.
+Isolated matmuls may be slower than CPU even when keeping a decoder on MLX is
+faster.
+`ONNXRUNTIME_EP_MLX_NO_LARGE_MATMUL_INTEGER=1` disables the new K >256 claims;
+`ONNXRUNTIME_EP_MLX_NO_MATMUL_INTEGER_METAL=1` selects the composed path.
 
 ### 3.2 Attention and KV cache
 
@@ -1045,7 +1079,7 @@ backend limitation.
 
 ### 3.4 Quantized embedding gather
 
-`GatherBlockQuantized` is claimed for both the symmetric int4 embedding form (three inputs, `zp=8`, `w=(q-8)·scale`) and the asymmetric four-input form with explicit `zero_points` (`w=(q-zp)·scale`). The backend performs gather plus int4 dequant, uses the schema's default block size of 128, and returns zero slices for out-of-range indices as required by ORT 1.31. Bounds are checked before narrowing int64 indices, and the result retains the scale tensor's dtype.
+`GatherBlockQuantized` is claimed for packed uint8 data with `bits` 2, 4, or 8 (low bits first), rank ≥2 static data, `gather_axis=0`, and quantization along the last axis, following the ORT CUDA kernel. Without `zero_points` the offset is `2^(bits-1)`; explicit `zero_points` are packed per row with the same bit width and may be padded (`w=(q-zp)·scale`). Aligned rank-2 tables with no zero-point trimming retain shapeless decode: gather preserves the live index dimensions, and MLX Flatten/Unflatten reshape only the static packed/block axes. Index extents and element counts can change on cache hits without freezing output geometry. Partial blocks, padded zero-point trimming, and rank >2 tables remain shape-keyed. The backend performs gather plus block dequant, uses the schema's default block size of 128, and returns zero slices for out-of-range indices as required by ORT 1.31. Bounds are checked before narrowing int64 indices, and the result retains the scale tensor's dtype.
 
 `GatedRMSNorm` supports the ORT 1.31 `activation` attribute: `silu` (default), its `swish` alias, and `sigmoid`. Unknown activations are not claimed. Dynamic leading dimensions are supported with a static feature width; compilation is shape-keyed because grouped reshapes capture concrete runtime geometry. `MRotaryEmbedding` likewise accepts dynamic batch/sequence dimensions with static head and rotary widths.
 
@@ -1214,7 +1248,7 @@ For the data that justified the pivot, see [`docs/MLX_EVALUATION.md`](./MLX_EVAL
 
 | Follow-up | Current behavior |
 |---|---|
-| `GatherBlockQuantized` with explicit `zero_points` | Not claimed; CPU fallback. |
+| `GatherBlockQuantized` with int4/uint4/FP8/FP4 data, a non-last quantize axis, or dynamic data shapes | Not claimed; CPU fallback. |
 | Additional decoder ops | Not claimed unless/until an MLX translation and tests are added. |
 | Further fp32 drift analysis | Current drift is accepted after the first 14 CPU-matching tokens; keep monitoring with E2E tests. |
 | Broader model-family coverage | Out of scope for the current claim table; CPU fallback remains the default. |

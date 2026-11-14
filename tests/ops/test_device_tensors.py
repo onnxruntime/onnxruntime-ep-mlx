@@ -1,8 +1,12 @@
 """Public ORT device allocation, ownership and transfers (separate opt-in process)."""
 
 import gc
+import json
 import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -335,9 +339,10 @@ def test_float64_upload_reshape_download_and_session_lifetime():
 
 
 @pytest.mark.parametrize("compiled", [False, True])
-def test_quantized_device_output_outlives_initializer_storage(monkeypatch, compiled):
+@pytest.mark.parametrize("block", [32, 256])
+def test_quantized_device_output_outlives_initializer_storage(monkeypatch, compiled, block):
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "0" if compiled else "1")
-    k, n, block = 512, 128, 32
+    k, n = 512, 128
     graph = helper.make_graph(
         [
             helper.make_node(
@@ -391,6 +396,142 @@ def test_quantized_device_output_outlives_initializer_storage(monkeypatch, compi
     del binding, model, x, proto, graph
     gc.collect()
     np.testing.assert_array_equal(state.numpy(), np.full((2, n), k * 0.25))
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("rows", [2, 7])
+def test_integer_device_output_outlives_cached_weights(monkeypatch, compiled, rows):
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "0" if compiled else "1")
+    rng = np.random.default_rng(rows)
+    k, n = 513, 17
+    a = rng.integers(0, 256, (rows, k), dtype=np.uint8)
+    weight = rng.integers(-128, 128, (k, n), dtype=np.int8)
+    zero = rng.integers(-128, 128, (n,), dtype=np.int8)
+    expected = ((a.astype(np.int64) - 117) @
+                (weight.astype(np.int64) - zero.astype(np.int64))).astype(np.int32)
+    graph = helper.make_graph(
+        [helper.make_node("MatMulInteger", ["a", "weight", "az", "bz"], ["y"])],
+        "device-integer-initializer",
+        [helper.make_tensor_value_info("a", TensorProto.UINT8, [rows, k])],
+        [helper.make_tensor_value_info("y", TensorProto.INT32, [rows, n])],
+        [
+            numpy_helper.from_array(weight, "weight"),
+            numpy_helper.from_array(np.array(117, np.uint8), "az"),
+            numpy_helper.from_array(zero, "bz"),
+        ],
+    )
+    proto = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 21)], ir_version=10,
+    )
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    model = ort.InferenceSession(
+        proto.SerializeToString(), options, providers=["MLXExecutionProvider"],
+        enable_fallback=False,
+    )
+    model.disable_fallback()
+    device_input = ort.OrtValue.ortvalue_from_shape_and_type(
+        a.shape, a.dtype, memory_info=memory_info()
+    )
+    device_input.update_inplace(a)
+    output = ort.OrtValue.ortvalue_from_shape_and_type(
+        [rows, n], np.int32, memory_info=memory_info()
+    )
+    binding = model.io_binding()
+    binding.bind_ortvalue_input("a", device_input)
+    binding.bind_ortvalue_output("y", output)
+    model.run_with_iobinding(binding)
+    del binding, model, device_input, proto, graph
+    gc.collect()
+    np.testing.assert_array_equal(output.numpy(), expected)
+
+
+@pytest.mark.parametrize("first_empty", [False, True])
+def test_integer_device_empty_decode_replay(first_empty):
+    k, columns = 257, 3
+    embedding = np.full((5, 64), 0.1, np.float32)
+    weight = np.ones((k, columns), np.uint8)
+    graph = helper.make_graph(
+        [
+            helper.make_node("Gather", ["embedding", "input_ids"], ["q"], axis=0),
+            helper.make_node(
+                "GroupQueryAttention", ["q", "q", "q", "pk", "pv", "lengths", "total"],
+                ["attention", "present_k", "present_v"], domain="com.microsoft",
+                num_heads=1, kv_num_heads=1, do_rotary=0,
+            ),
+            helper.make_node("MatMulInteger", ["a", "weight"], ["result"], name="integer_aux"),
+        ],
+        "device_integer_decode",
+        [
+            helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1]),
+            helper.make_tensor_value_info("pk", TensorProto.FLOAT, [1, 1, 16, 64]),
+            helper.make_tensor_value_info("pv", TensorProto.FLOAT, [1, 1, 16, 64]),
+            helper.make_tensor_value_info("lengths", TensorProto.INT32, [1]),
+            helper.make_tensor_value_info("total", TensorProto.INT32, [1]),
+            helper.make_tensor_value_info("a", TensorProto.UINT8, ["rows", k]),
+        ],
+        [
+            helper.make_tensor_value_info("attention", TensorProto.FLOAT, [1, 1, 64]),
+            helper.make_tensor_value_info("present_k", TensorProto.FLOAT, [1, 1, 16, 64]),
+            helper.make_tensor_value_info("present_v", TensorProto.FLOAT, [1, 1, 16, 64]),
+            helper.make_tensor_value_info("result", TensorProto.INT32, ["rows", columns]),
+        ],
+        [numpy_helper.from_array(embedding, "embedding"), numpy_helper.from_array(weight, "weight")],
+    )
+    proto = helper.make_model(
+        graph, ir_version=10,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+    )
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    session = ort.InferenceSession(
+        proto.SerializeToString(), options, providers=["MLXExecutionProvider"],
+        enable_fallback=False,
+    )
+    session.disable_fallback()
+    host_inputs = {
+        "input_ids": np.array([[2]], np.int64),
+        "pk": np.zeros((1, 1, 16, 64), np.float32),
+        "pv": np.zeros((1, 1, 16, 64), np.float32),
+        "lengths": np.array([0], np.int32),
+        "total": np.array([1], np.int32),
+    }
+    for rows in ([0, 2, 3] if first_empty else [2, 0, 3]):
+        data = np.ones((rows, k), np.uint8)
+        device_input = ort.OrtValue.ortvalue_from_shape_and_type(
+            data.shape, data.dtype, memory_info=memory_info()
+        )
+        device_input.update_inplace(data)
+        binding = session.io_binding()
+        for name, value in host_inputs.items():
+            binding.bind_cpu_input(name, value)
+        binding.bind_ortvalue_input("a", device_input)
+        for name in ("attention", "present_k", "present_v", "result"):
+            binding.bind_output(name, "cpu")
+        session.run_with_iobinding(binding)
+        result = binding.copy_outputs_to_cpu()[-1]
+        assert result.shape == (rows, columns)
+        np.testing.assert_array_equal(result, np.full((rows, columns), k, np.int32))
+
+
+@pytest.mark.parametrize("first_empty", [False, True])
+def test_integer_device_empty_decode_trace(tmp_path, first_empty):
+    trace = tmp_path / "empty_device_mmi_trace.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_integer_device_empty_decode_replay[{first_empty}]",
+         "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace),
+             "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0"},
+    )
+    paths = [event["args"] for event in json.loads(trace.read_text())
+             if event.get("cat") == "ep.path"
+             and "integer_aux" in event.get("args", {}).get("node_names", "")]
+    expected = ["eager", "decode", "decode"] if first_empty else ["decode", "eager", "decode"]
+    assert [path["path"] for path in paths] == expected, paths
+    assert paths[-1]["cache"] == "HIT", paths
 
 
 def test_memory_pattern_offsets_across_partitions():

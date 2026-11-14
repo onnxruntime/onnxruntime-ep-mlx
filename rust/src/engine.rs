@@ -408,6 +408,8 @@ pub struct CompiledSubgraph {
     pub dyn_inputs: Vec<DynInput>,
     /// External boundary outputs, in closure append order.
     pub ext_outputs: Vec<OutRef>,
+    /// Extra partial outputs checked for workspace size before compiled evaluation.
+    pub workspace_guards: usize,
     /// Transient MLX handles created during the trace; the compiled graph references them after the
     /// thunk returns, so they must outlive it (freed once with the plan).
     pub trace_transient: Vec<Array>,
@@ -450,6 +452,7 @@ impl CompiledSubgraph {
             closure: None,
             dyn_inputs: Vec::new(),
             ext_outputs: Vec::new(),
+            workspace_guards: 0,
             trace_transient: Vec::new(),
             payload: None,
             synth_ropes: Vec::new(),
@@ -840,6 +843,8 @@ pub struct TranslationContext<'a> {
     /// `(present_output_name, past_input_ctx_index)`. Collected here (not written straight to a plan
     /// slot) so the unified core can hand them to whichever `CompiledSubgraph` slot it is tracing.
     compiled_kv_present: Vec<(String, usize)>,
+    /// Lazy partial outputs used for compiled workspace checks.
+    compiled_workspace_guards: Vec<mlxsys::mlx_array>,
     /// True while translating inside ANY SHAPE-KEYED compiled subgraph trace (`CompiledConfig::general`
     /// or `CompiledConfig::prefill` — both `ShapeMode::ShapeKeyed`), as opposed to a SHAPELESS decode
     /// trace or plain eager (non-compiled) translation. Set once, unconditionally, from `cfg.shape_mode`
@@ -888,6 +893,7 @@ impl<'a> TranslationContext<'a> {
             borrowed_runtime_inputs: false,
             in_general_trace: false,
             compiled_kv_present: Vec::new(),
+            compiled_workspace_guards: Vec::new(),
             shape_keyed_compile: false,
             in_compiled_trace: false,
             empty_scan_template: false,
@@ -2727,6 +2733,14 @@ impl<'a> TranslationContext<'a> {
         std::mem::take(&mut self.compiled_kv_present)
     }
 
+    pub(crate) fn guard_compiled_workspace(&mut self, partial: mlxsys::mlx_array) {
+        self.compiled_workspace_guards.push(partial);
+    }
+
+    pub(crate) fn compiled_workspace_guard_count(&self) -> usize {
+        self.compiled_workspace_guards.len()
+    }
+
     /// Seed an env binding (the compiled-closure placeholders: dynamic ctx inputs + pre-sliced RoPE
     /// rows). `raw` is a borrowed handle owned by the trace arena.
     pub(crate) fn seed(&mut self, name: String, raw: mlxsys::mlx_array) {
@@ -2781,6 +2795,9 @@ impl<'a> TranslationContext<'a> {
                 casted
             };
             res.append(casted);
+        }
+        for &partial in &self.compiled_workspace_guards {
+            res.append(partial);
         }
         Ok(res)
     }
