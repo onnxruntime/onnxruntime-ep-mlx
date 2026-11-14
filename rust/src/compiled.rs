@@ -819,6 +819,13 @@ pub fn try_compiled(
     let mut input = VectorArray::new();
     {
         let dyn_inputs = slot.get(unsafe { &*plan_ptr }).dyn_inputs.clone();
+        // Native ONNX Attention supports empty past caches without freezing output geometry.
+        // GQA append/writeback and integer-matmul zero outputs require eager empty calls.
+        let reject_empty = cfg.shape_mode == ShapeMode::Shapeless
+            && unsafe { &*plan_ptr }
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op_type.as_str(), "GroupQueryAttention" | "MatMulInteger"));
         let stable_cross_indices = if unsafe { &*plan_ptr }.stable_cross_cache_enabled {
             unsafe { &*plan_ptr }.stable_cross_ctx_indices.clone()
         } else {
@@ -827,7 +834,7 @@ pub fn try_compiled(
         for di in &dyn_inputs {
             let value = read_ctx_input_value(api, kctx, di.ctx_index)?;
             if let Some(array) = crate::device::array(unsafe { &*api }, value)? {
-                if cfg.shape_mode == ShapeMode::Shapeless && array.shape().contains(&0) {
+                if reject_empty && array.shape().contains(&0) {
                     return Ok(false);
                 }
                 input.append(array.as_raw());
@@ -849,7 +856,7 @@ pub fn try_compiled(
             }
             // Empty boundaries can become read-only K/V through intermediate elementwise ops.
             // Never replay the decoder trace's total-S append or delta writeback for that call.
-            if cfg.shape_mode == ShapeMode::Shapeless && shape.contains(&0) {
+            if reject_empty && shape.contains(&0) {
                 return Ok(false);
             }
             let ishape: Vec<i32> = shape
