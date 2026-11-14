@@ -172,20 +172,25 @@ def _gather_nbits_model(bits, shape, block, zp, dtype=np.float32, indices=None,
     offsets = zps if zp else np.full_like(zps, 1 << (bits - 1))
     table = ((codes.astype(np.float32) - np.repeat(offsets, block, -1)[..., :width])
              * np.repeat(scales.astype(np.float32), block, -1)[..., :width]).astype(dtype)
-    indices = np.array([[2, -1, 0], [7, -9, 1]], np.int64) if indices is None else indices
     inits = [numpy_helper.from_array(_pack_nbits(codes, bits), "data"),
              numpy_helper.from_array(scales, "scales")]
     names = ["data", "indices", "scales"]
     if zp:
         inits.append(numpy_helper.from_array(_pack_nbits(zps, bits), "zp"))
         names.append("zp")
-    tensor_type = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
-    node = helper.make_node("GatherBlockQuantized", names, ["y"], domain="com.microsoft",
-                            bits=bits, block_size=block, gather_axis=gather_axis,
-                            quantize_axis=quantize_axis)
+    indices = np.array([[2, -1, 0], [7, -9, 1]], np.int64) if indices is None else indices
+    bf16 = np.dtype(dtype) == np.dtype(ml_dtypes.bfloat16)
+    tensor_type = TensorProto.FLOAT if bf16 else helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    nodes = [helper.make_node("GatherBlockQuantized", names, ["y_bf16" if bf16 else "y"],
+                              domain="com.microsoft", bits=bits, block_size=block,
+                              gather_axis=gather_axis, quantize_axis=quantize_axis)]
+    if bf16:
+        # Python ORT cannot return BF16; the exact widening Cast keeps every BF16 bit observable.
+        nodes.append(helper.make_node("Cast", ["y_bf16"], ["y"], to=TensorProto.FLOAT))
+    index_type = helper.np_dtype_to_tensor_dtype(indices.dtype)
     model = helper.make_model(
-        helper.make_graph([node], "gather_nbits",
-                          [helper.make_tensor_value_info("indices", TensorProto.INT64, None)],
+        helper.make_graph(nodes, "gather_nbits",
+                          [helper.make_tensor_value_info("indices", index_type, None)],
                           [helper.make_tensor_value_info("y", tensor_type, None)], inits),
         opset_imports=[helper.make_opsetid("", 24), helper.make_opsetid("com.microsoft", 1)],
         ir_version=11,
@@ -193,13 +198,13 @@ def _gather_nbits_model(bits, shape, block, zp, dtype=np.float32, indices=None,
     valid = (indices >= -shape[0]) & (indices < shape[0])
     expected = table[np.where(valid, indices, 0)]
     expected[~valid] = 0
-    return model, {"indices": indices}, expected
+    return model, {"indices": indices}, expected.astype(np.float32) if bf16 else expected
 
 
 @pytest.mark.parametrize("bits", [2, 4, 8])
 @pytest.mark.parametrize("shape", [(5, 72), (5, 3, 40)])
 @pytest.mark.parametrize("zp", [False, True])
-@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, ml_dtypes.bfloat16])
 def test_gather_block_nbits_rank_and_zero_points(bits, shape, zp, dtype):
     model, feeds, expected = _gather_nbits_model(bits, shape, 16, zp, dtype)
     m.assert_mlx_claims(model, feeds)
@@ -212,6 +217,18 @@ def test_gather_block_nbits_rank_and_zero_points(bits, shape, zp, dtype):
     empty = np.zeros((0, 2), np.int64)
     assert session.run(None, {"indices": empty})[0].shape == (0, 2) + shape[1:]
 
+
+@pytest.mark.parametrize("bits", [2, 4, 8])
+@pytest.mark.parametrize("zp", [False, True])
+def test_gather_block_nbits_bf16_rank4_int32(bits, zp):
+    indices = np.array([[3, -4], [4, 0], [-5, 1]], np.int32)
+    model, feeds, expected = _gather_nbits_model(bits, (4, 2, 3, 40), 32, zp,
+                                                 ml_dtypes.bfloat16, indices=indices)
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    actual = ort.InferenceSession(model, options, providers=["MLXExecutionProvider"]).run(None, feeds)[0]
+    assert actual.shape == (3, 2, 2, 3, 40) and not actual[1, 0].any() and not actual[2, 0].any()
+    np.testing.assert_array_equal(actual, expected)
 
 @pytest.mark.parametrize("bits", [2, 8])
 def test_gather_block_nbits_matches_cpu(bits):
