@@ -230,6 +230,131 @@ def test_gather_block_nbits_bf16_rank4_int32(bits, zp):
     assert actual.shape == (3, 2, 2, 3, 40) and not actual[1, 0].any() and not actual[2, 0].any()
     np.testing.assert_array_equal(actual, expected)
 
+
+@pytest.mark.parametrize("bits", [2, 4, 8])
+@pytest.mark.parametrize("zp", [False, True])
+@pytest.mark.parametrize("dtype", [np.float32, np.float16, ml_dtypes.bfloat16])
+def test_gather_block_decode_live_index_shapes(bits, zp, dtype):
+    model, _, embedding = _gather_nbits_model(
+        bits, (5, 64), 16, zp, dtype, indices=np.array([[2]], np.int64),
+    )
+    proto = onnx.load_from_string(model)
+    gather = proto.graph.node[0]
+    gather.name = "decode_embedding"
+    gather.input[1] = "input_ids"
+    gather.output[0] = "embedding"
+    aux = helper.make_node(
+        "GatherBlockQuantized", list(gather.input), ["aux_embedding"],
+        name="aux_embedding", domain="com.microsoft", bits=bits, block_size=16,
+    )
+    aux.input[1] = "aux"
+    tensor_type = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    nodes = [
+        gather,
+        helper.make_node(
+            "GroupQueryAttention",
+            ["embedding", "embedding", "embedding", "pk", "pv", "lengths", "total"],
+            ["attention", "present_k", "present_v"], name="decode_attention",
+            domain="com.microsoft", num_heads=1, kv_num_heads=1, do_rotary=0,
+        ),
+        aux,
+        helper.make_node("Relu", ["aux_embedding"], ["aux_result"], name="aux_relu"),
+    ]
+    outputs = []
+    for name, shape in [
+        ("attention", [1, 1, 64]), ("present_k", [1, 1, 16, 64]),
+        ("present_v", [1, 1, 16, 64]), ("aux_result", ["aux0", "aux1", 64]),
+    ]:
+        if dtype == ml_dtypes.bfloat16:
+            nodes.append(helper.make_node("Cast", [name], [name + "_fp32"], to=TensorProto.FLOAT))
+            name += "_fp32"
+        outputs.append(helper.make_tensor_value_info(
+            name, TensorProto.FLOAT if dtype == ml_dtypes.bfloat16 else tensor_type, shape,
+        ))
+    proto.graph.CopyFrom(helper.make_graph(
+        nodes, "gbq_decode_live_shapes", [
+            helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1]),
+            helper.make_tensor_value_info("aux", TensorProto.INT64, ["aux0", "aux1"]),
+            helper.make_tensor_value_info("pk", tensor_type, [1, 1, 16, 64]),
+            helper.make_tensor_value_info("pv", tensor_type, [1, 1, 16, 64]),
+            helper.make_tensor_value_info("lengths", TensorProto.INT32, [1]),
+            helper.make_tensor_value_info("total", TensorProto.INT32, [1]),
+        ], outputs, list(proto.graph.initializer),
+    ))
+    feeds = {
+        "input_ids": np.array([[2]], np.int64),
+        "pk": np.zeros((1, 1, 16, 64), dtype),
+        "pv": np.zeros((1, 1, 16, 64), dtype),
+    }
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    session = ort.InferenceSession(proto.SerializeToString(), options,
+                                   providers=["MLXExecutionProvider"])
+    cpu_options = ort.SessionOptions()
+    cpu_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    cpu = ort.InferenceSession(proto.SerializeToString(), cpu_options,
+                                providers=["CPUExecutionProvider"]) if dtype == np.float32 else None
+    for step, shape in enumerate([(1, 2), (2, 1), (2, 3), (0, 2), (1, 1), (1, 2), (2, 1)]):
+        indices = np.resize(np.array([1, -1, 7, -9, 0, 2], np.int64), shape)
+        feeds.update(aux=indices, lengths=np.array([step], np.int32),
+                     total=np.array([step + 1], np.int32))
+        if dtype == ml_dtypes.bfloat16:
+            # Native BF16 cache inputs are required for the shared-KV decode detector.
+            binding = session.io_binding()
+            for name, value in feeds.items():
+                if value.dtype == np.dtype(ml_dtypes.bfloat16):
+                    binding.bind_input(name, "cpu", 0, TensorProto.BFLOAT16, value.shape,
+                                       value.ctypes.data)
+                else:
+                    binding.bind_cpu_input(name, value)
+            for output in session.get_outputs():
+                binding.bind_output(output.name, "cpu")
+            session.run_with_iobinding(binding)
+            results = binding.copy_outputs_to_cpu()
+        else:
+            results = session.run(None, feeds)
+        actual = results[-1]
+        _, _, expected = _gather_nbits_model(bits, (5, 64), 16, zp, dtype, indices=indices)
+        assert actual.shape == shape + (64,)
+        np.testing.assert_array_equal(actual, np.maximum(expected, 0))
+        # The past cache is zero: the current value's softmax weight is 1/(1+past*exp(-q.k/8)).
+        score = np.square(embedding.astype(np.float32)).sum(axis=-1, keepdims=True) / 8
+        attention = (embedding.astype(np.float32) / (1 + step * np.exp(-score))).astype(dtype)
+        np.testing.assert_allclose(results[0].astype(np.float32), attention.astype(np.float32),
+                                   rtol=0.01, atol=0.01)
+        cache = np.zeros((1, 1, 16, 64), embedding.dtype)
+        cache[:, :, step:step + 1] = embedding.reshape(1, 1, 1, 64)
+        for present in results[1:3]:
+            np.testing.assert_array_equal(present, cache)
+        if cpu is not None:
+            for result, reference in zip(results, cpu.run(None, feeds)):
+                assert result.shape == reference.shape
+                np.testing.assert_allclose(result, reference, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("bits", [2, 4, 8])
+@pytest.mark.parametrize("zp", [False, True])
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_gather_block_decode_live_index_shapes_trace(tmp_path, bits, zp, dtype):
+    trace = tmp_path / "gbq_decode.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_gather_block_decode_live_index_shapes[{dtype}-{zp}-{bits}]",
+         "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace),
+             "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0"},
+    )
+    paths = [event["args"] for event in json.loads(trace.read_text())
+             if event.get("cat") == "ep.path"
+             and "aux_embedding" in event.get("args", {}).get("node_names", "")]
+    assert len(paths) == 7, paths
+    # Empty inputs use the existing per-call eager route, without invalidating the decode closure.
+    assert [path["path"] for path in paths] == ["decode"] * 3 + ["eager"] + ["decode"] * 3, paths
+    assert [path["cache"] for path in paths] == ["MISS", "HIT", "HIT", "n/a", "HIT", "HIT", "HIT"], paths
+
+
 @pytest.mark.parametrize("bits", [2, 8])
 def test_gather_block_nbits_matches_cpu(bits):
     model, feeds, expected = _gather_nbits_model(bits, (5, 64), 32, True,
