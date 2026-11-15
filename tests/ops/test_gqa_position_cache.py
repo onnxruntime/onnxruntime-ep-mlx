@@ -721,24 +721,29 @@ def test_gqa_sliding_bias_absolute_columns(dtype, batch, seq, cap, window, broad
                                            rtol=3e-3, atol=3e-3)
 
 
-def _qwen_layer_model(window):
+def _qwen_layer_model(window, mask_lengths=False):
     info, T = onnx.helper.make_tensor_value_info, onnx.TensorProto
     rng = np.random.default_rng(156)
     inputs = [info("q", T.FLOAT, ["batch", "seq", 64]), info("k", T.FLOAT, ["batch", "seq", 32]),
               info("v", T.FLOAT, ["batch", "seq", 32]), info("pos", T.INT64, ["batch", "seq"]),
               info("pk", T.FLOAT, ["batch", 1, "cap", 32]), info("pv", T.FLOAT, ["batch", 1, "cap", 32]),
+              info("mask", T.INT64, ["batch", "total"]) if mask_lengths else
               info("lengths", T.INT32, ["batch", 1]), info("total", T.INT32, [1])]
     init = [onnx.numpy_helper.from_array(a, n) for n, a in [
         ("cos", rng.uniform(0.5, 1.5, (64, 16)).astype(np.float32)),
         ("sin", rng.uniform(-0.5, 0.5, (64, 16)).astype(np.float32)),
         ("gamma", rng.uniform(0.5, 1.5, 64).astype(np.float32)),
-        ("pos_shape", np.array([0, -1], np.int64))]]
+        ("pos_shape", np.array([0, -1], np.int64)), ("one", np.array([1], np.int64))]]
     nodes = [
         onnx.helper.make_node("Reshape", ["pos", "pos_shape"], ["pos2"]),
         onnx.helper.make_node("RotaryEmbedding", ["q", "pos2", "cos", "sin"], ["qr"],
                               domain="com.microsoft", num_heads=2),
         onnx.helper.make_node("RotaryEmbedding", ["k", "pos2", "cos", "sin"], ["kr"],
                               domain="com.microsoft", num_heads=1),
+        # GenAI derives seqlens_k from attention_mask inside the decoder partition.
+        *([onnx.helper.make_node("ReduceSum", ["mask", "one"], ["mask_sum"]),
+           onnx.helper.make_node("Sub", ["mask_sum", "one"], ["lengths64"]),
+           onnx.helper.make_node("Cast", ["lengths64"], ["lengths"], to=T.INT32)] if mask_lengths else []),
         onnx.helper.make_node("GroupQueryAttention", ["qr", "kr", "v", "pk", "pv", "lengths", "total"],
                               ["y", "present_k", "present_v"], domain="com.microsoft",
                               num_heads=2, kv_num_heads=1, local_window_size=window),
@@ -758,7 +763,8 @@ def _qwen_layer_model(window):
 @pytest.mark.skipif(os.environ.get("MLX_QWEN_LAYER_CHILD") != "1", reason="run by trace test")
 def test_qwen_layer_decode_child():
     window, batch = int(os.environ["MLX_QWEN_WINDOW"]), int(os.environ["MLX_QWEN_BATCH"])
-    model = _qwen_layer_model(window)
+    mask = os.environ.get("MLX_QWEN_MASK") == "1"
+    model = _qwen_layer_model(window, mask)
     session = _strict_session(model)
     session.disable_fallback()
     rng = np.random.default_rng(7)
@@ -771,8 +777,9 @@ def test_qwen_layer_decode_child():
                      k=rng.normal(size=(batch, seq, 32)).astype(np.float32),
                      v=rng.normal(size=(batch, seq, 32)).astype(np.float32),
                      pos=np.tile(np.arange(total - seq, total, dtype=np.int64), (batch, 1)),
-                     pk=pk, pv=pv, lengths=np.full((batch, 1), total - 1, np.int32),
-                     total=np.array([total], np.int32))
+                     pk=pk, pv=pv)
+        feeds.update(dict(mask=np.ones((batch, total), np.int64)) if mask else
+                     dict(lengths=np.full((batch, 1), total - 1, np.int32)), total=np.array([total], np.int32))
         actual = session.run(None, {k: v.copy() for k, v in feeds.items()})
         expected = m.run_cpu(model, {k: v.copy() for k, v in feeds.items()})
         np.testing.assert_allclose(actual[0], expected[0], rtol=1e-4, atol=1e-4, err_msg=f"total={total}")
@@ -780,22 +787,27 @@ def test_qwen_layer_decode_child():
             np.testing.assert_allclose(got[:, :, :total], want[:, :, :total], rtol=1e-5, atol=1e-5)
         pk, pv = expected[1], expected[2]
     # Compiled GQA ignores seqlens values; the replay guard must still reject a mismatch.
-    feeds["lengths"][:] = total
+    if mask:
+        feeds["mask"][:, 0] = 0
+    else:
+        feeds["lengths"][:] = total
     if batch == 1:
         with pytest.raises(Exception, match="inconsistent sequence lengths"):
             session.run(None, feeds)
 
 
-@pytest.mark.parametrize("window,batch,compiled", [(32768, 1, True), (-1, 1, True),
-                                                   (5, 1, False), (32768, 2, False)])
-def test_qwen_layer_decode_compiles(tmp_path, window, batch, compiled):
+@pytest.mark.parametrize("window,batch,mask,compiled", [
+    (32768, 1, False, True), (-1, 1, False, True), (5, 1, False, False), (32768, 2, False, False),
+    (32768, 1, True, True)])
+def test_qwen_layer_decode_compiles(tmp_path, window, batch, mask, compiled):
     trace = tmp_path / "qwen_layer.json"
     result = subprocess.run(
         [sys.executable, "-m", "pytest", f"{Path(__file__)}::test_qwen_layer_decode_child",
          "-q", "-p", "no:cacheprovider"],
         check=False, timeout=120, capture_output=True, text=True,
         env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace), "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0",
-             "MLX_QWEN_LAYER_CHILD": "1", "MLX_QWEN_WINDOW": str(window), "MLX_QWEN_BATCH": str(batch)},
+             "MLX_QWEN_LAYER_CHILD": "1", "MLX_QWEN_WINDOW": str(window), "MLX_QWEN_BATCH": str(batch),
+             "MLX_QWEN_MASK": str(int(mask))},
     )
     assert result.returncode == 0, result.stdout + result.stderr
     events = json.loads(trace.read_text())
@@ -807,3 +819,23 @@ def test_qwen_layer_decode_compiles(tmp_path, window, batch, compiled):
     else:
         # Past the window, or with batch > 1, compiled GQA would ignore live geometry.
         assert len(decode) < 6
+
+
+def test_qwen_layer_gathered_positions_reach_cache_end():
+    # Reshaped [batch, seq] positions gather one cache row each, so the last rows are valid.
+    model = _qwen_layer_model(-1)
+    rng = np.random.default_rng(11)
+    feeds = dict(q=rng.normal(size=(1, 3, 64)).astype(np.float32),
+                 k=rng.normal(size=(1, 3, 32)).astype(np.float32),
+                 v=rng.normal(size=(1, 3, 32)).astype(np.float32),
+                 pos=np.array([[61, 62, 63]], np.int64),
+                 pk=np.zeros((1, 1, 4, 32), np.float32), pv=np.zeros((1, 1, 4, 32), np.float32),
+                 lengths=np.array([[2]], np.int32), total=np.array([3], np.int32))
+    session = _strict_session(model)
+    session.disable_fallback()
+    actual = session.run(None, {k: v.copy() for k, v in feeds.items()})
+    expected = m.run_cpu(model, {k: v.copy() for k, v in feeds.items()})
+    np.testing.assert_allclose(actual[0], expected[0], rtol=1e-4, atol=1e-4)
+    feeds["pos"] = np.array([[62, 63, 64]], np.int64)
+    with pytest.raises(Exception, match="position_ids exceed"):
+        session.run(None, feeds)

@@ -1000,8 +1000,10 @@ dimension may be non-singleton or dynamic; at runtime there must be exactly
 [ORT CUDA input checks](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/contrib_ops/cpu/bert/group_query_attention_helper.h#L308-L326).
 Causal batch-1 decode with a KV cache compiles shapelessly, including padded
 `seqlens_k`, symbolic batch and a `local_window_size` the valid prefix has not
-reached. Each compiled run first checks that the attention operands have batch 1
-and the window still covers the whole prefix; otherwise it runs eagerly, so
+reached. Each compiled run first checks that the attention operands have batch 1,
+`seqlens_k` equals `total_sequence_length - 1` (evaluated on the host through
+integer chains such as `Cast(ReduceSum(attention_mask) - 1)`), and the window
+still covers the whole prefix; otherwise it runs eagerly, so
 live sequence lengths and windows stay exact. Full-head, non-interleaved
 `RotaryEmbedding` with position IDs (directly or through a boundary reshape)
 joins the same closure.

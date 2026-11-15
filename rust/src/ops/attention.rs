@@ -2157,7 +2157,8 @@ fn validate_rotary_positions(ctx: &mut TranslationContext, n: &NodeDesc) -> Resu
 
 /// Boundary positions are checked before every compiled apply, not only on the first trace.
 /// In-plan positions are accepted only as a value-preserving reshape of a live boundary input,
-/// whose values are then checked against `seq_len` rows (the offset form's conservative span).
+/// whose values are then checked against the cache: `seq_len` rows for a single offset, one row
+/// per gathered position otherwise.
 pub(crate) fn validate_compiled_rotary_positions(
     ctx: &mut TranslationContext,
     nodes: &[NodeDesc],
@@ -2190,10 +2191,13 @@ pub(crate) fn validate_compiled_rotary_positions(
             let cache = ctx.resolve(&n.inputs[ci])?;
             let rows = ctx.shape_of(cache)[0] as i64;
             let values = read_int_input(ctx, source)?;
-            if values
-                .iter()
-                .any(|&value| value < 0 || value > rows - i64::from(span))
-            {
+            // One value is the offset form covering `span` rows; more values gather row by row.
+            let span = if values.len() == 1 {
+                i64::from(span)
+            } else {
+                1
+            };
+            if values.iter().any(|&value| value < 0 || value > rows - span) {
                 return Err("RotaryEmbedding: position_ids exceed the supplied cache".to_string());
             }
             continue;
