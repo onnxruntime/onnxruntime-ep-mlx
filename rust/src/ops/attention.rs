@@ -2157,13 +2157,12 @@ fn validate_rotary_positions(ctx: &mut TranslationContext, n: &NodeDesc) -> Resu
 
 /// Boundary positions are checked before every compiled apply, not only on the first trace.
 /// In-plan positions are accepted only as a value-preserving reshape of a live boundary input,
-/// whose values are then checked against the cache: `seq_len` rows for a single offset, one row
-/// per gathered position otherwise.
+/// whose values are then checked against the cache: the live RoPE input's sequence rows for a
+/// rank-1 offset, one row per gathered position otherwise.
 pub(crate) fn validate_compiled_rotary_positions(
     ctx: &mut TranslationContext,
     nodes: &[NodeDesc],
     plan_nodes: &[NodeDesc],
-    seq_len: Option<i32>,
 ) -> Result<bool, MlxError> {
     for n in nodes {
         if n.subgraphs
@@ -2182,21 +2181,32 @@ pub(crate) fn validate_compiled_rotary_positions(
             return Ok(false);
         }
         if n.inputs[pi].source == Src::Intermediate {
-            let source = (n.op_type == "RotaryEmbedding")
-                .then(|| reshaped_boundary_input(plan_nodes, &n.inputs[pi].name))
+            let producer = (n.op_type == "RotaryEmbedding")
+                .then(|| {
+                    plan_nodes
+                        .iter()
+                        .find(|p| p.outputs.iter().any(|o| o.name == n.inputs[pi].name))
+                })
                 .flatten();
-            let (Some(source), Some(span)) = (source, seq_len.filter(|&s| s > 0)) else {
+            let source =
+                producer.and_then(|_| reshaped_boundary_input(plan_nodes, &n.inputs[pi].name));
+            let (Some(producer), Some(source)) = (producer, source) else {
                 return Ok(false);
+            };
+            // Rank-1 positions are one offset covering the live sequence rows; higher ranks
+            // gather one row per position.
+            let span = match reshaped_rank(ctx, producer, source)? {
+                Some(rank) if rank >= 2 => 1,
+                Some(1) if n.inputs[0].source == Src::CtxInput => {
+                    let x = ctx.resolve(&n.inputs[0])?;
+                    let shape = ctx.shape_of(x);
+                    i64::from(shape[if shape.len() == 4 { 2 } else { 1 }])
+                }
+                _ => return Ok(false),
             };
             let cache = ctx.resolve(&n.inputs[ci])?;
             let rows = ctx.shape_of(cache)[0] as i64;
             let values = read_int_input(ctx, source)?;
-            // One value is the offset form covering `span` rows; more values gather row by row.
-            let span = if values.len() == 1 {
-                i64::from(span)
-            } else {
-                1
-            };
             if values.iter().any(|&value| value < 0 || value > rows - span) {
                 return Err("RotaryEmbedding: position_ids exceed the supplied cache".to_string());
             }
@@ -2209,6 +2219,43 @@ pub(crate) fn validate_compiled_rotary_positions(
         validate_rotary_positions(ctx, n)?;
     }
     Ok(true)
+}
+
+/// Live rank of a value-preserving reshape of `source`, when its target rank is fixed.
+fn reshaped_rank(
+    ctx: &mut TranslationContext,
+    producer: &NodeDesc,
+    source: &crate::engine::TensorRef,
+) -> Result<Option<usize>, MlxError> {
+    let resolved = ctx.resolve(source)?;
+    let shape = ctx.shape_of(resolved);
+    let constant = |i: usize| {
+        producer
+            .inputs
+            .get(i)
+            .filter(|r| r.source == Src::Initializer)
+    };
+    let axes = |ctx: &mut TranslationContext| -> Result<Option<usize>, MlxError> {
+        Ok(match (producer.int_arrays.get("axes"), constant(1)) {
+            (Some(axes), _) => Some(axes.len()),
+            (None, Some(axes)) => Some(read_int_input(ctx, axes)?.len()),
+            (None, None) => None,
+        })
+    };
+    Ok(match producer.op_type.as_str() {
+        "Identity" => Some(shape.len()),
+        "Flatten" => Some(2),
+        "Reshape" => match constant(1) {
+            Some(target) => Some(read_int_input(ctx, target)?.len()),
+            None => None,
+        },
+        "Unsqueeze" => axes(ctx)?.map(|count| shape.len() + count),
+        "Squeeze" => Some(match axes(ctx)? {
+            Some(count) => shape.len().saturating_sub(count),
+            None => shape.iter().filter(|&&d| d != 1).count(),
+        }),
+        _ => None,
+    })
 }
 
 pub(crate) fn reshaped_boundary_input<'a>(

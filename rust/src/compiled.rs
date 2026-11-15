@@ -480,6 +480,21 @@ fn compiled_attention_contract_holds(
         .any(|n| n.op_type == "GroupQueryAttention");
     // Compiled GQA ignores seqlens_k values, so the lengths must match the batch-1 contract that
     // eager validates: one element equal to total_sequence_length - 1. Unreadable lengths decline.
+    // Replay shares one offset across the partition, and shape-keyed traces derive their static
+    // past from the attention_mask width, so every total and that width must agree.
+    let mask = plan
+        .nodes
+        .iter()
+        .flat_map(|n| n.inputs.iter())
+        .find(|inp| inp.source == Src::CtxInput && inp.name == "attention_mask");
+    let mask_width = match mask {
+        Some(mask) => read_ctx_input_metadata(api, kctx, mask.ctx_index)?
+            .0
+            .get(1)
+            .copied(),
+        None => None,
+    };
+    let mut shared_total = None;
     for n in plan
         .nodes
         .iter()
@@ -495,20 +510,12 @@ fn compiled_attention_contract_holds(
         if lengths.len() != 1 || total.len() != 1 || lengths[0] != total[0] - 1 {
             return Ok(false);
         }
-        // Replay derives a non-input total from the attention_mask width; the values must agree.
-        if !(n.inputs[6].source == Src::CtxInput && !n.inputs[6].constant) {
-            let mask = plan
-                .nodes
-                .iter()
-                .flat_map(|n| n.inputs.iter())
-                .find(|inp| inp.source == Src::CtxInput && inp.name == "attention_mask");
-            let Some(mask) = mask else {
-                return Ok(false);
-            };
-            let (shape, _) = read_ctx_input_metadata(api, kctx, mask.ctx_index)?;
-            if shape.get(1) != Some(&total[0]) {
-                return Ok(false);
-            }
+        let live_total = n.inputs[6].source == Src::CtxInput && !n.inputs[6].constant;
+        if *shared_total.get_or_insert(total[0]) != total[0]
+            || (mask.is_some() && mask_width != Some(total[0]))
+            || (mask.is_none() && !live_total)
+        {
+            return Ok(false);
         }
     }
     let mut seen = HashSet::new();
@@ -533,6 +540,59 @@ fn compiled_attention_contract_holds(
             if shape.len() >= 2 && shape[0] != 1 {
                 return Ok(false);
             }
+        }
+    }
+    Ok(true)
+}
+
+/// Shapeless replay broadcasts skip normalization's residual Add, while eager rejects incompatible
+/// input/skip extents. Boundary operands are checked live; in decode slots an in-plan operand
+/// inherits the query's [1,S] token extent, and elsewhere it cannot be proven and declines.
+fn skip_norm_shapes_hold(
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    plan: &Plan,
+    slot: Slot,
+) -> Result<bool, MlxError> {
+    let seq_len = (slot == Slot::Decode)
+        .then(|| detect_seq_len(api, kctx, plan))
+        .flatten()
+        .map(i64::from);
+    for n in plan.nodes.iter().filter(|n| {
+        matches!(
+            n.op_type.as_str(),
+            "SkipLayerNormalization" | "SkipSimplifiedLayerNormalization"
+        )
+    }) {
+        let mut shapes = Vec::with_capacity(2);
+        for inp in n.inputs.iter().take(2) {
+            shapes.push(match inp.source {
+                Src::CtxInput if !inp.constant => {
+                    Some(read_ctx_input_metadata(api, kctx, inp.ctx_index)?.0)
+                }
+                Src::Intermediate => None,
+                _ => continue,
+            });
+        }
+        match (&shapes[..], seq_len) {
+            ([Some(input), Some(skip)], _) => {
+                if !crate::ops::norm::skip_shapes_compatible(input, skip) {
+                    return Ok(false);
+                }
+            }
+            (operands, _) if operands.iter().all(Option::is_none) => {}
+            (operands, Some(s)) => {
+                let token = |shape: &Vec<i64>| match shape.len() {
+                    1 => true,
+                    2 => shape[0] == s,
+                    3 => shape[0] == 1 && shape[1] == s,
+                    _ => false,
+                };
+                if !operands.iter().flatten().all(token) {
+                    return Ok(false);
+                }
+            }
+            (_, None) => return Ok(false),
         }
     }
     Ok(true)
@@ -995,10 +1055,9 @@ pub fn try_compiled(
                 })
                 .cloned()
                 .collect();
-            let seq_len = detect_seq_len(api, kctx, unsafe { &*plan_ptr });
             let mut ctx = TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream);
             if !crate::ops::attention::validate_compiled_rotary_positions(
-                &mut ctx, &nodes, &producers, seq_len,
+                &mut ctx, &nodes, &producers,
             )? {
                 return Ok(false);
             }
@@ -1086,10 +1145,12 @@ pub fn try_compiled(
             slot.get_mut(unsafe { &mut *plan_ptr }).config = cfg;
         }
     }
-    if slot != Slot::General
+    if (slot != Slot::General
         && (!compiled_attention_contract_holds(api, kctx, unsafe { &*plan_ptr }, slot)?
             || (!(cfg.rope_as_data || cfg.kv_alias)
-                && compiled_gqa_window(unsafe { &*plan_ptr }) < i32::MAX))
+                && compiled_gqa_window(unsafe { &*plan_ptr }) < i32::MAX)))
+        || (cfg.shape_mode == ShapeMode::Shapeless
+            && !skip_norm_shapes_hold(api, kctx, unsafe { &*plan_ptr }, slot)?)
     {
         return Ok(false);
     }
