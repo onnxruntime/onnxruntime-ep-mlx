@@ -638,3 +638,46 @@ def test_device_transfer_rejects_foreign_run_thread():
         pytest.raises(RuntimeError, match="producer's run thread"),
     ):
         pool.submit(state.numpy).result()
+
+
+@pytest.mark.parametrize("eager", [False, True])
+def test_mapped_initializer_outputs_survive_session_and_file_replacement(
+    monkeypatch, tmp_path, eager
+):
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "1" if eager else "0")
+    monkeypatch.delenv("ONNXRUNTIME_EP_MLX_NO_MAPPED_INITIALIZERS", raising=False)
+    weight = np.arange(64 * 64, dtype=np.float32).reshape(64, 64)
+    tensor = numpy_helper.from_array(weight, "weight")
+    tensor.ClearField("raw_data")
+    for key, value in {"location": "w.bin", "offset": 4160, "length": weight.nbytes}.items():
+        tensor.external_data.add(key=key, value=str(value))
+    tensor.data_location = TensorProto.EXTERNAL
+    (tmp_path / "w.bin").write_bytes(b"\0" * 4160 + weight.tobytes())
+    graph = helper.make_graph(
+        [helper.make_node("Add", ["weight", "x"], ["y"])],
+        "mapped_output_lifetime",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 64])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [64, 64])],
+        [tensor],
+    )
+    model = helper.make_model(
+        graph, ir_version=11, opset_imports=[helper.make_opsetid("", 24)]
+    )
+    path = tmp_path / "model.onnx"
+    path.write_bytes(model.SerializeToString())
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    session = ort.InferenceSession(str(path), options, providers=["MLXExecutionProvider"])
+    output = ort.OrtValue.ortvalue_from_shape_and_type(
+        [64, 64], np.float32, memory_info=memory_info()
+    )
+    binding = session.io_binding()
+    binding.bind_cpu_input("x", np.ones((1, 64), np.float32))
+    binding.bind_ortvalue_output("y", output)
+    session.run_with_iobinding(binding)
+    del binding, session
+    staged = tmp_path / "w.tmp"
+    staged.write_bytes(b"\xff" * (4160 + weight.nbytes))
+    os.replace(staged, tmp_path / "w.bin")
+    gc.collect()
+    np.testing.assert_array_equal(output.numpy(), weight + 1)
