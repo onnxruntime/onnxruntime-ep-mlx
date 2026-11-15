@@ -459,7 +459,7 @@ pub fn detect_seq_len(
 
 /// Compiled GQA and RoPE traces assume one sequence: GQA ignores per-batch lengths and its batched
 /// fallback reads host values. Symbolic-batch decoders therefore replay compiled only at batch 1.
-fn compiled_attention_batch_is_one(
+fn compiled_attention_contract_holds(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
     plan: &Plan,
@@ -478,6 +478,33 @@ fn compiled_attention_batch_is_one(
         .nodes
         .iter()
         .any(|n| n.op_type == "GroupQueryAttention");
+    // Compiled GQA ignores seqlens_k values, so boundary lengths must match the batch-1 contract
+    // that eager validates: one element equal to total_sequence_length - 1.
+    for n in plan
+        .nodes
+        .iter()
+        .filter(|n| n.op_type == "GroupQueryAttention")
+    {
+        let (Some(lengths), Some(total)) = (n.inputs.get(5), n.inputs.get(6)) else {
+            continue;
+        };
+        if lengths.source != Src::CtxInput || lengths.constant {
+            continue;
+        }
+        let (data, shape, _t) = read_ctx_input_raw(api, kctx, lengths.ctx_index)?;
+        if data.is_null() || shape.iter().product::<i64>() != 1 {
+            return Ok(false);
+        }
+        if total.source == Src::CtxInput && !total.constant {
+            let (total_data, _, _) = read_ctx_input_raw(api, kctx, total.ctx_index)?;
+            if total_data.is_null()
+                || i64::from(unsafe { *(data as *const i32) })
+                    != i64::from(unsafe { *(total_data as *const i32) }) - 1
+            {
+                return Ok(false);
+            }
+        }
+    }
     let mut seen = HashSet::new();
     for inp in plan
         .nodes
@@ -851,7 +878,7 @@ pub fn try_compiled(
         }
     }
     if slot != Slot::General
-        && (!compiled_attention_batch_is_one(api, kctx, unsafe { &*plan_ptr }, slot)?
+        && (!compiled_attention_contract_holds(api, kctx, unsafe { &*plan_ptr }, slot)?
             || (!(cfg.rope_as_data || cfg.kv_alias)
                 && compiled_gqa_window(unsafe { &*plan_ptr }) < i32::MAX))
     {

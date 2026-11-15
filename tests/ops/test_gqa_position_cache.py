@@ -779,6 +779,11 @@ def test_qwen_layer_decode_child():
         for got, want in zip(actual[1:], expected[1:]):
             np.testing.assert_allclose(got[:, :, :total], want[:, :, :total], rtol=1e-5, atol=1e-5)
         pk, pv = expected[1], expected[2]
+    # Compiled GQA ignores seqlens values; the replay guard must still reject a mismatch.
+    feeds["lengths"][:] = total
+    if batch == 1:
+        with pytest.raises(Exception, match="inconsistent sequence lengths"):
+            session.run(None, feeds)
 
 
 @pytest.mark.parametrize("window,batch,compiled", [(32768, 1, True), (-1, 1, True),
