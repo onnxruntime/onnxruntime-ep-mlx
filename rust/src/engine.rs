@@ -530,8 +530,15 @@ fn narrow_shared_kv_inputs(nodes: &[NodeDesc]) -> Vec<usize> {
     let sliding = |n: &NodeDesc| n.ints.get("sliding_window_cache").copied().unwrap_or(0) != 0;
     let mut past = Vec::new();
     let mut present = HashSet::new();
-    for node in nodes.iter().filter(|n| n.op_type == "GroupQueryAttention") {
-        if sliding(node) || node.inputs.len() < 5 || node.inputs[3].source != Src::CtxInput {
+    let mut narrowed = HashSet::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if node.op_type != "GroupQueryAttention" || sliding(node) || node.inputs.len() < 5 {
+            continue;
+        }
+        if node.inputs[3].source != Src::CtxInput {
+            if node.inputs[4].source == Src::CtxInput {
+                return Vec::new();
+            }
             continue;
         }
         if !crate::ops::attention::gqa_kv_prefix_supported(node)
@@ -541,9 +548,10 @@ fn narrow_shared_kv_inputs(nodes: &[NodeDesc]) -> Vec<usize> {
         }
         past.extend([node.inputs[3].ctx_index, node.inputs[4].ctx_index]);
         present.extend(node.outputs.iter().skip(1).map(|o| o.name.as_str()));
+        narrowed.insert(index);
     }
-    let exclusive = nodes.iter().all(|node| {
-        let gqa = node.op_type == "GroupQueryAttention" && !sliding(node);
+    let exclusive = nodes.iter().enumerate().all(|(index, node)| {
+        let gqa = narrowed.contains(&index);
         node.inputs.iter().enumerate().all(|(i, input)| {
             !present.contains(input.name.as_str())
                 && ((gqa && (i == 3 || i == 4))
@@ -3366,12 +3374,23 @@ fn copy_out_kv_prefix(
         }
         let mut dst: *mut c_void = std::ptr::null_mut();
         (api.GetTensorMutableData.unwrap())(out, &mut dst);
-        let src = arr.data_bytes();
+        let mut src = arr.data_bytes();
         if src.is_null() || dst.is_null() {
             return Ok(());
         }
         let tr = crate::trace::tracer();
         let t0 = tr.active().then(std::time::Instant::now);
+        // The result may borrow input storage that overlaps the output or past buffer; snapshot it
+        // before any output write so the new rows survive.
+        let src_len = outer * prefix * inner * itemsize;
+        let full_len = outer * full * inner * itemsize;
+        let overlaps =
+            |base: usize| (src as usize) < base + full_len && base < src as usize + src_len;
+        let snapshot;
+        if overlaps(dst as usize) || overlaps(d.alias_ptr) {
+            snapshot = std::slice::from_raw_parts(src, src_len).to_vec();
+            src = snapshot.as_ptr();
+        }
         let mut moved = 0usize;
         if d.alias_ptr != dst as usize {
             moved = outer * full * inner * itemsize;

@@ -376,6 +376,73 @@ def test_gqa_shared_buffer_valid_prefix_uses_compiled_decode(tmp_path):
     assert paths.count("decode") >= 8, paths
 
 
+def _mixed_kv_decoder(cap):
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(4)
+    tables = {name: rng.standard_normal((8, 32)).astype(np.float32) for name in ("eq", "ek", "ev")}
+    nodes = [helper.make_node("Gather", [t, "input_ids"], [t[1]], axis=0) for t in tables]
+    for i in range(2):
+        nodes.append(
+            helper.make_node(
+                "GroupQueryAttention", ["q", "k", "v", f"pk{i}", f"pv{i}", "lengths", "total"],
+                [f"attention{i}", f"present_k{i}", f"present_v{i}"], domain="com.microsoft",
+                num_heads=2, kv_num_heads=2, do_rotary=0,
+            )
+        )
+    caches = ([1, 2, cap, 16], [1, 2, "past", 16])
+    present = ([1, 2, cap, 16], [1, 2, "total", 16])
+    graph = helper.make_graph(
+        nodes,
+        "mixed_kv_decoder",
+        [helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1])]
+        + [
+            helper.make_tensor_value_info(f"p{kv}{i}", TensorProto.FLOAT, caches[i])
+            for i in range(2) for kv in "kv"
+        ]
+        + [
+            helper.make_tensor_value_info("lengths", TensorProto.INT32, [1]),
+            helper.make_tensor_value_info("total", TensorProto.INT32, [1]),
+        ],
+        [helper.make_tensor_value_info(f"attention{i}", TensorProto.FLOAT, [1, 1, 32]) for i in range(2)]
+        + [
+            helper.make_tensor_value_info(f"present_{kv}{i}", TensorProto.FLOAT, present[i])
+            for i in range(2) for kv in "kv"
+        ],
+        [numpy_helper.from_array(table, name) for name, table in tables.items()],
+    )
+    model = helper.make_model(
+        graph, ir_version=10,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+    )
+    return model.SerializeToString()
+
+
+def _decode_mixed_kv(providers, cap=40):
+    session = m._session(_mixed_kv_decoder(cap), providers)
+    shared = [np.zeros((1, 2, cap, 16), np.float32) for _ in range(2)]
+    growing = [np.zeros((1, 2, 3, 16), np.float32) for _ in range(2)]
+    outputs = []
+    for valid in range(4, 10):
+        feeds = {
+            "input_ids": np.array([[valid % 8]], np.int64),
+            "pk0": shared[0], "pv0": shared[1], "pk1": growing[0], "pv1": growing[1],
+            "lengths": np.array([valid - 1], np.int32),
+            "total": np.array([valid], np.int32),
+        }
+        a0, a1, *shared, growing[0], growing[1] = session.run(None, feeds)
+        outputs += [a0, a1]
+    return outputs + shared + growing
+
+
+def test_gqa_mixed_shared_and_growing_caches():
+    """One partition mixing fixed-capacity and growing caches keeps each contract's present shape."""
+    expected = _decode_mixed_kv(["CPUExecutionProvider"])
+    actual = _decode_mixed_kv(m.EP_PROVIDERS)
+    for got, want in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+
 def test_gqa_shared_buffer_valid_prefix_releases_stale_cache():
     """Growing valid-prefix transients outgrow MLX's cache reuse window; crossing a size class
     must release the stranded buffers instead of accumulating them."""

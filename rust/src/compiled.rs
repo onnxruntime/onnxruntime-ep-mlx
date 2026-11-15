@@ -889,7 +889,7 @@ pub fn detect_attention_generation_key(
 /// valid keys after this step (= `total_sequence_length[0]`, or the `attention_mask` width when that
 /// scalar is computed in-subgraph). Shared iff `cap > total - S` (the buffer holds more than the
 /// valid past). Returns `(shared, mask_ctx_index, total_seq_ctx_index)`. `None` when the shape is not
-/// a recognizable decoder GQA.
+/// a recognizable decoder GQA or GQAs mix shared and growing caches.
 fn detect_shared_kv(
     plan: &Plan,
     api: *const ort::OrtApi,
@@ -903,6 +903,7 @@ fn detect_shared_kv(
         .find(|inp| inp.source == Src::CtxInput && inp.name == "attention_mask")
         .map(|inp| inp.ctx_index as i32)
         .unwrap_or(-1);
+    let mut detected = None;
     for node in &plan.nodes {
         if node.op_type != "GroupQueryAttention" || node.inputs.len() < 7 {
             continue;
@@ -938,9 +939,14 @@ fn detect_shared_kv(
         if s <= 0 || total < s || total - s > cap {
             return None;
         }
-        return Some((cap > total - s, mask_ctx_index, total_seq_ctx_index));
+        let found = (cap > total - s, mask_ctx_index, total_seq_ctx_index);
+        // One closure traces one cache contract; mixed shared and growing caches run eagerly.
+        if detected.is_some_and(|d: (bool, i32, i32)| d.0 != found.0) {
+            return None;
+        }
+        detected.get_or_insert(found);
     }
-    None
+    detected
 }
 
 /// The live valid past length when this apply feeds GQA past K/V as valid-prefix views (see
@@ -1368,7 +1374,9 @@ pub fn try_compiled(
             if let Some(vp) = narrow_past
                 && unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index)
             {
-                if ishape.len() != 4 || vp > ishape[2] {
+                // A shared buffer always has capacity beyond the valid past; equality is a growing
+                // cache, whose present must not be returned as new rows only.
+                if ishape.len() != 4 || vp >= ishape[2] {
                     return Ok(false);
                 }
                 kv_prefix_bytes = kv_prefix_bytes.max(
