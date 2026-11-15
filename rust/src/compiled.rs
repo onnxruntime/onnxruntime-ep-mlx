@@ -979,6 +979,31 @@ fn narrow_kv_valid_past(
     Ok(Some((total - s).max(0)))
 }
 
+/// The valid past length of a shared-buffer slot this apply, from `total_sequence_length` or the
+/// `attention_mask` width; `None` when neither is a readable context input.
+fn shared_valid_past(
+    plan: &Plan,
+    slot: Slot,
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    s: i32,
+) -> Result<Option<i32>, MlxError> {
+    let c = slot.get(plan);
+    let total = if c.total_seq_ctx_index >= 0 {
+        let (data, _, _) = read_ctx_input_raw(api, kctx, c.total_seq_ctx_index as usize)?;
+        if data.is_null() {
+            return Ok(None);
+        }
+        unsafe { *(data as *const i32) }
+    } else if c.mask_ctx_index >= 0 {
+        let (shape, _) = read_ctx_input_metadata(api, kctx, c.mask_ctx_index as usize)?;
+        *shape.get(1).unwrap_or(&0) as i32
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(total - s))
+}
+
 /// Metal page size used to round valid-prefix KV wraps and size classes.
 const KV_PAGE: usize = 16384;
 
@@ -1298,6 +1323,8 @@ pub fn try_compiled(
     let mut arena: Vec<Array> = Vec::new();
     let mut borrowed_inputs = false;
     let mut kv_prefix_bytes = 0usize;
+    // Bytes per valid row of the full-capacity shared K/V inputs a shape-keyed trace narrows itself.
+    let mut kv_row_bytes = 0usize;
     let mut input = VectorArray::new();
     {
         let dyn_inputs = slot.get(unsafe { &*plan_ptr }).dyn_inputs.clone();
@@ -1388,6 +1415,14 @@ pub fn try_compiled(
                 arena.push(view);
                 continue;
             }
+            if ishape.len() == 4 && unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index) {
+                kv_row_bytes = kv_row_bytes.max(
+                    ishape[0] as usize
+                        * ishape[1] as usize
+                        * ishape[3] as usize
+                        * unsafe { mlxsys::mlx_dtype_size(mlx_dtype_from_onnx(dtype)) },
+                );
+            }
             let arr = Array::from_data_managed(data, &ishape, mlx_dtype_from_onnx(dtype));
             input.append(arr.as_raw());
             arena.push(arr);
@@ -1418,16 +1453,11 @@ pub fn try_compiled(
         past = {
             let plan = unsafe { &*plan_ptr };
             let c = slot.get(plan);
-            if c.shared_kv && c.total_seq_ctx_index >= 0 {
-                let (data, _shape, _t) =
-                    read_ctx_input_raw(api, kctx, c.total_seq_ctx_index as usize)?;
-                if data.is_null() {
-                    return Ok(false);
+            if c.shared_kv && (c.total_seq_ctx_index >= 0 || c.mask_ctx_index >= 0) {
+                match shared_valid_past(plan, slot, api, kctx, s)? {
+                    Some(vp) => vp,
+                    None => return Ok(false),
                 }
-                (unsafe { *(data as *const i32) }) - s
-            } else if c.shared_kv && c.mask_ctx_index >= 0 {
-                let (shape, _t) = read_ctx_input_metadata(api, kctx, c.mask_ctx_index as usize)?;
-                (*shape.get(1).unwrap_or(&0) as i32) - s
             } else {
                 if c.rope_past_ctx_index < 0 {
                     return Ok(false);
@@ -1483,6 +1513,20 @@ pub fn try_compiled(
             );
             input.append(arr.as_raw());
             arena.push(arr);
+            if cfg.shape_mode == ShapeMode::ShapeKeyed && past >= 0 {
+                // A shape-keyed trace bakes `valid_past` (see `build`); this `[valid_past + 1]`
+                // token makes MLX retrace when it changes even if no input shape encodes it.
+                let zeros = vec![0u8; past as usize + 1];
+                let token = Array::from_data(
+                    zeros.as_ptr() as *const std::os::raw::c_void,
+                    &[past + 1],
+                    mlxsys::mlx_dtype__MLX_UINT8,
+                );
+                input.append(token.as_raw());
+                arena.push(token);
+                // Its in-graph prefix transients grow with `valid_past` like decode's views.
+                kv_prefix_bytes = kv_prefix_bytes.max(kv_row_bytes * past as usize);
+            }
         }
     }
 
@@ -1936,25 +1980,19 @@ fn trace_body(
         )
     };
 
-    // Shape-keyed (prefill) shared-buffer traces know `valid_past` statically for this shape key (the
-    // attention_mask width = valid_past + S is part of the key). Recover it here from the live ctx so
-    // the compiled attention can be narrowed to the valid prefix `[0, valid_past+S)` instead of masked
-    // over the full KV capacity. Only enable the narrow path when valid_past is reliably known (mask
-    // width available and non-negative); otherwise leave `narrow` off so the trace keeps the safe
-    // full-cap masked path. Shapeless (decode) traces feed valid_past as data and never narrow.
+    // Shape-keyed (prefill) shared-buffer traces know `valid_past` statically: apply feeds a
+    // `[valid_past + 1]` shape token, so each value has its own trace. Narrow the compiled attention
+    // to the valid prefix `[0, valid_past+S)` instead of masking the full KV capacity.
+    // Shapeless (decode) traces feed valid_past as data.
     let mut narrow = false;
     let mut static_valid_past = 0i32;
-    if matches!(cfg.shape_mode, ShapeMode::ShapeKeyed) && cfg.rope_as_data && shared_kv {
+    if matches!(cfg.shape_mode, ShapeMode::ShapeKeyed) && shared_kv {
         let s = detect_seq_len(api, kctx, unsafe { &*plan_ptr }).unwrap_or(1);
-        let mask_idx = slot.get(unsafe { &*plan_ptr }).mask_ctx_index;
-        if mask_idx >= 0
-            && let Ok((_d, shape, _t)) = read_ctx_input_raw(api, kctx, mask_idx as usize)
+        if let Some(vp) = shared_valid_past(unsafe { &*plan_ptr }, slot, api, kctx, s)?
+            && vp >= 0
         {
-            let vp = (*shape.get(1).unwrap_or(&0) as i32) - s;
-            if vp >= 0 {
-                narrow = true;
-                static_valid_past = vp;
-            }
+            narrow = true;
+            static_valid_past = vp;
         }
     }
 

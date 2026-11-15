@@ -316,14 +316,14 @@ def _gqa_decoder(cap, window=64, broadcast_kv=False):
         nodes,
         "shared_kv_decoder",
         [
-            helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1]),
+            helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, "s"]),
             helper.make_tensor_value_info("pk", TensorProto.FLOAT, cache),
             helper.make_tensor_value_info("pv", TensorProto.FLOAT, cache),
             helper.make_tensor_value_info("lengths", TensorProto.INT32, [1]),
             helper.make_tensor_value_info("total", TensorProto.INT32, [1]),
         ],
         [
-            helper.make_tensor_value_info("attention", TensorProto.FLOAT, [1, 1, 32]),
+            helper.make_tensor_value_info("attention", TensorProto.FLOAT, [1, "s", 32]),
             helper.make_tensor_value_info("present_k", TensorProto.FLOAT, cache),
             helper.make_tensor_value_info("present_v", TensorProto.FLOAT, cache),
         ],
@@ -371,6 +371,34 @@ def test_gqa_shared_buffer_valid_prefix_compiled(monkeypatch):
         np.testing.assert_array_equal(got, want)
     for buffer in actual[-2:]:
         np.testing.assert_array_equal(buffer[:, :, 9:], 7.0)
+
+
+def _prefill_shared_kv(providers=None, chunk=3, chunks=3, cap=40):
+    session = m._session(_gqa_decoder(cap), providers or m.EP_PROVIDERS)
+    pk, pv = (np.full((1, 2, cap, 16), 7.0, np.float32) for _ in range(2))
+    outputs = []
+    for index in range(chunks):
+        total = (index + 1) * chunk
+        feeds = {
+            "input_ids": (np.arange(total - chunk, total, dtype=np.int64) % 8)[None],
+            "pk": pk,
+            "pv": pv,
+            "lengths": np.array([total - 1], np.int32),
+            "total": np.array([total], np.int32),
+        }
+        attention, pk, pv = session.run(None, feeds)
+        outputs.append(attention)
+    return outputs + [pk, pv]
+
+
+def test_gqa_shared_buffer_chunked_prefill_valid_prefix():
+    """Equal-size prefill chunks at different valid pasts each attend their own valid prefix."""
+    reference = _prefill_shared_kv(providers=["CPUExecutionProvider"])
+    actual = _prefill_shared_kv()
+    for got, want in zip(actual[:-2], reference[:-2], strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+    for got, want in zip(actual[-2:], reference[-2:], strict=True):
+        np.testing.assert_allclose(got[:, :, :9], want[:, :, :9], rtol=1e-6, atol=1e-6)
 
 
 def test_gqa_shared_buffer_valid_prefix_broadcast_rows(monkeypatch):
