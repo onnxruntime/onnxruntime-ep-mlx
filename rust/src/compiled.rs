@@ -495,6 +495,21 @@ fn compiled_attention_contract_holds(
         if lengths.len() != 1 || total.len() != 1 || lengths[0] != total[0] - 1 {
             return Ok(false);
         }
+        // Replay derives a non-input total from the attention_mask width; the values must agree.
+        if !(n.inputs[6].source == Src::CtxInput && !n.inputs[6].constant) {
+            let mask = plan
+                .nodes
+                .iter()
+                .flat_map(|n| n.inputs.iter())
+                .find(|inp| inp.source == Src::CtxInput && inp.name == "attention_mask");
+            let Some(mask) = mask else {
+                return Ok(false);
+            };
+            let (shape, _) = read_ctx_input_metadata(api, kctx, mask.ctx_index)?;
+            if shape.get(1) != Some(&total[0]) {
+                return Ok(false);
+            }
+        }
     }
     let mut seen = HashSet::new();
     for inp in plan
@@ -692,7 +707,14 @@ fn host_int_tensor(
                 .enumerate()
                 .map(|(i, &d)| if axes.contains(&i) { 1 } else { d })
                 .collect();
-            let mut out = vec![0i64; out_dims.iter().product::<i64>() as usize];
+            let Some(count) = out_dims
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?))
+                .filter(|&n| n <= MAX_ELEMENTS)
+            else {
+                return Ok(None);
+            };
+            let mut out = vec![0i64; count];
             for (flat, &v) in values.iter().enumerate() {
                 let (mut rem, mut index, mut stride) = (flat, 0usize, 1usize);
                 for axis in (0..shape.len()).rev() {

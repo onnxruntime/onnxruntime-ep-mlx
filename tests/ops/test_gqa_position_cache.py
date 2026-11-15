@@ -721,14 +721,14 @@ def test_gqa_sliding_bias_absolute_columns(dtype, batch, seq, cap, window, broad
                                            rtol=3e-3, atol=3e-3)
 
 
-def _qwen_layer_model(window, mask_lengths=False):
+def _qwen_layer_model(window, mask_lengths=False, mask_total=False):
     info, T = onnx.helper.make_tensor_value_info, onnx.TensorProto
     rng = np.random.default_rng(156)
     inputs = [info("q", T.FLOAT, ["batch", "seq", 64]), info("k", T.FLOAT, ["batch", "seq", 32]),
               info("v", T.FLOAT, ["batch", "seq", 32]), info("pos", T.INT64, ["batch", "seq"]),
               info("pk", T.FLOAT, ["batch", 1, "cap", 32]), info("pv", T.FLOAT, ["batch", 1, "cap", 32]),
               info("mask", T.INT64, ["batch", "total"]) if mask_lengths else
-              info("lengths", T.INT32, ["batch", 1]), info("total", T.INT32, [1])]
+              info("lengths", T.INT32, ["batch", 1])] + ([] if mask_total else [info("total", T.INT32, [1])])
     init = [onnx.numpy_helper.from_array(a, n) for n, a in [
         ("cos", rng.uniform(0.5, 1.5, (64, 16)).astype(np.float32)),
         ("sin", rng.uniform(-0.5, 0.5, (64, 16)).astype(np.float32)),
@@ -744,6 +744,9 @@ def _qwen_layer_model(window, mask_lengths=False):
         *([onnx.helper.make_node("ReduceSum", ["mask", "one"], ["mask_sum"]),
            onnx.helper.make_node("Sub", ["mask_sum", "one"], ["lengths64"]),
            onnx.helper.make_node("Cast", ["lengths64"], ["lengths"], to=T.INT32)] if mask_lengths else []),
+        # Valid-key count rather than mask width: compiled replay must not substitute the width.
+        *([onnx.helper.make_node("ReduceSum", ["mask"], ["total64"], keepdims=0),
+           onnx.helper.make_node("Cast", ["total64"], ["total"], to=T.INT32)] if mask_total else []),
         onnx.helper.make_node("GroupQueryAttention", ["qr", "kr", "v", "pk", "pv", "lengths", "total"],
                               ["y", "present_k", "present_v"], domain="com.microsoft",
                               num_heads=2, kv_num_heads=1, local_window_size=window),
@@ -763,8 +766,8 @@ def _qwen_layer_model(window, mask_lengths=False):
 @pytest.mark.skipif(os.environ.get("MLX_QWEN_LAYER_CHILD") != "1", reason="run by trace test")
 def test_qwen_layer_decode_child():
     window, batch = int(os.environ["MLX_QWEN_WINDOW"]), int(os.environ["MLX_QWEN_BATCH"])
-    mask = os.environ.get("MLX_QWEN_MASK") == "1"
-    model = _qwen_layer_model(window, mask)
+    mask, pad = os.environ.get("MLX_QWEN_MASK", "0") != "0", os.environ.get("MLX_QWEN_MASK") == "2"
+    model = _qwen_layer_model(window, mask, pad)
     session = _strict_session(model)
     session.disable_fallback()
     rng = np.random.default_rng(7)
@@ -778,8 +781,12 @@ def test_qwen_layer_decode_child():
                      v=rng.normal(size=(batch, seq, 32)).astype(np.float32),
                      pos=np.tile(np.arange(total - seq, total, dtype=np.int64), (batch, 1)),
                      pk=pk, pv=pv)
-        feeds.update(dict(mask=np.ones((batch, total), np.int64)) if mask else
-                     dict(lengths=np.full((batch, 1), total - 1, np.int32)), total=np.array([total], np.int32))
+        if pad:
+            feeds["mask"] = np.pad(np.ones((batch, total), np.int64), ((0, 0), (2, 0)))
+        else:
+            feeds.update(dict(mask=np.ones((batch, total), np.int64)) if mask else
+                         dict(lengths=np.full((batch, 1), total - 1, np.int32)),
+                         total=np.array([total], np.int32))
         actual = session.run(None, {k: v.copy() for k, v in feeds.items()})
         expected = m.run_cpu(model, {k: v.copy() for k, v in feeds.items()})
         np.testing.assert_allclose(actual[0], expected[0], rtol=1e-4, atol=1e-4, err_msg=f"total={total}")
@@ -791,14 +798,14 @@ def test_qwen_layer_decode_child():
         feeds["mask"][:, 0] = 0
     else:
         feeds["lengths"][:] = total
-    if batch == 1:
+    if batch == 1 and not pad:
         with pytest.raises(Exception, match="inconsistent sequence lengths"):
             session.run(None, feeds)
 
 
 @pytest.mark.parametrize("window,batch,mask,compiled", [
-    (32768, 1, False, True), (-1, 1, False, True), (5, 1, False, False), (32768, 2, False, False),
-    (32768, 1, True, True)])
+    (32768, 1, 0, True), (-1, 1, 0, True), (5, 1, 0, False), (32768, 2, 0, False),
+    (32768, 1, 1, True), (32768, 1, 2, False)])
 def test_qwen_layer_decode_compiles(tmp_path, window, batch, mask, compiled):
     trace = tmp_path / "qwen_layer.json"
     result = subprocess.run(
