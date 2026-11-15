@@ -943,6 +943,93 @@ fn detect_shared_kv(
     None
 }
 
+/// The live valid past length when this apply feeds GQA past K/V as valid-prefix views (see
+/// [`Plan::narrow_shared_kv`]); `None` when the slot keeps full-capacity inputs.
+fn narrow_kv_valid_past(
+    plan_ptr: *mut Plan,
+    slot: Slot,
+    cfg: crate::engine::CompiledConfig,
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+) -> Result<Option<i32>, MlxError> {
+    let plan = unsafe { &*plan_ptr };
+    let c = slot.get(plan);
+    if !plan.narrow_shared_kv || !c.shared_kv || cfg.shape_mode != ShapeMode::Shapeless {
+        return Ok(None);
+    }
+    let s = detect_seq_len(api, kctx, plan).unwrap_or(1);
+    let total = if c.total_seq_ctx_index >= 0 {
+        let (data, _, _) = read_ctx_input_raw(api, kctx, c.total_seq_ctx_index as usize)?;
+        if data.is_null() {
+            return Ok(Some(0));
+        }
+        unsafe { *(data as *const i32) }
+    } else if c.mask_ctx_index >= 0 {
+        let (shape, _) = read_ctx_input_metadata(api, kctx, c.mask_ctx_index as usize)?;
+        shape.get(1).copied().unwrap_or(0) as i32
+    } else {
+        return Ok(Some(0));
+    };
+    Ok(Some((total - s).max(0)))
+}
+
+/// Wrap only the valid `[0, valid_past)` rows of each `[cap, hd]` slab of a borrowed
+/// `[B,kv,cap,hd]` KV buffer. A GPU kernel that binds a no-copy wrap maps the whole buffer, so
+/// importing the full fixed-capacity cache costs O(capacity) per token even when attention reads
+/// only the prefix. Each slab wrap is rounded up to whole Metal pages within its slab.
+fn kv_prefix_input(
+    data: *const std::os::raw::c_void,
+    shape: &[i32],
+    dtype: ort::ONNXTensorElementDataType,
+    valid_past: i32,
+    stream: mlxsys::mlx_stream,
+    arena: &mut Vec<Array>,
+) -> Result<Array, MlxError> {
+    const PAGE: usize = 16384;
+    let (cap, hd) = (shape[2], shape[3]);
+    let mdt = mlx_dtype_from_onnx(dtype);
+    let row = hd as usize * unsafe { mlxsys::mlx_dtype_size(mdt) };
+    let wrap_rows = if row > 0 && PAGE.is_multiple_of(row) {
+        let per_page = (PAGE / row) as i32;
+        (valid_past.saturating_add(per_page - 1) / per_page)
+            .saturating_mul(per_page)
+            .min(cap)
+    } else {
+        valid_past
+    };
+    let slabs = shape[0] as usize * shape[1] as usize;
+    let mut parts = VectorArray::new();
+    let mut views = Vec::with_capacity(slabs);
+    for slab in 0..slabs {
+        let ptr = unsafe { data.cast::<u8>().add(slab * cap as usize * row) };
+        let wrap = Array::from_data_managed(ptr.cast(), &[1, 1, wrap_rows, hd], mdt);
+        let view = mk_slice(wrap.as_raw(), &[0; 4], &[1, 1, valid_past, hd], stream)?;
+        parts.append(view.as_raw());
+        arena.push(wrap);
+        views.push(view);
+    }
+    if slabs == 1 {
+        return Ok(views.pop().expect("one slab view"));
+    }
+    let mut joined = unsafe { mlxsys::mlx_array_new() };
+    if unsafe { mlxsys::mlx_concatenate_axis(&mut joined, parts.as_raw(), 1, stream) } != 0 {
+        return Err(format!(
+            "MLX: failed to gather the valid KV prefix ({valid_past} of {cap} rows, shape {shape:?})"
+        ));
+    }
+    let joined = Array::from_raw(joined);
+    arena.extend(views);
+    let target = [shape[0], shape[1], valid_past, hd];
+    let mut out = unsafe { mlxsys::mlx_array_new() };
+    if unsafe { mlxsys::mlx_reshape(&mut out, joined.as_raw(), target.as_ptr(), 4, stream) } != 0 {
+        return Err(format!(
+            "MLX: failed to reshape the valid KV prefix to {target:?}"
+        ));
+    }
+    arena.push(joined);
+    Ok(Array::from_raw(out))
+}
+
 /// A contiguous unit-stride slice `[start, stop)` -> owning [`Array`].
 fn mk_slice(
     a: mlxsys::mlx_array,
@@ -1221,6 +1308,11 @@ pub fn try_compiled(
         } else {
             Vec::new()
         };
+        let narrow_past = narrow_kv_valid_past(plan_ptr, slot, cfg, api, kctx)?;
+        if narrow_past == Some(0) {
+            // The shapeless trace appends to the valid prefix; an empty prefix cannot be traced.
+            return Ok(false);
+        }
         for di in &dyn_inputs {
             let value = read_ctx_input_value(api, kctx, di.ctx_index)?;
             if let Some(array) = crate::device::array(unsafe { &*api }, value)? {
@@ -1269,8 +1361,19 @@ pub fn try_compiled(
             // shared-buffer mode this is the per-token past K/V full [B,kv,cap,hd] buffer whose
             // memcpy dominated decode. (ORT KV buffers are 16 KB page-aligned, so Metal takes the
             // true no-copy path; small unaligned inputs fall back to MLX's internal copy.)
-            let arr = Array::from_data_managed(data, &ishape, mlx_dtype_from_onnx(dtype));
             borrowed_inputs = true;
+            if let Some(vp) = narrow_past
+                && unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index)
+            {
+                if ishape.len() != 4 || vp > ishape[2] {
+                    return Ok(false);
+                }
+                let view = kv_prefix_input(data, &ishape, dtype, vp, stream, &mut arena)?;
+                input.append(view.as_raw());
+                arena.push(view);
+                continue;
+            }
+            let arr = Array::from_data_managed(data, &ishape, mlx_dtype_from_onnx(dtype));
             input.append(arr.as_raw());
             arena.push(arr);
         }
@@ -1477,19 +1580,26 @@ pub fn try_compiled(
         let a = outs.get(i);
         // Clone the small OutRef so we don't hold a plan borrow across the copy-out FFI.
         let o: OutRef = slot.get(unsafe { &*plan_ptr }).ext_outputs[i].clone();
-        let delta = kv_present
-            .iter()
-            .find(|(name, _)| *name == o.name)
-            .and_then(|(_, past_ctx)| {
-                read_ctx_input_raw(api, kctx, *past_ctx)
-                    .ok()
-                    .map(|(p, _, _)| DeltaWrite {
-                        axis: 2,
-                        offset: past as i64,
-                        count: s_new as i64,
-                        alias_ptr: p as usize,
-                    })
-            });
+        let narrow = unsafe { &*plan_ptr }.narrow_shared_kv;
+        let delta = match kv_present.iter().find(|(name, _)| *name == o.name) {
+            Some((_, past_ctx)) => match read_ctx_input_raw(api, kctx, *past_ctx) {
+                Ok((p, shape, _)) => Some(DeltaWrite {
+                    axis: 2,
+                    offset: past as i64,
+                    count: s_new as i64,
+                    alias_ptr: p as usize,
+                    full_len: if narrow {
+                        shape.get(2).copied().unwrap_or(0)
+                    } else {
+                        0
+                    },
+                }),
+                // A valid-prefix present cannot take the full-shape fallback copy.
+                Err(e) if narrow => return Err(e),
+                Err(_) => None,
+            },
+            None => None,
+        };
         copy_out_raw_delta(api, kctx, &o, a.as_raw(), delta)?;
     }
     // `arena` (transient per-call inputs) drops here — after eval + copy-out have consumed them.

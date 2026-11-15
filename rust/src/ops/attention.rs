@@ -125,6 +125,16 @@ fn gqa_composed(n: &NodeDesc) -> bool {
         || present(n, 11)
 }
 
+/// A non-sliding GQA whose batch-1 shared-buffer path attends with a plain causal SDPA, so it may
+/// read and rebuild only the valid K/V prefix (see `Plan::narrow_shared_kv`).
+pub(crate) fn gqa_kv_prefix_supported(n: &NodeDesc) -> bool {
+    attr_int(n, "causal", 1) != 0
+        && attr_int(n, "local_window_size", -1) != 0
+        && !gqa_composed(n)
+        && !(attr_int(n, "do_rotary", 0) != 0 && present(n, 9))
+        && !present(n, 10)
+}
+
 /// A row-major slice [start, stop) with unit stride over all axes.
 fn slice(
     ctx: &mut TranslationContext,
@@ -929,6 +939,36 @@ fn gqa_shared_compiled(
     Ok((present_k, present_v, attn))
 }
 
+/// Write the S new rows `new` at axis-2 offset `valid_past` of a shared `[B,kv,cap,hd]` buffer and
+/// return `(present, attend)`, where `attend` covers the valid prefix `[0, valid_past+S)`. With
+/// `narrow`, present is only that prefix (copy-out restores the capacity), avoiding a whole-buffer
+/// rewrite of non-donatable ORT memory each step.
+fn shared_kv_write(
+    ctx: &mut TranslationContext,
+    past: mlx::mlx_array,
+    new: mlx::mlx_array,
+    valid_past: i32,
+    narrow: bool,
+) -> Result<(mlx::mlx_array, mlx::mlx_array), MlxError> {
+    let shape = ctx.shape_of(past);
+    let (b, kv, head) = (shape[0], shape[1], shape[3]);
+    let s = ctx.shape_of(new)[2];
+    if narrow {
+        let present = if valid_past == 0 {
+            ctx.contiguous(new)?
+        } else {
+            let prefix = slice(ctx, past, &[0, 0, 0, 0], &[b, kv, valid_past, head])?;
+            concat2(ctx, prefix, new, 2)?
+        };
+        return Ok((present, present));
+    }
+    let start = [0, 0, valid_past, 0];
+    let stop = [b, kv, valid_past + s, head];
+    let present = ctx.slice_update(past, new, &start, &stop)?;
+    let attend = slice(ctx, present, &[0, 0, 0, 0], &stop)?;
+    Ok((present, attend))
+}
+
 fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let num_heads = attr_int(n, "num_heads", 0) as i32;
     let kv_heads = attr_int(n, "kv_num_heads", 0) as i32;
@@ -1074,6 +1114,14 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
     // past length exactly as before (bit-for-bit); in shared-buffer mode it must be valid_past, NOT
     // the buffer capacity.
     let past = valid_past;
+    // Plan-wide guard (`Plan::narrow_shared_kv`) ensures every past/present use tolerates a
+    // valid-prefix present; copy-out writes it back into the full-capacity ORT buffer.
+    let narrow_kv = shared_buffer
+        && !sliding
+        && ctx.narrow_shared_kv()
+        && n.inputs[3].source == Src::CtxInput
+        && kquant.is_none()
+        && vquant.is_none();
 
     let scale = attr_scale(n, head);
 
@@ -1101,6 +1149,9 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
             || (do_rotary && present(n, 9))
             || new_seq == 0)
     {
+        if narrow_kv && ctx.shapeless_compile() {
+            return Err("GroupQueryAttention: the batched path needs the full K/V capacity, not the valid prefix fed to compiled decode; using eager".into());
+        }
         return gqa_batched(ctx, n, qh, kh, vh, past_k, past_v, scale);
     }
 
@@ -1394,26 +1445,31 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
             mlx::mlx_concatenate_axis(res, attn_batches.as_raw(), 0, st)
         })?;
         (pk, pv, a)
+    } else if shared_buffer && ctx.rope_dynamic() && narrow_kv && ctx.shapeless_compile() {
+        // Compiled decode: the closure receives past K/V already narrowed to the valid prefix
+        // (see `compiled::kv_prefix_input`), so the shapeless trace appends like a growing cache.
+        // The single query attends every key, so no mask is needed; a causal mask would bake the
+        // trace-time key length into MLX's composed SDPA fallback and mask new keys on replay.
+        if s != 1 {
+            return Err(format!(
+                "GroupQueryAttention: compiled valid-prefix decode expects one query token, got {s}; using eager"
+            ));
+        }
+        let pk = concat2(ctx, past_k, kh, 2)?;
+        let pv = concat2(ctx, past_v, vh, 2)?;
+        let attn = sdpa(ctx, qh, pk, pv, scale, b"\0", empty_array())?;
+        (pk, pv, attn)
     } else if shared_buffer && ctx.rope_dynamic() && ctx.compiled_shape_keyed() {
-        let start = [0, 0, valid_past, 0];
-        let stop = [b, kv_heads, valid_past + s, head];
-        let pk = ctx.slice_update(past_k, kh, &start, &stop)?;
-        let pv = ctx.slice_update(past_v, vh, &start, &stop)?;
-        let vp1 = valid_past + s;
-        let ak = slice(ctx, pk, &[0, 0, 0, 0], &[b, kv_heads, vp1, head])?;
-        let av = slice(ctx, pv, &[0, 0, 0, 0], &[b, kv_heads, vp1, head])?;
+        let (pk, ak) = shared_kv_write(ctx, past_k, kh, valid_past, narrow_kv)?;
+        let (pv, av) = shared_kv_write(ctx, past_v, vh, valid_past, narrow_kv)?;
         let attn = sdpa(ctx, qh, ak, av, scale, b"causal\0", empty_array())?;
         (pk, pv, attn)
     } else if shared_buffer && ctx.rope_dynamic() {
         gqa_shared_compiled(ctx, n, past_k, past_v, kh, vh, qh, s, cap, scale)?
     } else if shared_buffer {
-        let start = [0, 0, valid_past, 0];
-        let stop = [b, kv_heads, valid_past + s, head];
-        let pk = ctx.slice_update(past_k, kh, &start, &stop)?;
-        let pv = ctx.slice_update(past_v, vh, &start, &stop)?;
+        let (pk, ak) = shared_kv_write(ctx, past_k, kh, valid_past, narrow_kv)?;
+        let (pv, av) = shared_kv_write(ctx, past_v, vh, valid_past, narrow_kv)?;
         let vp1 = valid_past + s;
-        let ak = slice(ctx, pk, &[0, 0, 0, 0], &[b, kv_heads, vp1, head])?;
-        let av = slice(ctx, pv, &[0, 0, 0, 0], &[b, kv_heads, vp1, head])?;
         let attn = gqa_eager_sdpa(ctx, n, qh, ak, av, scale, s, valid_past, vp1)?;
         (pk, pv, attn)
     } else {
@@ -1447,12 +1503,14 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
     // is O(new-tokens) instead of O(capacity). (No-op for the growing path, which never sets
     // `shared_buffer`, keeping its full copy-out bit-for-bit unchanged.)
     if shared_buffer && !sliding {
+        let full_len = if narrow_kv { i64::from(cap) } else { 0 };
         if n.outputs.len() >= 2 {
             ctx.record_kv_present(
                 &n.outputs[1].name,
                 valid_past as i64,
                 s as i64,
                 n.inputs[3].ctx_index,
+                full_len,
             );
         }
         if n.outputs.len() >= 3 {
@@ -1461,6 +1519,7 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
                 valid_past as i64,
                 s as i64,
                 n.inputs[4].ctx_index,
+                full_len,
             );
         }
     }
