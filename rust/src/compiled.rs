@@ -1000,10 +1000,11 @@ fn kv_prefix_input(
     let wrap_rows = if row > 0 && KV_PAGE.is_multiple_of(row) {
         let per_page = (KV_PAGE / row) as i32;
         (valid_past.saturating_add(per_page - 1) / per_page)
+            .max(1)
             .saturating_mul(per_page)
             .min(cap)
     } else {
-        valid_past
+        valid_past.max(1).min(cap)
     };
     let slabs = shape[0] as usize * shape[1] as usize;
     let mut parts = VectorArray::new();
@@ -1318,10 +1319,6 @@ pub fn try_compiled(
             Vec::new()
         };
         let narrow_past = narrow_kv_valid_past(plan_ptr, slot, cfg, api, kctx)?;
-        if narrow_past == Some(0) {
-            // The shapeless trace appends to the valid prefix; an empty prefix cannot be traced.
-            return Ok(false);
-        }
         for di in &dyn_inputs {
             let value = read_ctx_input_value(api, kctx, di.ctx_index)?;
             if let Some(array) = crate::device::array(unsafe { &*api }, value)? {
