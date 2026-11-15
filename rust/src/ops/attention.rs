@@ -987,6 +987,20 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
     };
     let qs = ctx.shape_of(q);
     let (b, s) = (qs[0], qs[1]);
+    let lengths = ctx.resolve(&n.inputs[5])?;
+    let lengths_shape = ctx.shape_of(lengths);
+    let length_count = lengths_shape
+        .iter()
+        .try_fold(1i64, |count, &dim| count.checked_mul(i64::from(dim)));
+    if lengths_shape.is_empty()
+        || length_count != Some(i64::from(b))
+        || lengths_shape.iter().any(|&dim| dim != 1 && dim != b)
+    {
+        return Err(format!(
+            "GroupQueryAttention: seqlens_k shape {lengths_shape:?} must contain {b} elements \
+             with dimensions equal to 1 or batch; reshape it to [{b}]"
+        ));
+    }
     let ks = ctx.shape_of(k);
     let vs = ctx.shape_of(v);
     let new_seq = ks[1];
@@ -2398,6 +2412,18 @@ fn is_int32(t: ort::ONNXTensorElementDataType) -> bool {
     t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
 }
 
+fn gqa_seqlens_shape_compatible(shape: &[i64], batch: i64) -> bool {
+    if shape.is_empty() {
+        return false;
+    }
+    let mut non_singleton = shape.iter().copied().filter(|&dim| dim != 1);
+    match (non_singleton.next(), non_singleton.next()) {
+        (None, _) => batch < 0 || batch == 1,
+        (Some(dim), None) => dim < 0 || batch < 0 || dim == batch,
+        _ => false,
+    }
+}
+
 /// GroupQueryAttention (com.microsoft): separate-QKV decode/prefill layout. Three accepted layouts:
 ///   * 7-input (q, k, v, past_k, past_v, seqlens_k, total_seq) — external/no RoPE decoder.
 ///   * 9-input (q, k, v, past_k, past_v, seqlens_k, total_seq, cos, sin) — in-op RoPE decoder.
@@ -2642,10 +2668,18 @@ fn group_query_attention_claim(node: &NodeView) -> ClaimResult {
             "past key/value cache shapes must match"
         );
     }
+    let seqlens = node.input_info(5);
     require!(
-        node.input_info(5).is_some_and(|v| v.shape.len() == 1
-            && (v.shape[0] < 0 || q.shape[0] < 0 || v.shape[0] == q.shape[0])),
-        "seqlens_k must be [batch]"
+        seqlens
+            .as_ref()
+            .is_some_and(|v| gqa_seqlens_shape_compatible(&v.shape, q.shape[0])),
+        "seqlens_k must be [batch] or have one batch dimension and singleton dimensions"
+    );
+    require!(
+        seqlens.is_none_or(|v| v.shape.len() == 1)
+            || !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_PADDED_GQA")
+                .is_some_and(|v| v != "0" && !v.is_empty()),
+        "singleton-padded seqlens_k disabled by ONNXRUNTIME_EP_MLX_NO_PADDED_GQA"
     );
     require!(
         node.input_info(6)
@@ -2786,6 +2820,11 @@ fn group_query_attention_compile_shape_safety_for(
 }
 
 fn group_query_attention_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
+    if node.input_info(5).is_some_and(|v| v.shape.len() != 1) {
+        return CompileShapeSafety::EagerOnly {
+            reason: "singleton-padded GQA sequence lengths require live shape validation",
+        };
+    }
     if node.int_attr("kv_cache_bit_width", 0) != 0 {
         return CompileShapeSafety::EagerOnly {
             reason: "integer KV cache quantization uses live eager scales and byte-preserving writes",
