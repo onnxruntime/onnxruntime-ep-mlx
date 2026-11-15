@@ -1460,6 +1460,18 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
         let ak = concat2(ctx, past_k, kh, 2)?;
         let av = concat2(ctx, past_v, vh, 2)?;
         let attn = sdpa(ctx, qh, ak, av, scale, b"\0", empty_array())?;
+        // Copy-out reads present as dense rows after earlier outputs were written, so it must
+        // neither alias borrowed input storage nor keep a broadcast layout. MLX `Copy` and
+        // `Contiguous` may share the source buffer; an exact multiply by one cannot donate a
+        // borrowed input, and `contiguous` then densifies a broadcast result.
+        let one = ctx.scalar_f32(1.0);
+        let one = ctx.astype(one, ctx.dtype_of(kh))?;
+        let owned = |ctx: &mut TranslationContext, a| {
+            let a = ctx.emit(|res, st| unsafe { mlx::mlx_multiply(res, a, one, st) })?;
+            ctx.emit(|res, st| unsafe { mlx::mlx_contiguous(res, a, false, st) })
+        };
+        let kh = owned(ctx, kh)?;
+        let vh = owned(ctx, vh)?;
         (kh, vh, attn)
     } else if shared_buffer && ctx.rope_dynamic() && ctx.compiled_shape_keyed() {
         let (pk, ak) = shared_kv_write(ctx, past_k, kh, valid_past, narrow_kv)?;

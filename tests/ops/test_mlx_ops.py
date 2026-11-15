@@ -289,15 +289,24 @@ def test_gqa_shared_buffer_valid_prefix(seq, monkeypatch):
         np.testing.assert_array_equal(buffer[:, :, 5 + 4 * seq :], 7.0)
 
 
-def _gqa_decoder(cap, window=64):
+def _gqa_decoder(cap, window=64, broadcast_kv=False):
     from onnx import TensorProto, helper, numpy_helper
 
     rng = np.random.default_rng(3)
     tables = {name: rng.standard_normal((8, 32)).astype(np.float32) for name in ("eq", "ek", "ev")}
     nodes = [helper.make_node("Gather", [t, "input_ids"], [t[1]], axis=0) for t in tables]
+    kv = ["k", "v"]
+    if broadcast_kv:
+        # Stride-zero K/V rows: each token's key/value repeats one gathered element.
+        nodes.append(helper.make_node("Constant", [], ["one"], value_ints=[0]))
+        nodes.append(helper.make_node("Constant", [], ["width"], value_ints=[1, 1, 32]))
+        for t in kv:
+            nodes.append(helper.make_node("Gather", [t, "one"], [f"{t}0"], axis=2))
+            nodes.append(helper.make_node("Expand", [f"{t}0", "width"], [f"{t}b"]))
+        kv = ["kb", "vb"]
     nodes.append(
         helper.make_node(
-            "GroupQueryAttention", ["q", "k", "v", "pk", "pv", "lengths", "total"],
+            "GroupQueryAttention", ["q", *kv, "pk", "pv", "lengths", "total"],
             ["attention", "present_k", "present_v"], domain="com.microsoft",
             num_heads=2, kv_num_heads=2, do_rotary=0, local_window_size=window,
         )
@@ -327,8 +336,8 @@ def _gqa_decoder(cap, window=64):
     return model.SerializeToString()
 
 
-def _decode_shared_kv(steps=6, cap=40, providers=None):
-    session = m._session(_gqa_decoder(cap), providers or m.EP_PROVIDERS)
+def _decode_shared_kv(steps=6, cap=40, providers=None, broadcast_kv=False):
+    session = m._session(_gqa_decoder(cap, broadcast_kv=broadcast_kv), providers or m.EP_PROVIDERS)
     rng = np.random.default_rng(5)
     pk, pv = (np.full((1, 2, cap, 16), 7.0, np.float32) for _ in range(2))
     pk[:, :, :3], pv[:, :, :3] = rng.standard_normal((2, 1, 2, 3, 16)).astype(np.float32)
@@ -362,6 +371,18 @@ def test_gqa_shared_buffer_valid_prefix_compiled(monkeypatch):
         np.testing.assert_array_equal(got, want)
     for buffer in actual[-2:]:
         np.testing.assert_array_equal(buffer[:, :, 9:], 7.0)
+
+
+def test_gqa_shared_buffer_valid_prefix_broadcast_rows(monkeypatch):
+    """Stride-zero new K/V rows are written to the cache as dense rows."""
+    reference = _decode_shared_kv(providers=["CPUExecutionProvider"], broadcast_kv=True)
+    actual = _decode_shared_kv(broadcast_kv=True)
+    for got, want in zip(actual[:-2], reference[:-2], strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_KV_PREFIX", "1")
+    expected = _decode_shared_kv(broadcast_kv=True)
+    for got, want in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(got, want)
 
 
 def test_gqa_shared_buffer_valid_prefix_uses_compiled_decode(tmp_path):
