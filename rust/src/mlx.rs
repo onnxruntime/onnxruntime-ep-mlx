@@ -228,7 +228,11 @@ impl Array {
             i32::try_from(delta).ok()?,
             i32::try_from(delta + storage.len()).ok()?,
         );
-        let stream = Stream::new_default_gpu();
+        let stream = if dtype == mlx::mlx_dtype__MLX_FLOAT64 {
+            Stream::new_default_cpu()
+        } else {
+            Stream::new_default_gpu()
+        };
         let s = stream.as_raw();
         let mut bytes = Self::new();
         let mut typed = Self::new();

@@ -731,10 +731,18 @@ unsafe fn map_external(
     } else {
         model_dir?.join(file)
     };
-    if bytes != expected || bytes < 4096 {
+    let offset = u64::try_from(offset).ok()?;
+    // Host readers form typed slices from this pointer, so the file offset must keep element
+    // alignment; packed sub-byte types are read bytewise.
+    let element_align = if count != 0 && expected % count == 0 {
+        expected / count
+    } else {
+        1
+    };
+    if bytes != expected || bytes < 4096 || !offset.is_multiple_of(element_align as u64) {
         return None;
     }
-    match crate::host_bytes::map_file_range(&path, u64::try_from(offset).ok()?, bytes) {
+    match crate::host_bytes::map_file_range(&path, offset, bytes) {
         Ok(mapped) => mapped,
         Err(error) => {
             log::debug!("MLX: initializer {name} uses ORT loading: {error}");

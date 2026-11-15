@@ -69,10 +69,15 @@ def test_replaced_file_keeps_old_session_and_maps_new_contents(tmp_path):
     run(session(path), new)
 
 
-@pytest.mark.parametrize("dtype", [np.float16, np.int32, np.uint8])
+@pytest.mark.parametrize("dtype", [np.float16, np.int32, np.uint8, np.float64])
 def test_mapped_dtypes_match_contents(tmp_path, dtype):
     weights = (np.arange(256 * 128) % 97).astype(dtype).reshape(256, 128)
     run(session(save_external(tmp_path, weights)), weights)
+
+
+def test_misaligned_external_offset_is_copied(tmp_path):
+    weights = (np.arange(256 * 128) % 97).astype(np.int32).reshape(256, 128)
+    run(session(save_external(tmp_path, weights, offset=OFFSET + 1)), weights)
 
 
 @pytest.mark.skipif(os.environ.get("MLX_MAPPED_CHILD") is None, reason="run by footprint test")
