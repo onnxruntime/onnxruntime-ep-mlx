@@ -457,6 +457,69 @@ pub fn detect_seq_len(
     None
 }
 
+/// Compiled GQA and RoPE traces assume one sequence: GQA ignores per-batch lengths and its batched
+/// fallback reads host values. Symbolic-batch decoders therefore replay compiled only at batch 1.
+fn compiled_attention_batch_is_one(
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    plan: &Plan,
+    slot: Slot,
+) -> Result<bool, MlxError> {
+    let guarded = |n: &&crate::engine::NodeDesc| {
+        n.op_type == "GroupQueryAttention"
+            || (slot == Slot::Decode && n.op_type == "RotaryEmbedding")
+    };
+    // GQA's past KV and lengths carry its batch, so unrelated partition inputs may batch
+    // independently. A RoPE-only plan has no such anchor and checks every boundary input.
+    if !plan.nodes.iter().any(|n| guarded(&n)) {
+        return Ok(true);
+    }
+    let has_gqa = plan
+        .nodes
+        .iter()
+        .any(|n| n.op_type == "GroupQueryAttention");
+    let mut seen = HashSet::new();
+    for inp in plan
+        .nodes
+        .iter()
+        .filter(|n| !has_gqa || guarded(n))
+        .flat_map(|node| node.inputs.iter())
+    {
+        let inp = match inp.source {
+            Src::CtxInput => inp,
+            Src::Intermediate => {
+                match crate::ops::attention::reshaped_boundary_input(&plan.nodes, &inp.name) {
+                    Some(input) => input,
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        if !inp.constant && seen.insert(inp.ctx_index) {
+            let (shape, _dtype) = read_ctx_input_metadata(api, kctx, inp.ctx_index)?;
+            if shape.len() >= 2 && shape[0] != 1 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Smallest positive non-sliding GQA window. Compiled GQA attends to the whole valid prefix, which
+/// equals the windowed result only while every query sees at most `local_window_size` keys.
+fn compiled_gqa_window(plan: &Plan) -> i32 {
+    plan.nodes
+        .iter()
+        .filter(|n| {
+            n.op_type == "GroupQueryAttention"
+                && n.ints.get("sliding_window_cache").copied().unwrap_or(0) == 0
+        })
+        .filter_map(|n| n.ints.get("local_window_size").copied())
+        .filter(|&w| w > 0)
+        .min()
+        .map_or(i32::MAX, |w| w.min(i64::from(i32::MAX)) as i32)
+}
+
 pub fn detect_batch_size(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
@@ -681,8 +744,26 @@ pub fn try_compiled(
             .cloned()
             .collect();
         if !nodes.is_empty() {
+            let producers: Vec<_> = unsafe { &*plan_ptr }
+                .nodes
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p.op_type.as_str(),
+                        "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Identity"
+                    ) && p.outputs.iter().any(|o| {
+                        nodes
+                            .iter()
+                            .any(|n| n.inputs.iter().any(|i| i.name == o.name))
+                    })
+                })
+                .cloned()
+                .collect();
+            let seq_len = detect_seq_len(api, kctx, unsafe { &*plan_ptr });
             let mut ctx = TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream);
-            if !crate::ops::attention::validate_compiled_rotary_positions(&mut ctx, &nodes)? {
+            if !crate::ops::attention::validate_compiled_rotary_positions(
+                &mut ctx, &nodes, &producers, seq_len,
+            )? {
                 return Ok(false);
             }
         }
@@ -769,6 +850,13 @@ pub fn try_compiled(
             slot.get_mut(unsafe { &mut *plan_ptr }).config = cfg;
         }
     }
+    if slot != Slot::General
+        && (!compiled_attention_batch_is_one(api, kctx, unsafe { &*plan_ptr }, slot)?
+            || (!(cfg.rope_as_data || cfg.kv_alias)
+                && compiled_gqa_window(unsafe { &*plan_ptr }) < i32::MAX))
+    {
+        return Ok(false);
+    }
     // One-time discovery + compile. `build_closure` returns `false` for a TRANSIENT decline (the
     // constant cos/sin cache is not resident yet — it is only populated during the first eager
     // translation, which for prefill is the very first Compute call); in that case we leave
@@ -822,10 +910,15 @@ pub fn try_compiled(
         // Native ONNX Attention supports empty past caches without freezing output geometry.
         // GQA append/writeback and integer-matmul zero outputs require eager empty calls.
         let reject_empty = cfg.shape_mode == ShapeMode::Shapeless
-            && unsafe { &*plan_ptr }
-                .nodes
-                .iter()
-                .any(|n| matches!(n.op_type.as_str(), "GroupQueryAttention" | "MatMulInteger"));
+            && unsafe { &*plan_ptr }.nodes.iter().any(|n| {
+                matches!(
+                    n.op_type.as_str(),
+                    "GroupQueryAttention"
+                        | "MatMulInteger"
+                        | "SkipLayerNormalization"
+                        | "SkipSimplifiedLayerNormalization"
+                )
+            });
         let stable_cross_indices = if unsafe { &*plan_ptr }.stable_cross_cache_enabled {
             unsafe { &*plan_ptr }.stable_cross_ctx_indices.clone()
         } else {
@@ -953,6 +1046,13 @@ pub fn try_compiled(
                 arena.push(row);
                 arena.push(full);
             }
+        }
+
+        if past
+            .checked_add(s)
+            .is_none_or(|total| total > compiled_gqa_window(unsafe { &*plan_ptr }))
+        {
+            return Ok(false);
         }
 
         // Shared-buffer contract: append the live `valid_past` (= `past`) as a [1] int32 closure

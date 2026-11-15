@@ -998,8 +998,13 @@ and `int32` sequence-length inputs. `seqlens_k` may be `[B]`, `[B, 1]`,
 dimension may be non-singleton or dynamic; at runtime there must be exactly
 `B` elements and every dimension must be 1 or `B`, matching the
 [ORT CUDA input checks](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/contrib_ops/cpu/bert/group_query_attention_helper.h#L308-L326).
-Padded forms run eagerly
-so graph-produced and boundary shapes are validated on every invocation.
+Causal batch-1 decode with a KV cache compiles shapelessly, including padded
+`seqlens_k`, symbolic batch and a `local_window_size` the valid prefix has not
+reached. Each compiled run first checks that the attention operands have batch 1
+and the window still covers the whole prefix; otherwise it runs eagerly, so
+live sequence lengths and windows stay exact. Full-head, non-interleaved
+`RotaryEmbedding` with position IDs (directly or through a boundary reshape)
+joins the same closure.
 Set `ONNXRUNTIME_EP_MLX_NO_PADDED_GQA=1` to leave padded forms to ORT's other
 providers.
 

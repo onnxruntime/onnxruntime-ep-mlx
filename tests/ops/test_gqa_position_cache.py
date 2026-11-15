@@ -719,3 +719,86 @@ def test_gqa_sliding_bias_absolute_columns(dtype, batch, seq, cap, window, broad
             for got, want in zip(actual[1:], cpu[1:]):
                 np.testing.assert_allclose(got[b, :, :resident], want[b, :, :resident],
                                            rtol=3e-3, atol=3e-3)
+
+
+def _qwen_layer_model(window):
+    info, T = onnx.helper.make_tensor_value_info, onnx.TensorProto
+    rng = np.random.default_rng(156)
+    inputs = [info("q", T.FLOAT, ["batch", "seq", 64]), info("k", T.FLOAT, ["batch", "seq", 32]),
+              info("v", T.FLOAT, ["batch", "seq", 32]), info("pos", T.INT64, ["batch", "seq"]),
+              info("pk", T.FLOAT, ["batch", 1, "cap", 32]), info("pv", T.FLOAT, ["batch", 1, "cap", 32]),
+              info("lengths", T.INT32, ["batch", 1]), info("total", T.INT32, [1])]
+    init = [onnx.numpy_helper.from_array(a, n) for n, a in [
+        ("cos", rng.uniform(0.5, 1.5, (64, 16)).astype(np.float32)),
+        ("sin", rng.uniform(-0.5, 0.5, (64, 16)).astype(np.float32)),
+        ("gamma", rng.uniform(0.5, 1.5, 64).astype(np.float32)),
+        ("pos_shape", np.array([0, -1], np.int64))]]
+    nodes = [
+        onnx.helper.make_node("Reshape", ["pos", "pos_shape"], ["pos2"]),
+        onnx.helper.make_node("RotaryEmbedding", ["q", "pos2", "cos", "sin"], ["qr"],
+                              domain="com.microsoft", num_heads=2),
+        onnx.helper.make_node("RotaryEmbedding", ["k", "pos2", "cos", "sin"], ["kr"],
+                              domain="com.microsoft", num_heads=1),
+        onnx.helper.make_node("GroupQueryAttention", ["qr", "kr", "v", "pk", "pv", "lengths", "total"],
+                              ["y", "present_k", "present_v"], domain="com.microsoft",
+                              num_heads=2, kv_num_heads=1, local_window_size=window),
+        onnx.helper.make_node("SkipSimplifiedLayerNormalization", ["y", "q", "gamma"], ["out"],
+                              domain="com.microsoft", epsilon=1e-6),
+    ]
+    outputs = [info("out", T.FLOAT, ["batch", "seq", 64]),
+               info("present_k", T.FLOAT, ["batch", 1, "cap", 32]),
+               info("present_v", T.FLOAT, ["batch", 1, "cap", 32])]
+    model = onnx.helper.make_model(
+        onnx.helper.make_graph(nodes, "qwen_layer", inputs, outputs, init),
+        opset_imports=[onnx.helper.make_opsetid("", 18), onnx.helper.make_opsetid("com.microsoft", 1)],
+        ir_version=10)
+    return model.SerializeToString()
+
+
+@pytest.mark.skipif(os.environ.get("MLX_QWEN_LAYER_CHILD") != "1", reason="run by trace test")
+def test_qwen_layer_decode_child():
+    window, batch = int(os.environ["MLX_QWEN_WINDOW"]), int(os.environ["MLX_QWEN_BATCH"])
+    model = _qwen_layer_model(window)
+    session = _strict_session(model)
+    session.disable_fallback()
+    rng = np.random.default_rng(7)
+    cap = 16
+    pk, pv = (np.zeros((batch, 1, cap, 32), np.float32) for _ in range(2))
+    total = 0
+    for seq in [3] + [1] * 6:
+        total += seq
+        feeds = dict(q=rng.normal(size=(batch, seq, 64)).astype(np.float32),
+                     k=rng.normal(size=(batch, seq, 32)).astype(np.float32),
+                     v=rng.normal(size=(batch, seq, 32)).astype(np.float32),
+                     pos=np.tile(np.arange(total - seq, total, dtype=np.int64), (batch, 1)),
+                     pk=pk, pv=pv, lengths=np.full((batch, 1), total - 1, np.int32),
+                     total=np.array([total], np.int32))
+        actual = session.run(None, {k: v.copy() for k, v in feeds.items()})
+        expected = m.run_cpu(model, {k: v.copy() for k, v in feeds.items()})
+        np.testing.assert_allclose(actual[0], expected[0], rtol=1e-4, atol=1e-4, err_msg=f"total={total}")
+        for got, want in zip(actual[1:], expected[1:]):
+            np.testing.assert_allclose(got[:, :, :total], want[:, :, :total], rtol=1e-5, atol=1e-5)
+        pk, pv = expected[1], expected[2]
+
+
+@pytest.mark.parametrize("window,batch,compiled", [(32768, 1, True), (-1, 1, True),
+                                                   (5, 1, False), (32768, 2, False)])
+def test_qwen_layer_decode_compiles(tmp_path, window, batch, compiled):
+    trace = tmp_path / "qwen_layer.json"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", f"{Path(__file__)}::test_qwen_layer_decode_child",
+         "-q", "-p", "no:cacheprovider"],
+        check=False, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace), "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0",
+             "MLX_QWEN_LAYER_CHILD": "1", "MLX_QWEN_WINDOW": str(window), "MLX_QWEN_BATCH": str(batch)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    events = json.loads(trace.read_text())
+    claim = next(event["args"] for event in events if event.get("name") == "mlx.getcapability")
+    assert claim["unclaimed"] == 0 and claim["fused_subgraphs"] == 1
+    decode = [event["args"].get("cache") for event in events if event.get("name") == "mlx.compute[decode]"]
+    if compiled:
+        assert decode == ["MISS"] + ["HIT"] * 5
+    else:
+        # Past the window, or with batch > 1, compiled GQA would ignore live geometry.
+        assert len(decode) < 6
