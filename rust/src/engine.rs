@@ -123,6 +123,10 @@ pub struct DeltaWrite {
     pub offset: i64,
     pub count: i64,
     pub alias_ptr: usize,
+    /// ORT output length along `axis` when the MLX result holds only the trailing rows of a
+    /// fixed-capacity cache prefix — the whole valid prefix or just the `count` new rows (0 = the
+    /// MLX result's own length). Other rows come from `alias_ptr`.
+    pub full_len: i64,
 }
 
 /// A TENSOR-valued attribute payload (Constant `value`, ConstantOfShape `value`) surfaced at compile
@@ -484,6 +488,13 @@ pub struct Plan {
     pub stable_cross_cache_enabled: bool,
     /// Boundary K/V inputs used directly by cross-attention MHA nodes.
     pub stable_cross_ctx_indices: Vec<usize>,
+    /// Shared-buffer GQA past/present caches are touched by GQA alone, so attention may read and
+    /// rebuild only their valid prefix instead of the whole fixed-capacity buffer.
+    pub narrow_shared_kv: bool,
+    /// Ctx indices of the GQA past K/V inputs covered by `narrow_shared_kv`.
+    pub narrow_kv_inputs: Vec<usize>,
+    /// Size bucket of the last valid-prefix decode transients (see `compiled::apply`).
+    pub narrow_kv_bucket: usize,
     /// Compiled-decode fast-path state (shapeless + decode features; see [`CompiledConfig::decode`]).
     pub compiled: CompiledSubgraph,
     /// Compiled-prefill fast-path state (shape-keyed + decode features; see [`CompiledConfig::prefill`]).
@@ -492,10 +503,63 @@ pub struct Plan {
     pub general: CompiledSubgraph,
 }
 
+impl Plan {
+    /// Whether ctx input `index` is a GQA past K/V cache fed as a valid-prefix view.
+    pub(crate) fn narrow_kv_past(&self, index: usize) -> bool {
+        self.narrow_kv_inputs.contains(&index)
+    }
+}
+
 impl Drop for Plan {
     fn drop(&mut self) {
         crate::trace::forget_partition(&self.nodes);
     }
+}
+
+/// Whether shared-buffer GQA may operate on the valid prefix of its fixed-capacity K/V cache.
+/// Requires every non-sliding GQA past cache to be a boundary input read only as that GQA's
+/// past K/V, every present K/V to be consumed only outside the partition, no control flow, and
+/// host (non-device) tensors, so no other consumer can observe the narrower prefix.
+fn narrow_shared_kv_inputs(nodes: &[NodeDesc]) -> Vec<usize> {
+    if crate::device::enabled()
+        || std::env::var_os("ONNXRUNTIME_EP_MLX_NO_KV_PREFIX").is_some_and(|v| v != "0")
+        || nodes.iter().any(|n| !n.subgraphs.is_empty())
+    {
+        return Vec::new();
+    }
+    let sliding = |n: &NodeDesc| n.ints.get("sliding_window_cache").copied().unwrap_or(0) != 0;
+    let mut past = Vec::new();
+    let mut present = HashSet::new();
+    let mut narrowed = HashSet::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if node.op_type != "GroupQueryAttention" || sliding(node) || node.inputs.len() < 5 {
+            continue;
+        }
+        if node.inputs[3].source != Src::CtxInput {
+            if node.inputs[4].source == Src::CtxInput {
+                return Vec::new();
+            }
+            continue;
+        }
+        if !crate::ops::attention::gqa_kv_prefix_supported(node)
+            || node.inputs[4].source != Src::CtxInput
+        {
+            return Vec::new();
+        }
+        past.extend([node.inputs[3].ctx_index, node.inputs[4].ctx_index]);
+        present.extend(node.outputs.iter().skip(1).map(|o| o.name.as_str()));
+        narrowed.insert(index);
+    }
+    let exclusive = nodes.iter().enumerate().all(|(index, node)| {
+        let gqa = narrowed.contains(&index);
+        node.inputs.iter().enumerate().all(|(i, input)| {
+            !present.contains(input.name.as_str())
+                && ((gqa && (i == 3 || i == 4))
+                    || input.source != Src::CtxInput
+                    || !past.contains(&input.ctx_index))
+        })
+    });
+    if exclusive { past } else { Vec::new() }
 }
 
 pub(crate) fn is_separate_qkv_attention_op(domain: &str, op_type: &str) -> bool {
@@ -652,6 +716,7 @@ impl Plan {
                         .is_some_and(|init| crate::registry::is_float64(init.dtype))
                 })
         });
+        let narrow_kv_inputs = narrow_shared_kv_inputs(&nodes);
         Plan {
             nodes,
             cache: HashMap::new(),
@@ -661,6 +726,9 @@ impl Plan {
             requires_cpu_stream,
             stable_cross_cache_enabled,
             stable_cross_ctx_indices,
+            narrow_shared_kv: !narrow_kv_inputs.is_empty(),
+            narrow_kv_inputs,
+            narrow_kv_bucket: 0,
             compiled: CompiledSubgraph::new(CompiledConfig::decode()),
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
@@ -1260,6 +1328,7 @@ impl<'a> TranslationContext<'a> {
                             offset: first as i64,
                             count: (last - first + 1) as i64,
                             alias_ptr: data as usize,
+                            full_len: 0,
                         },
                     );
                 }
@@ -2623,13 +2692,15 @@ impl<'a> TranslationContext<'a> {
     /// records the live per-run delta (including the `past` pointer) consumed by `copy_out`. In the
     /// COMPILED trace (`rope_dynamic`) `offset` is still the capacity placeholder, so we only remember
     /// `(name, past_ctx_index)` on the plan; the real per-token offset/count/pointer are supplied at
-    /// apply time by `try_compiled_decode`.
+    /// apply time by `try_compiled_decode`. `full_len` is the ORT capacity when the MLX present
+    /// holds only the valid prefix (0 when it already has the full capacity).
     pub fn record_kv_present(
         &mut self,
         out_name: &str,
         offset: i64,
         count: i64,
         past_ctx_index: usize,
+        full_len: i64,
     ) {
         if self.rope_dynamic {
             if !self.compiled_kv_present.iter().any(|(n, _)| n == out_name) {
@@ -2648,6 +2719,7 @@ impl<'a> TranslationContext<'a> {
                     offset,
                     count,
                     alias_ptr,
+                    full_len,
                 },
             );
         }
@@ -2721,6 +2793,11 @@ impl<'a> TranslationContext<'a> {
 
     pub(crate) fn native_attention_decode(&self) -> bool {
         self.plan.native_attention_decode
+    }
+
+    /// See [`Plan::narrow_shared_kv`].
+    pub(crate) fn narrow_shared_kv(&self) -> bool {
+        self.plan.narrow_shared_kv
     }
 
     pub(crate) fn is_capturing(&self) -> bool {
@@ -3152,6 +3229,11 @@ pub(crate) fn copy_out_raw_delta(
     let shape = arr.shape();
     let count: usize = shape.iter().map(|&d| d as usize).product();
     let itemsize = arr.itemsize();
+    // A valid-prefix KV result is shorter than its fixed-capacity ORT output along `axis`.
+    let prefix = delta.filter(|d| d.axis < shape.len() && d.full_len > shape[d.axis]);
+    if let Some(d) = prefix {
+        return copy_out_kv_prefix(ort_api, kctx, o, &arr, &shape, d);
+    }
     if publish_device_output(ort_api, kctx, o, &arr)? {
         return Ok(());
     }
@@ -3243,6 +3325,91 @@ pub(crate) fn copy_out_raw_delta(
         }
         if let Some(t0) = t0 {
             tr.record_copyout(was_delta, moved_bytes, t0.elapsed());
+        }
+    }
+    Ok(())
+}
+
+/// Copy out a shared-buffer K/V `present` whose MLX result holds only the valid prefix
+/// `[0, prefix)` of the `[.., full_len, ..]` ORT output. The new rows `[offset, offset+count)` are
+/// written into the output; when ORT did not alias `present` to `past`, the remaining rows are first
+/// copied from `past` (`alias_ptr`), which has the output's full geometry.
+fn copy_out_kv_prefix(
+    ort_api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    o: &OutRef,
+    arr: &Array,
+    shape: &[i64],
+    d: DeltaWrite,
+) -> Result<(), MlxError> {
+    let prefix = shape[d.axis] as usize;
+    let full = d.full_len as usize;
+    let mut out_shape = shape.to_vec();
+    out_shape[d.axis] = d.full_len;
+    let outer: usize = shape[..d.axis].iter().map(|&x| x as usize).product();
+    let inner: usize = shape[d.axis + 1..].iter().map(|&x| x as usize).product();
+    let itemsize = arr.itemsize();
+    let rows = d.count.max(0) as usize;
+    if d.alias_ptr == 0 || d.offset < 0 || rows > prefix || d.offset as usize + rows > full {
+        return Err(format!(
+            "MLX: K/V present {} holds {prefix} of {full} rows but its past buffer is unavailable or {rows} rows at offset {} do not fit; set ONNXRUNTIME_EP_MLX_NO_KV_PREFIX=1 to copy full caches",
+            o.name, d.offset
+        ));
+    }
+    unsafe {
+        let api = &*ort_api;
+        let mut out: *mut ort::OrtValue = std::ptr::null_mut();
+        let st = (api.KernelContext_GetOutput.unwrap())(
+            kctx,
+            o.ctx_index,
+            out_shape.as_ptr(),
+            out_shape.len(),
+            &mut out,
+        );
+        if !st.is_null() || out.is_null() {
+            return Err(format!(
+                "MLX: KernelContext_GetOutput({}) failed for K/V present {} with shape {out_shape:?}",
+                o.ctx_index, o.name
+            ));
+        }
+        let mut dst: *mut c_void = std::ptr::null_mut();
+        (api.GetTensorMutableData.unwrap())(out, &mut dst);
+        let mut src = arr.data_bytes();
+        if src.is_null() || dst.is_null() {
+            return Ok(());
+        }
+        let tr = crate::trace::tracer();
+        let t0 = tr.active().then(std::time::Instant::now);
+        // The result may borrow input storage that overlaps the output or past buffer; snapshot it
+        // before any output write so the new rows survive.
+        let src_len = outer * prefix * inner * itemsize;
+        let full_len = outer * full * inner * itemsize;
+        let overlaps =
+            |base: usize| (src as usize) < base + full_len && base < src as usize + src_len;
+        let snapshot;
+        if overlaps(dst as usize) || overlaps(d.alias_ptr) {
+            snapshot = std::slice::from_raw_parts(src, src_len).to_vec();
+            src = snapshot.as_ptr();
+        }
+        let mut moved = 0usize;
+        if d.alias_ptr != dst as usize {
+            moved = outer * full * inner * itemsize;
+            std::ptr::copy(d.alias_ptr as *const u8, dst as *mut u8, moved);
+        }
+        let offset = d.offset as usize;
+        // The new rows end the MLX result in both the valid-prefix and new-rows-only layouts.
+        let src_row = prefix - rows;
+        let run = rows * inner * itemsize;
+        for slab in 0..outer {
+            std::ptr::copy_nonoverlapping(
+                src.add((slab * prefix + src_row) * inner * itemsize),
+                (dst as *mut u8).add((slab * full + offset) * inner * itemsize),
+                run,
+            );
+        }
+        moved += outer * run;
+        if let Some(t0) = t0 {
+            tr.record_copyout(d.alias_ptr == dst as usize, moved as u64, t0.elapsed());
         }
     }
     Ok(())

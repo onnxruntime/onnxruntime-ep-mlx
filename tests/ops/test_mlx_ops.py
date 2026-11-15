@@ -15,6 +15,12 @@ per session by ``conftest.py`` from ``ONNXRUNTIME_MLX_EP_LIB``.
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 from onnx_ir import DataType as DT
@@ -246,6 +252,247 @@ def test_gqa_shared_buffer(name: str, geom: dict[str, int]) -> None:
             atol=2e-3,
             err_msg=f"present[{idx}] valid prefix",
         )
+
+
+def _shared_kv_steps(model, feeds, steps):
+    session = m._session(model, m.EP_PROVIDERS)
+    rng = np.random.default_rng(7)
+    step = dict(feeds)
+    valid = int(feeds["total_sequence_length"][0])
+    outputs = []
+    for _ in range(steps):
+        for name in ("query", "key", "value"):
+            step[name] = rng.standard_normal(feeds[name].shape).astype(np.float32)
+        step["seqlens_k"] = np.full_like(feeds["seqlens_k"], valid - 1)
+        step["total_sequence_length"] = np.array([valid], dtype=np.int32)
+        attn, step["past_key"], step["past_value"] = session.run(None, step)
+        outputs.append(attn)
+        valid += feeds["query"].shape[1]
+    return outputs + [step["past_key"], step["past_value"]]
+
+
+@pytest.mark.parametrize("seq", [1, 3])
+def test_gqa_shared_buffer_valid_prefix(seq, monkeypatch):
+    """Valid-prefix KV attention matches the full-capacity path bitwise across decode steps,
+    preserves the unwritten tail of the buffer, and handles every kv-head slab."""
+    model, feeds = m.gqa_shared_buffer_model(
+        f"shared-prefix-{seq}", batch=1, num_heads=4, kv_heads=2, head=16, seq=seq, past=5, cap=40, do_rotary=0
+    )
+    for name in ("past_key", "past_value"):
+        feeds[name][:, :, 5:] = 7.0
+    actual = _shared_kv_steps(model, feeds, 4)
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_KV_PREFIX", "1")
+    expected = _shared_kv_steps(model, feeds, 4)
+    for got, want in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(got, want)
+    for buffer in actual[-2:]:
+        np.testing.assert_array_equal(buffer[:, :, 5 + 4 * seq :], 7.0)
+
+
+def _gqa_decoder(cap, window=64, broadcast_kv=False):
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(3)
+    tables = {name: rng.standard_normal((8, 32)).astype(np.float32) for name in ("eq", "ek", "ev")}
+    nodes = [helper.make_node("Gather", [t, "input_ids"], [t[1]], axis=0) for t in tables]
+    kv = ["k", "v"]
+    if broadcast_kv:
+        # Stride-zero K/V rows: each token's key/value repeats one gathered element.
+        nodes.append(helper.make_node("Constant", [], ["one"], value_ints=[0]))
+        nodes.append(helper.make_node("Constant", [], ["width"], value_ints=[1, 1, 32]))
+        for t in kv:
+            nodes.append(helper.make_node("Gather", [t, "one"], [f"{t}0"], axis=2))
+            nodes.append(helper.make_node("Expand", [f"{t}0", "width"], [f"{t}b"]))
+        kv = ["kb", "vb"]
+    nodes.append(
+        helper.make_node(
+            "GroupQueryAttention", ["q", *kv, "pk", "pv", "lengths", "total"],
+            ["attention", "present_k", "present_v"], domain="com.microsoft",
+            num_heads=2, kv_num_heads=2, do_rotary=0, local_window_size=window,
+        )
+    )
+    cache = [1, 2, cap, 16]
+    graph = helper.make_graph(
+        nodes,
+        "shared_kv_decoder",
+        [
+            helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1]),
+            helper.make_tensor_value_info("pk", TensorProto.FLOAT, cache),
+            helper.make_tensor_value_info("pv", TensorProto.FLOAT, cache),
+            helper.make_tensor_value_info("lengths", TensorProto.INT32, [1]),
+            helper.make_tensor_value_info("total", TensorProto.INT32, [1]),
+        ],
+        [
+            helper.make_tensor_value_info("attention", TensorProto.FLOAT, [1, 1, 32]),
+            helper.make_tensor_value_info("present_k", TensorProto.FLOAT, cache),
+            helper.make_tensor_value_info("present_v", TensorProto.FLOAT, cache),
+        ],
+        [numpy_helper.from_array(table, name) for name, table in tables.items()],
+    )
+    model = helper.make_model(
+        graph, ir_version=10,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+    )
+    return model.SerializeToString()
+
+
+def _decode_shared_kv(steps=6, cap=40, providers=None, broadcast_kv=False):
+    session = m._session(_gqa_decoder(cap, broadcast_kv=broadcast_kv), providers or m.EP_PROVIDERS)
+    rng = np.random.default_rng(5)
+    pk, pv = (np.full((1, 2, cap, 16), 7.0, np.float32) for _ in range(2))
+    pk[:, :, :3], pv[:, :, :3] = rng.standard_normal((2, 1, 2, 3, 16)).astype(np.float32)
+    outputs = []
+    for valid in range(4, 4 + steps):
+        feeds = {
+            "input_ids": np.array([[valid % 8]], np.int64),
+            "pk": pk,
+            "pv": pv,
+            "lengths": np.array([valid - 1], np.int32),
+            "total": np.array([valid], np.int32),
+        }
+        attention, pk, pv = session.run(None, feeds)
+        outputs.append(attention)
+    return outputs + [pk, pv]
+
+
+def test_gqa_shared_buffer_valid_prefix_compiled(monkeypatch):
+    # A prior MLX session made the old causal-masked shapeless trace mask the newest key on replay.
+    model, feeds = m.gqa_shared_buffer_model(
+        "shared-prefix-warm", batch=1, num_heads=4, kv_heads=2, head=16, seq=1, past=5, cap=40, do_rotary=0
+    )
+    _shared_kv_steps(model, feeds, 1)
+    reference = _decode_shared_kv(providers=["CPUExecutionProvider"])
+    actual = _decode_shared_kv()
+    for got, want in zip(actual[:-2], reference[:-2], strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_KV_PREFIX", "1")
+    expected = _decode_shared_kv()
+    for got, want in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(got, want)
+    for buffer in actual[-2:]:
+        np.testing.assert_array_equal(buffer[:, :, 9:], 7.0)
+
+
+def test_gqa_shared_buffer_valid_prefix_broadcast_rows(monkeypatch):
+    """Stride-zero new K/V rows are written to the cache as dense rows."""
+    reference = _decode_shared_kv(providers=["CPUExecutionProvider"], broadcast_kv=True)
+    actual = _decode_shared_kv(broadcast_kv=True)
+    for got, want in zip(actual[:-2], reference[:-2], strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_KV_PREFIX", "1")
+    expected = _decode_shared_kv(broadcast_kv=True)
+    for got, want in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_gqa_shared_buffer_valid_prefix_uses_compiled_decode(tmp_path):
+    trace = tmp_path / "shared_kv_trace.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_gqa_shared_buffer_valid_prefix_compiled", "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace)},
+    )
+    paths = [event["args"]["path"] for event in json.loads(trace.read_text()) if event.get("cat") == "ep.path"]
+    assert paths.count("decode") >= 8, paths
+
+
+def _mixed_kv_decoder(cap):
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(4)
+    tables = {name: rng.standard_normal((8, 32)).astype(np.float32) for name in ("eq", "ek", "ev")}
+    nodes = [helper.make_node("Gather", [t, "input_ids"], [t[1]], axis=0) for t in tables]
+    for i in range(2):
+        nodes.append(
+            helper.make_node(
+                "GroupQueryAttention", ["q", "k", "v", f"pk{i}", f"pv{i}", "lengths", "total"],
+                [f"attention{i}", f"present_k{i}", f"present_v{i}"], domain="com.microsoft",
+                num_heads=2, kv_num_heads=2, do_rotary=0,
+            )
+        )
+    caches = ([1, 2, cap, 16], [1, 2, "past", 16])
+    present = ([1, 2, cap, 16], [1, 2, "total", 16])
+    graph = helper.make_graph(
+        nodes,
+        "mixed_kv_decoder",
+        [helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1])]
+        + [
+            helper.make_tensor_value_info(f"p{kv}{i}", TensorProto.FLOAT, caches[i])
+            for i in range(2) for kv in "kv"
+        ]
+        + [
+            helper.make_tensor_value_info("lengths", TensorProto.INT32, [1]),
+            helper.make_tensor_value_info("total", TensorProto.INT32, [1]),
+        ],
+        [helper.make_tensor_value_info(f"attention{i}", TensorProto.FLOAT, [1, 1, 32]) for i in range(2)]
+        + [
+            helper.make_tensor_value_info(f"present_{kv}{i}", TensorProto.FLOAT, present[i])
+            for i in range(2) for kv in "kv"
+        ],
+        [numpy_helper.from_array(table, name) for name, table in tables.items()],
+    )
+    model = helper.make_model(
+        graph, ir_version=10,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+    )
+    return model.SerializeToString()
+
+
+def _decode_mixed_kv(providers, cap=40):
+    session = m._session(_mixed_kv_decoder(cap), providers)
+    shared = [np.zeros((1, 2, cap, 16), np.float32) for _ in range(2)]
+    growing = [np.zeros((1, 2, 3, 16), np.float32) for _ in range(2)]
+    outputs = []
+    for valid in range(4, 10):
+        feeds = {
+            "input_ids": np.array([[valid % 8]], np.int64),
+            "pk0": shared[0], "pv0": shared[1], "pk1": growing[0], "pv1": growing[1],
+            "lengths": np.array([valid - 1], np.int32),
+            "total": np.array([valid], np.int32),
+        }
+        a0, a1, *shared, growing[0], growing[1] = session.run(None, feeds)
+        outputs += [a0, a1]
+    return outputs + shared + growing
+
+
+def test_gqa_mixed_shared_and_growing_caches():
+    """One partition mixing fixed-capacity and growing caches keeps each contract's present shape."""
+    expected = _decode_mixed_kv(["CPUExecutionProvider"])
+    actual = _decode_mixed_kv(m.EP_PROVIDERS)
+    for got, want in zip(actual, expected, strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+
+def test_gqa_shared_buffer_valid_prefix_releases_stale_cache():
+    """Growing valid-prefix transients outgrow MLX's cache reuse window; crossing a size class
+    must release the stranded buffers instead of accumulating them."""
+    import ctypes
+
+    api = ctypes.CDLL(os.environ["ONNXRUNTIME_MLX_EP_LIB"])
+    api.mlx_get_cache_memory.argtypes = [ctypes.POINTER(ctypes.c_size_t)]
+
+    def cache():
+        value = ctypes.c_size_t()
+        assert api.mlx_get_cache_memory(ctypes.byref(value)) == 0
+        return value.value
+
+    cap = 600
+    session = m._session(_gqa_decoder(cap, window=-1), m.EP_PROVIDERS)
+    pk, pv = (np.zeros((1, 2, cap, 16), np.float32) for _ in range(2))
+    samples = {}
+    for valid in range(4, 560):
+        feeds = {
+            "input_ids": np.array([[valid % 8]], np.int64),
+            "pk": pk,
+            "pv": pv,
+            "lengths": np.array([valid - 1], np.int32),
+            "total": np.array([valid], np.int32),
+        }
+        _, pk, pv = session.run(None, feeds)
+        samples[valid] = cache()
+    # 128 prefix bytes per token: the 32 KiB size class moves again at a 512-token past.
+    assert samples[513] < samples[512] / 4, samples
 
 
 @pytest.mark.parametrize(
