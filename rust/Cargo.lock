@@ -413,6 +413,7 @@ dependencies = [
  "half",
  "image",
  "jpeg2k",
+ "libc",
  "log",
  "onnx-runtime-ir",
  "onnx-runtime-tracer",

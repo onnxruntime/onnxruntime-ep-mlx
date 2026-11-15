@@ -24,6 +24,7 @@ mod device;
 mod engine;
 mod ep;
 mod factory;
+mod host_bytes;
 mod logging;
 mod memory;
 mod mlx;

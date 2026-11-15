@@ -400,7 +400,7 @@ pub(crate) fn partition_regions(views: &[NodeView], supported: &[bool]) -> Vec<V
                     } else {
                         None
                     };
-                    let owned = bytes.map(Arc::new);
+                    let owned = bytes.map(|b| Arc::new(crate::host_bytes::HostBytes::from(b)));
                     input.source = Src::Initializer;
                     input.constant = true;
                     input.init = Some(InitData {
@@ -868,7 +868,7 @@ mod tests {
         dtype: ort::ONNXTensorElementDataType,
         count: usize,
     ) -> TensorRef {
-        let owned = Arc::new(bytes);
+        let owned: Arc<crate::host_bytes::HostBytes> = Arc::new(bytes.into());
         let mut value = TensorRef::absent();
         value.name = name.into();
         value.source = Src::Initializer;
