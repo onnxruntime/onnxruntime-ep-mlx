@@ -36,10 +36,10 @@ pub struct InitData {
     pub dtype: ort::ONNXTensorElementDataType,
     /// ORT-reported element count, used to bound typed initializer reads safely.
     pub count: usize,
-    /// Owned copy of the bytes (control-flow body initializers), keeping `data` valid.
+    /// Owned heap copy or read-only file window, keeping `data` valid.
     #[allow(dead_code)]
     // RAII: backs the `data` pointer above; must outlive it even if not read.
-    pub owned: Option<std::sync::Arc<Vec<u8>>>,
+    pub owned: Option<std::sync::Arc<crate::host_bytes::HostBytes>>,
 }
 
 pub(crate) fn packed4_signed(dtype: ort::ONNXTensorElementDataType) -> Option<bool> {
@@ -3359,7 +3359,7 @@ mod tests {
     #[test]
     fn owned_initializer_cache_keys_preserve_storage_identity() {
         let mut first = ctx_input("cos", 0);
-        let data = std::sync::Arc::new(vec![0u8; 4]);
+        let data = std::sync::Arc::new(crate::host_bytes::HostBytes::from(vec![0u8; 4]));
         first.source = Src::Initializer;
         first.init = Some(InitData {
             data: data.as_ptr().cast(),
@@ -3371,7 +3371,7 @@ mod tests {
         assert_eq!(first.cache_key(), first.clone().cache_key());
         assert_ne!(first.cache_key(), ctx_input("cos", 0).cache_key());
         let mut second = first.clone();
-        let data = std::sync::Arc::new(vec![0u8; 4]);
+        let data = std::sync::Arc::new(crate::host_bytes::HostBytes::from(vec![0u8; 4]));
         second.init.as_mut().unwrap().data = data.as_ptr().cast();
         second.init.as_mut().unwrap().owned = Some(data);
         assert_ne!(first.cache_key(), second.cache_key());

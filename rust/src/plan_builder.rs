@@ -6,11 +6,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
 
 use onnx_runtime_ir::{NodeId, ValueId};
 
 use crate::engine::{ConstTensor, InitData, NodeDesc, OutRef, Plan, Src, SubgraphDesc, TensorRef};
+use crate::host_bytes::HostBytes;
 use crate::ort_graph::{DimensionMetadata, OrtGraphSnapshot};
 use crate::registry::NodeView;
 use crate::sys::ort;
@@ -195,8 +198,10 @@ impl GraphSidecars {
         let mut initializers = HashMap::new();
         for &value in snapshot.initializers.keys() {
             let name = &snapshot.values[&value].name;
-            if let Some(&data) = raw_initializers.get(name) {
-                initializers.insert(value, snapshot_initializer_data(snapshot, value, data)?);
+            if let Some((data, owned)) = raw_initializers.get(name) {
+                let mut init = snapshot_initializer_data(snapshot, value, *data)?;
+                init.owned = owned.clone();
+                initializers.insert(value, init);
             }
         }
         Ok(Self {
@@ -599,7 +604,8 @@ unsafe fn collect_initializer_bytes(
     api: &ort::OrtApi,
     graph: *const ort::OrtGraph,
     snapshot: &OrtGraphSnapshot,
-) -> Result<HashMap<String, *const c_void>, String> {
+) -> Result<HashMap<String, RawInitializer>, String> {
+    let model_dir = unsafe { model_directory(api, graph) };
     let mut count = 0;
     check(
         api,
@@ -639,7 +645,13 @@ unsafe fn collect_initializer_bytes(
             });
         if string_metadata {
             // String payloads have no raw tensor buffer; type-only consumers need only metadata.
-            result.insert(name, ptr::null());
+            result.insert(name, (ptr::null(), None));
+            continue;
+        }
+        if let Some(bytes) =
+            unsafe { map_external(api, info, model_dir.as_deref(), snapshot, &name) }
+        {
+            result.insert(name, (bytes.as_ptr().cast(), Some(bytes)));
             continue;
         }
         let mut value = ptr::null();
@@ -657,9 +669,86 @@ unsafe fn collect_initializer_bytes(
             unsafe { (api.GetTensorData.unwrap())(value, &mut data) },
             "reading initializer bytes",
         )?;
-        result.insert(name, data);
+        result.insert(name, (data, None));
     }
     Ok(result)
+}
+
+type RawInitializer = (*const c_void, Option<Arc<HostBytes>>);
+
+unsafe fn model_directory(api: &ort::OrtApi, graph: *const ort::OrtGraph) -> Option<PathBuf> {
+    let mut path = ptr::null();
+    let status = unsafe { (api.Graph_GetModelPath?)(graph, &mut path) };
+    if !status.is_null() {
+        unsafe { release_status(api, status) };
+        return None;
+    }
+    PathBuf::from(cstr(path)).parent().map(Path::to_path_buf)
+}
+
+/// Map an external-data initializer read-only, without asking ORT to materialize it. Any
+/// metadata ORT cannot resolve to a plain file range keeps ORT's own loading path.
+unsafe fn map_external(
+    api: &ort::OrtApi,
+    value_info: *const ort::OrtValueInfo,
+    model_dir: Option<&Path>,
+    snapshot: &OrtGraphSnapshot,
+    name: &str,
+) -> Option<Arc<HostBytes>> {
+    if !crate::host_bytes::mapping_enabled() {
+        return None;
+    }
+    let metadata = snapshot
+        .value_by_name
+        .get(name)
+        .and_then(|id| snapshot.initializers.get(id))?;
+    let mut count = 1usize;
+    for dimension in metadata.shape.as_ref()? {
+        let DimensionMetadata::Static(value) = dimension else {
+            return None;
+        };
+        count = count.checked_mul(*value)?;
+    }
+    let expected = metadata.dtype?.checked_storage_bytes(count)?;
+    let mut info = ptr::null_mut();
+    let status = unsafe { (api.ValueInfo_GetExternalInitializerInfo?)(value_info, &mut info) };
+    if !status.is_null() {
+        unsafe { release_status(api, status) };
+        return None;
+    }
+    if info.is_null() {
+        return None;
+    }
+    let (file, offset, bytes) = unsafe {
+        let file = PathBuf::from(cstr((api.ExternalInitializerInfo_GetFilePath?)(info)));
+        let offset = (api.ExternalInitializerInfo_GetFileOffset?)(info);
+        let bytes = (api.ExternalInitializerInfo_GetByteSize?)(info);
+        (api.ReleaseExternalInitializerInfo?)(info);
+        (file, offset, bytes)
+    };
+    let path = if file.is_absolute() {
+        file
+    } else {
+        model_dir?.join(file)
+    };
+    let offset = u64::try_from(offset).ok()?;
+    // Host readers form typed slices from this pointer, so the file offset must keep element
+    // alignment; packed sub-byte types are read bytewise.
+    let element_align = if count != 0 && expected % count == 0 {
+        expected / count
+    } else {
+        1
+    };
+    if bytes != expected || bytes < 4096 || !offset.is_multiple_of(element_align as u64) {
+        return None;
+    }
+    match crate::host_bytes::map_file_range(&path, offset, bytes) {
+        Ok(mapped) => mapped,
+        Err(error) => {
+            log::debug!("MLX: initializer {name} uses ORT loading: {error}");
+            None
+        }
+    }
 }
 
 unsafe fn initializer_data(
@@ -1306,7 +1395,7 @@ mod tests {
             owned: None,
         };
         let copied = unsafe { own_init_data(&source) }.unwrap();
-        assert_eq!(copied.owned.as_deref().unwrap().as_slice(), bytes);
+        assert_eq!(&copied.owned.as_deref().unwrap()[..], bytes);
         assert_ne!(copied.data, source.data);
     }
 

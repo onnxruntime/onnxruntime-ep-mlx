@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use sha2::{Digest, Sha256};
 
 use crate::engine::{InitData, MlxError, mlx_dtype_from_onnx};
+use crate::host_bytes::HostBytes;
 use crate::mlx::Array;
 use crate::sys::mlx;
 
@@ -21,7 +22,7 @@ struct Key {
     digest: [u8; 32],
 }
 
-type BufferIndex = HashMap<Key, Weak<Vec<u8>>>;
+type BufferIndex = HashMap<Key, Weak<HostBytes>>;
 static BUFFERS: OnceLock<Mutex<BufferIndex>> = OnceLock::new();
 
 fn enabled() -> bool {
@@ -30,9 +31,9 @@ fn enabled() -> bool {
 
 /// Intern the plan's owned host bytes before session-local copies are retained.
 /// This pool contains ordinary immutable Rust bytes and is safe across compile threads.
-pub(crate) fn own(data: &[u8], dtype: u32, shape: &[i64]) -> Result<Arc<Vec<u8>>, MlxError> {
+pub(crate) fn own(data: &[u8], dtype: u32, shape: &[i64]) -> Result<Arc<HostBytes>, MlxError> {
     if data.len() < 4096 || !enabled() {
-        return Ok(Arc::new(data.to_vec()));
+        return Ok(Arc::new(data.to_vec().into()));
     }
     let key = Key {
         dtype,
@@ -46,7 +47,7 @@ pub(crate) fn own(data: &[u8], dtype: u32, shape: &[i64]) -> Result<Arc<Vec<u8>>
     if let Some(existing) = index.get(&key).and_then(Weak::upgrade) {
         return Ok(existing);
     }
-    let owner = Arc::new(data.to_vec());
+    let owner = Arc::new(HostBytes::from(data.to_vec()));
     index.retain(|_, value| value.strong_count() != 0);
     index.insert(key, Arc::downgrade(&owner));
     Ok(owner)
@@ -63,7 +64,7 @@ struct ArrayKey {
 /// the managed payload immediately, while the array remains indexed by that host address.
 pub(crate) struct SharedInitializer {
     pub(crate) array: Array,
-    _storage: Arc<Vec<u8>>,
+    _storage: Arc<HostBytes>,
 }
 
 thread_local! {

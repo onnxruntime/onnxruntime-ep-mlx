@@ -149,20 +149,38 @@ impl Array {
     }
 
     /// Wrap owned immutable host storage, retaining it until MLX releases the buffer.
+    /// A mapped file window is imported whole (page-aligned, so Metal does not copy) and the
+    /// tensor becomes a byte-offset view of it; heap storage keeps MLX's alignment-dependent path.
     pub fn from_owned_data(
-        storage: std::sync::Arc<Vec<u8>>,
+        storage: std::sync::Arc<crate::host_bytes::HostBytes>,
+        shape: &[i32],
+        dtype: mlx::mlx_dtype,
+    ) -> Self {
+        if let Some((base, map_len, delta)) = storage.window()
+            && let Some(view) = Self::window_view(&storage, base, map_len, delta, shape, dtype)
+        {
+            return view;
+        }
+        let data = storage.as_ptr();
+        Self::managed_payload(storage, data, shape, dtype)
+    }
+
+    fn managed_payload(
+        storage: std::sync::Arc<crate::host_bytes::HostBytes>,
+        data: *const u8,
         shape: &[i32],
         dtype: mlx::mlx_dtype,
     ) -> Self {
         unsafe extern "C" fn release_storage(payload: *mut std::os::raw::c_void) {
             // Paired with Arc::into_raw below; exactly one callback owns this strong reference.
-            drop(unsafe { std::sync::Arc::<Vec<u8>>::from_raw(payload.cast()) });
+            drop(unsafe {
+                std::sync::Arc::<crate::host_bytes::HostBytes>::from_raw(payload.cast())
+            });
         }
-        let data = storage.as_ptr().cast_mut().cast();
         let payload = std::sync::Arc::into_raw(storage).cast_mut().cast();
         let array = Self::from_raw(unsafe {
             mlx::mlx_array_new_data_managed_payload(
-                data,
+                data.cast_mut().cast(),
                 shape.as_ptr(),
                 shape.len() as i32,
                 dtype,
@@ -178,6 +196,53 @@ impl Array {
             );
         }
         array
+    }
+
+    /// Lazy `reshape(view(window[delta..delta + len], dtype), shape)`; `None` if the logical
+    /// shape does not cover exactly the window's tensor bytes at element alignment.
+    fn window_view(
+        storage: &std::sync::Arc<crate::host_bytes::HostBytes>,
+        base: *const u8,
+        map_len: usize,
+        delta: usize,
+        shape: &[i32],
+        dtype: mlx::mlx_dtype,
+    ) -> Option<Self> {
+        let itemsize = unsafe { mlx::mlx_dtype_size(dtype) };
+        let count = shape
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?))?;
+        if itemsize == 0
+            || count.checked_mul(itemsize) != Some(storage.len())
+            || !delta.is_multiple_of(itemsize)
+        {
+            return None;
+        }
+        let window = Self::managed_payload(
+            storage.clone(),
+            base,
+            &[i32::try_from(map_len).ok()?],
+            mlx::mlx_dtype__MLX_UINT8,
+        );
+        let (start, stop) = (
+            i32::try_from(delta).ok()?,
+            i32::try_from(delta + storage.len()).ok()?,
+        );
+        let stream = if dtype == mlx::mlx_dtype__MLX_FLOAT64 {
+            Stream::new_default_cpu()
+        } else {
+            Stream::new_default_gpu()
+        };
+        let s = stream.as_raw();
+        let mut bytes = Self::new();
+        let mut typed = Self::new();
+        let mut view = Self::new();
+        let ok = unsafe {
+            mlx::mlx_slice(&mut bytes.raw, window.raw, &start, 1, &stop, 1, &1, 1, s) == 0
+                && mlx::mlx_view(&mut typed.raw, bytes.raw, dtype, s) == 0
+                && mlx::mlx_reshape(&mut view.raw, typed.raw, shape.as_ptr(), shape.len(), s) == 0
+        };
+        ok.then_some(view)
     }
 
     /// A distinct C handle referencing the same array storage.

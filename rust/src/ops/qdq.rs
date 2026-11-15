@@ -1168,7 +1168,8 @@ mod tests {
     }
 
     fn scalar_scale(node: &mut NodeDesc, value: f32) {
-        let owned = Arc::new(value.to_ne_bytes().to_vec());
+        let owned: Arc<crate::host_bytes::HostBytes> =
+            Arc::new(value.to_ne_bytes().to_vec().into());
         node.inputs[1].source = Src::Initializer;
         node.inputs[1].init = Some(InitData {
             data: owned.as_ptr().cast(),
@@ -1197,7 +1198,7 @@ mod tests {
         } else {
             values.iter().map(|&v| v as u8).collect()
         };
-        let owned = Arc::new(bytes);
+        let owned: Arc<crate::host_bytes::HostBytes> = Arc::new(bytes.into());
         let mut input = reference(name);
         input.source = Src::Initializer;
         input.init = Some(InitData {

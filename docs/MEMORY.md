@@ -85,6 +85,27 @@ A Qwen 27B target/draft diagnostic reduced reported MLX active allocations by
 about 707 MiB after draft execution. Prefill peak allocations were unchanged;
 this is not a measurement of total physical memory or a decode speedup claim.
 
+## Mapped external-data initializers
+
+External-data initializers of at least 4096 bytes are mapped read-only from
+their data file instead of being copied into EP heap storage. Each mapping
+starts on a 16 KiB page boundary and covers whole pages, so Metal imports it
+without a copy. The tensor is a byte-offset view into that buffer, which needs
+only element alignment rather than page alignment. Clean file pages remain
+reclaimable by the OS, and sessions over the same file share them.
+
+Mappings are keyed by device, inode, size, modification time and range.
+Replacing the file (for example by rename) maps new contents for later sessions
+while existing sessions keep the old mapping. As with ORT's own external-data
+mapping, do not truncate or rewrite a data file in place while a session uses
+it. Embedded initializers, non-file external data, and mappings that fail fall
+back to the existing copy path.
+
+Set `ONNXRUNTIME_EP_MLX_NO_MAPPED_INITIALIZERS=1` to copy external data as
+before. On Foundry Local Qwen2.5-1.5B INT4 (M1 Max), process physical footprint
+after decode fell from about 1.72 GB to 0.40 GB with identical tokens, logits
+and KV; MLX active memory is unchanged.
+
 ## Runtime input ownership
 
 CPU runtime inputs of at most 4096 bytes are copied into owned MLX arrays by
