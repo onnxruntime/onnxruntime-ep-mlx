@@ -70,7 +70,7 @@ The following table is the current support contract. Do not broaden claims witho
 |---|---|---|---|---|
 | **MatMulNBits** | `com.microsoft` | 2/4/8-bit weights; power-of-two block size ≥16; fp32/fp16/bf16; optional zero points and output bias | quantized matmul or dequantize + matmul | See [quantized matmul](#31-quantized-matmul) for dispatch and fallbacks. |
 | **MatMulInteger** | `ai.onnx` | rank-2 int8/uint8 operands with matching static K in 1..=33025; optional scalar or per-row/per-column zero points | exact int32 Metal matvec or chunked fp32 matmul | Larger K and other ranks remain unclaimed. |
-| **GroupQueryAttention** | `com.microsoft` | 9-input separate-QKV form; matching `fp32`/`fp16`/`bf16` Q/K/V/past_k/past_v/cos/sin; `int32` `seqlens_k` and `total_seq`; RoPE applied in-op | `mlx_fast_scaled_dot_product_attention` + `mlx_fast_rope` | Writes present K/V back to the same ORT ctx outputs in `[B, kv_heads, total_seq, head]` native-float layout. This keeps prefill→decode KV handoff layout- and position-continuous. |
+| **GroupQueryAttention** | `com.microsoft` | Supported separate-QKV forms; matching `fp32`/`fp16`/`bf16` floating tensors; `int32` `seqlens_k` and `total_seq` | `mlx_fast_scaled_dot_product_attention` + `mlx_fast_rope` | `seqlens_k` may include singleton padding around the batch dimension; padded forms execute eagerly with live shape validation. Writes present K/V back in native-float layout. |
 | **RMSNormalization** | `ai.onnx` | Any valid suffix axis; broadcast scale; independent floating X/scale types | Fused last-axis vector form or composed statistics/affine | Live scale remains a dependency. Default epsilon is `1e-5`; explicit stash precision is honored. |
 | **LayerNormalization** | `ai.onnx` | Any valid suffix axis; broadcast scale/optional bias; optional mean/inverse-standard-deviation outputs | Fused last-axis vector Y-only form or composed statistics/affine | Statistics retain stash dtype. Float64 tensors or internal statistics use an isolated MLX CPU stream. |
 | **SkipSimplifiedLayerNormalization** | `com.microsoft` | `fp32`/`fp16`/`bf16` input/skip/gamma, optional bias, inverse statistic and residual output | skip-add + fused RMS normalization or composed saved statistics | Float32 accumulation; live RMS mean output remains unclaimed because its semantics are undefined upstream. |
@@ -991,7 +991,17 @@ faster.
 
 ### 3.2 Attention and KV cache
 
-`GroupQueryAttention` is the fused attention op used by the target decoder graphs. The claimed form is the 9-input separate-QKV `com.microsoft` op with matching `fp32`/`fp16`/`bf16` Q/K/V, past K/V, cos/sin, and `int32` sequence-length inputs.
+`GroupQueryAttention` is the fused attention op used by the target decoder graphs.
+Supported separate-QKV forms use matching `fp32`/`fp16`/`bf16` floating tensors
+and `int32` sequence-length inputs. `seqlens_k` may be `[B]`, `[B, 1]`,
+`[1, B]`, or have additional singleton axes. At claim time at most one
+dimension may be non-singleton or dynamic; at runtime there must be exactly
+`B` elements and every dimension must be 1 or `B`, matching the
+[ORT CUDA input checks](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/contrib_ops/cpu/bert/group_query_attention_helper.h#L308-L326).
+Padded forms run eagerly
+so graph-produced and boundary shapes are validated on every invocation.
+Set `ONNXRUNTIME_EP_MLX_NO_PADDED_GQA=1` to leave padded forms to ORT's other
+providers.
 
 The translator maps it to:
 

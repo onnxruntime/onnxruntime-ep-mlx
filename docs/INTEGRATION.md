@@ -64,6 +64,15 @@ The EP chooses groups of 4-8 layers, targeting about seven partitions.
 Override the group size with `ONNXRUNTIME_EP_MLX_LAYER_PARTITIONS=<layers>`;
 use `0` or `off` to disable partitioning.
 
+For fully claimed decoders where at least eight singleton-padded
+`GroupQueryAttention` nodes are the only eager boundaries, the EP also compares
+normal and all-eager convex grouping. If the normal graph has at least 64
+fragments and eager grouping reduces that count by at least fourfold, it
+chooses eager grouping before the layer cuts. FP64, mixed vision/quantized,
+packed-SSM and specialized Q8 Whisper graphs are excluded. This trades
+compiled partitions for fewer provider boundaries;
+`ONNXRUNTIME_EP_MLX_NO_PADDED_GQA=1` restores the previous GQA placement.
+
 ## Compilation and precision
 
 Supported ONNX regions become MLX graphs with reusable compiled closures;

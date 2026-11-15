@@ -306,7 +306,7 @@ pub(crate) unsafe fn get_capability(
             }
         }
 
-        let clusters = if mixed_vision_quant_graph {
+        let mut clusters = if mixed_vision_quant_graph {
             build_contiguous_clusters(&node_order, &supported, &float64, &compile_class)
         } else {
             build_convex_clusters_with_regions(
@@ -318,6 +318,53 @@ pub(crate) unsafe fn get_capability(
                 &lookup_regions,
             )
         };
+        let padded_gqa = node_order
+            .iter()
+            .zip(&supported)
+            .zip(&compile_class)
+            .filter(|&((&node, &supported), &class)| {
+                if !supported || class != CompilePartitionClass::Eager {
+                    return false;
+                }
+                let metadata = &snapshot.nodes[&node];
+                metadata.domain == "com.microsoft"
+                    && metadata.op_type == "GroupQueryAttention"
+                    && NodeView::new(ort_api, raw_nodes_by_id[&node])
+                        .input_info(5)
+                        .is_some_and(|input| input.shape.len() > 1)
+            })
+            .count();
+        let eager_count = compile_class
+            .iter()
+            .filter(|&&class| class == CompilePartitionClass::Eager)
+            .count();
+        if padded_gqa >= 8
+            && padded_gqa == eager_count
+            && supported.iter().all(|&ok| ok)
+            && !float64.iter().any(|&wide| wide)
+            && !mixed_vision_quant_graph
+            && !packed_ssm_decoder
+            && !native_q8_attention_graph
+            && clusters.len() >= 64
+        {
+            let eager_classes = vec![CompilePartitionClass::Eager; node_order.len()];
+            let eager_clusters = build_convex_clusters_with_regions(
+                &snapshot.ir,
+                &node_order,
+                &supported,
+                &float64,
+                &eager_classes,
+                &[],
+            );
+            if eager_clusters.len().saturating_mul(4) <= clusters.len() {
+                log::debug!(
+                    "regrouping fragmented singleton-padded GQA decoder: {} to {} eager regions",
+                    clusters.len(),
+                    eager_clusters.len()
+                );
+                clusters = eager_clusters;
+            }
+        }
         let layer_boundary_outputs = if in_cf_body {
             HashSet::new()
         } else {
