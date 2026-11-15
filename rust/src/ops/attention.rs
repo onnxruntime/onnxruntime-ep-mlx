@@ -2250,10 +2250,14 @@ fn reshaped_rank(
             None => None,
         },
         "Unsqueeze" => axes(ctx)?.map(|count| shape.len() + count),
-        "Squeeze" => Some(match axes(ctx)? {
-            Some(count) => shape.len().saturating_sub(count),
-            None => shape.iter().filter(|&&d| d != 1).count(),
-        }),
+        "Squeeze" => match axes(ctx)? {
+            Some(count) => Some(shape.len().saturating_sub(count)),
+            // Only omitted axes squeeze every unit dimension; unreadable explicit axes are unknown.
+            None if !producer.int_arrays.contains_key("axes") && !present(producer, 1) => {
+                Some(shape.iter().filter(|&&d| d != 1).count())
+            }
+            None => None,
+        },
         _ => None,
     })
 }
