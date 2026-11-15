@@ -123,9 +123,9 @@ pub struct DeltaWrite {
     pub offset: i64,
     pub count: i64,
     pub alias_ptr: usize,
-    /// ORT output length along `axis` when the MLX result holds only a valid prefix of a
-    /// fixed-capacity cache (0 = the MLX result's own length). Rows past the prefix come from
-    /// `alias_ptr`.
+    /// ORT output length along `axis` when the MLX result holds only the trailing rows of a
+    /// fixed-capacity cache prefix — the whole valid prefix or just the `count` new rows (0 = the
+    /// MLX result's own length). Other rows come from `alias_ptr`.
     pub full_len: i64,
 }
 
@@ -493,6 +493,8 @@ pub struct Plan {
     pub narrow_shared_kv: bool,
     /// Ctx indices of the GQA past K/V inputs covered by `narrow_shared_kv`.
     pub narrow_kv_inputs: Vec<usize>,
+    /// Size bucket of the last valid-prefix decode transients (see `compiled::apply`).
+    pub narrow_kv_bucket: usize,
     /// Compiled-decode fast-path state (shapeless + decode features; see [`CompiledConfig::decode`]).
     pub compiled: CompiledSubgraph,
     /// Compiled-prefill fast-path state (shape-keyed + decode features; see [`CompiledConfig::prefill`]).
@@ -718,6 +720,7 @@ impl Plan {
             stable_cross_ctx_indices,
             narrow_shared_kv: !narrow_kv_inputs.is_empty(),
             narrow_kv_inputs,
+            narrow_kv_bucket: 0,
             compiled: CompiledSubgraph::new(CompiledConfig::decode()),
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
@@ -3338,9 +3341,10 @@ fn copy_out_kv_prefix(
     let outer: usize = shape[..d.axis].iter().map(|&x| x as usize).product();
     let inner: usize = shape[d.axis + 1..].iter().map(|&x| x as usize).product();
     let itemsize = arr.itemsize();
-    if d.alias_ptr == 0 || d.offset < 0 || d.offset as usize > prefix {
+    let rows = d.count.max(0) as usize;
+    if d.alias_ptr == 0 || d.offset < 0 || rows > prefix || d.offset as usize + rows > full {
         return Err(format!(
-            "MLX: K/V present {} holds {prefix} of {full} rows but its past buffer is unavailable or the write offset {} is outside it; set ONNXRUNTIME_EP_MLX_NO_KV_PREFIX=1 to copy full caches",
+            "MLX: K/V present {} holds {prefix} of {full} rows but its past buffer is unavailable or {rows} rows at offset {} do not fit; set ONNXRUNTIME_EP_MLX_NO_KV_PREFIX=1 to copy full caches",
             o.name, d.offset
         ));
     }
@@ -3374,11 +3378,12 @@ fn copy_out_kv_prefix(
             std::ptr::copy(d.alias_ptr as *const u8, dst as *mut u8, moved);
         }
         let offset = d.offset as usize;
-        let rows = (d.count.max(0) as usize).min(prefix - offset);
+        // The new rows end the MLX result in both the valid-prefix and new-rows-only layouts.
+        let src_row = prefix - rows;
         let run = rows * inner * itemsize;
         for slab in 0..outer {
             std::ptr::copy_nonoverlapping(
-                src.add((slab * prefix + offset) * inner * itemsize),
+                src.add((slab * prefix + src_row) * inner * itemsize),
                 (dst as *mut u8).add((slab * full + offset) * inner * itemsize),
                 run,
             );

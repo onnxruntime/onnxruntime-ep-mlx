@@ -973,6 +973,9 @@ fn narrow_kv_valid_past(
     Ok(Some((total - s).max(0)))
 }
 
+/// Metal page size used to round valid-prefix KV wraps and size classes.
+const KV_PAGE: usize = 16384;
+
 /// Wrap only the valid `[0, valid_past)` rows of each `[cap, hd]` slab of a borrowed
 /// `[B,kv,cap,hd]` KV buffer. A GPU kernel that binds a no-copy wrap maps the whole buffer, so
 /// importing the full fixed-capacity cache costs O(capacity) per token even when attention reads
@@ -985,12 +988,11 @@ fn kv_prefix_input(
     stream: mlxsys::mlx_stream,
     arena: &mut Vec<Array>,
 ) -> Result<Array, MlxError> {
-    const PAGE: usize = 16384;
     let (cap, hd) = (shape[2], shape[3]);
     let mdt = mlx_dtype_from_onnx(dtype);
     let row = hd as usize * unsafe { mlxsys::mlx_dtype_size(mdt) };
-    let wrap_rows = if row > 0 && PAGE.is_multiple_of(row) {
-        let per_page = (PAGE / row) as i32;
+    let wrap_rows = if row > 0 && KV_PAGE.is_multiple_of(row) {
+        let per_page = (KV_PAGE / row) as i32;
         (valid_past.saturating_add(per_page - 1) / per_page)
             .saturating_mul(per_page)
             .min(cap)
@@ -1288,6 +1290,7 @@ pub fn try_compiled(
     // reuse them for both contrib MHA and native ONNX Attention.
     let mut arena: Vec<Array> = Vec::new();
     let mut borrowed_inputs = false;
+    let mut kv_prefix_bytes = 0usize;
     let mut input = VectorArray::new();
     {
         let dyn_inputs = slot.get(unsafe { &*plan_ptr }).dyn_inputs.clone();
@@ -1368,6 +1371,13 @@ pub fn try_compiled(
                 if ishape.len() != 4 || vp > ishape[2] {
                     return Ok(false);
                 }
+                kv_prefix_bytes = kv_prefix_bytes.max(
+                    ishape[0] as usize
+                        * ishape[1] as usize
+                        * vp as usize
+                        * ishape[3] as usize
+                        * unsafe { mlxsys::mlx_dtype_size(mlx_dtype_from_onnx(dtype)) },
+                );
                 let view = kv_prefix_input(data, &ishape, dtype, vp, stream, &mut arena)?;
                 input.append(view.as_raw());
                 arena.push(view);
@@ -1603,6 +1613,21 @@ pub fn try_compiled(
         copy_out_raw_delta(api, kctx, &o, a.as_raw(), delta)?;
     }
     // `arena` (transient per-call inputs) drops here — after eval + copy-out have consumed them.
+    drop(arena);
+    drop(outs);
+    if kv_prefix_bytes > 0 {
+        // MLX reuses a cached buffer only within two pages of the request, so valid-prefix
+        // transients that grow each token would strand their predecessors in the cache. Release
+        // it whenever their size class moves (every 32 KiB of prefix per K/V buffer).
+        let bucket = kv_prefix_bytes / (2 * KV_PAGE);
+        let plan = unsafe { &mut *plan_ptr };
+        if plan.narrow_kv_bucket != bucket {
+            if plan.narrow_kv_bucket != 0 {
+                unsafe { mlxsys::mlx_clear_cache() };
+            }
+            plan.narrow_kv_bucket = bucket;
+        }
+    }
     Ok(true)
 }
 

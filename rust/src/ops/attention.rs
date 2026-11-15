@@ -1450,15 +1450,17 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
         // (see `compiled::kv_prefix_input`), so the shapeless trace appends like a growing cache.
         // The single query attends every key, so no mask is needed; a causal mask would bake the
         // trace-time key length into MLX's composed SDPA fallback and mask new keys on replay.
+        // Present holds only the new rows (copy-out writes them after the aliased past), so the
+        // appended prefix stays a per-layer transient rather than a live closure output.
         if s != 1 {
             return Err(format!(
                 "GroupQueryAttention: compiled valid-prefix decode expects one query token, got {s}; using eager"
             ));
         }
-        let pk = concat2(ctx, past_k, kh, 2)?;
-        let pv = concat2(ctx, past_v, vh, 2)?;
-        let attn = sdpa(ctx, qh, pk, pv, scale, b"\0", empty_array())?;
-        (pk, pv, attn)
+        let ak = concat2(ctx, past_k, kh, 2)?;
+        let av = concat2(ctx, past_v, vh, 2)?;
+        let attn = sdpa(ctx, qh, ak, av, scale, b"\0", empty_array())?;
+        (kh, vh, attn)
     } else if shared_buffer && ctx.rope_dynamic() && ctx.compiled_shape_keyed() {
         let (pk, ak) = shared_kv_write(ctx, past_k, kh, valid_past, narrow_kv)?;
         let (pv, av) = shared_kv_write(ctx, past_v, vh, valid_past, narrow_kv)?;

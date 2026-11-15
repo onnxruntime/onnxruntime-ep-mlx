@@ -289,7 +289,7 @@ def test_gqa_shared_buffer_valid_prefix(seq, monkeypatch):
         np.testing.assert_array_equal(buffer[:, :, 5 + 4 * seq :], 7.0)
 
 
-def _gqa_decoder(cap):
+def _gqa_decoder(cap, window=64):
     from onnx import TensorProto, helper, numpy_helper
 
     rng = np.random.default_rng(3)
@@ -299,7 +299,7 @@ def _gqa_decoder(cap):
         helper.make_node(
             "GroupQueryAttention", ["q", "k", "v", "pk", "pv", "lengths", "total"],
             ["attention", "present_k", "present_v"], domain="com.microsoft",
-            num_heads=2, kv_num_heads=2, do_rotary=0, local_window_size=64,
+            num_heads=2, kv_num_heads=2, do_rotary=0, local_window_size=window,
         )
     )
     cache = [1, 2, cap, 16]
@@ -374,6 +374,37 @@ def test_gqa_shared_buffer_valid_prefix_uses_compiled_decode(tmp_path):
     )
     paths = [event["args"]["path"] for event in json.loads(trace.read_text()) if event.get("cat") == "ep.path"]
     assert paths.count("decode") >= 8, paths
+
+
+def test_gqa_shared_buffer_valid_prefix_releases_stale_cache():
+    """Growing valid-prefix transients outgrow MLX's cache reuse window; crossing a size class
+    must release the stranded buffers instead of accumulating them."""
+    import ctypes
+
+    api = ctypes.CDLL(os.environ["ONNXRUNTIME_MLX_EP_LIB"])
+    api.mlx_get_cache_memory.argtypes = [ctypes.POINTER(ctypes.c_size_t)]
+
+    def cache():
+        value = ctypes.c_size_t()
+        assert api.mlx_get_cache_memory(ctypes.byref(value)) == 0
+        return value.value
+
+    cap = 600
+    session = m._session(_gqa_decoder(cap, window=-1), m.EP_PROVIDERS)
+    pk, pv = (np.zeros((1, 2, cap, 16), np.float32) for _ in range(2))
+    samples = {}
+    for valid in range(4, 560):
+        feeds = {
+            "input_ids": np.array([[valid % 8]], np.int64),
+            "pk": pk,
+            "pv": pv,
+            "lengths": np.array([valid - 1], np.int32),
+            "total": np.array([valid], np.int32),
+        }
+        _, pk, pv = session.run(None, feeds)
+        samples[valid] = cache()
+    # 128 prefix bytes per token: the 32 KiB size class moves again at a 512-token past.
+    assert samples[513] < samples[512] / 4, samples
 
 
 @pytest.mark.parametrize(
