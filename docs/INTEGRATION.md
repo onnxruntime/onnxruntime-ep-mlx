@@ -72,6 +72,12 @@ chooses eager grouping before the layer cuts. FP64, mixed vision/quantized,
 packed-SSM and specialized Q8 Whisper graphs are excluded.
 `ONNXRUNTIME_EP_MLX_NO_PADDED_GQA=1` restores the previous GQA placement.
 
+Shared-buffer `GroupQueryAttention` caches (`past_present_share_buffer`, as
+GenAI uses with `max_length`) attend over only the valid prefix of each
+fixed-capacity K/V buffer and write back only new rows, so decode cost follows
+the live context rather than the buffer capacity. Set
+`ONNXRUNTIME_EP_MLX_NO_KV_PREFIX=1` to pass full-capacity buffers.
+
 ## Compilation and precision
 
 Supported ONNX regions become MLX graphs with reusable compiled closures;
