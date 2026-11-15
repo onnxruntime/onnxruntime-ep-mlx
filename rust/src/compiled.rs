@@ -457,6 +457,365 @@ pub fn detect_seq_len(
     None
 }
 
+/// Compiled GQA and RoPE traces assume one sequence: GQA ignores per-batch lengths and its batched
+/// fallback reads host values. Symbolic-batch decoders therefore replay compiled only at batch 1.
+fn compiled_attention_contract_holds(
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    plan: &Plan,
+    slot: Slot,
+) -> Result<bool, MlxError> {
+    let guarded = |n: &&crate::engine::NodeDesc| {
+        n.op_type == "GroupQueryAttention"
+            || (slot == Slot::Decode && n.op_type == "RotaryEmbedding")
+    };
+    // GQA's past KV and lengths carry its batch, so unrelated partition inputs may batch
+    // independently. A RoPE-only plan has no such anchor and checks every boundary input.
+    if !plan.nodes.iter().any(|n| guarded(&n)) {
+        return Ok(true);
+    }
+    let has_gqa = plan
+        .nodes
+        .iter()
+        .any(|n| n.op_type == "GroupQueryAttention");
+    // Compiled GQA ignores seqlens_k values, so the lengths must match the batch-1 contract that
+    // eager validates: one element equal to total_sequence_length - 1. Unreadable lengths decline.
+    // Replay shares one offset across the partition, and shape-keyed traces derive their static
+    // past from the attention_mask width, so every total and that width must agree.
+    let mask = plan
+        .nodes
+        .iter()
+        .flat_map(|n| n.inputs.iter())
+        .find(|inp| inp.source == Src::CtxInput && inp.name == "attention_mask");
+    let mask_width = match mask {
+        Some(mask) => read_ctx_input_metadata(api, kctx, mask.ctx_index)?
+            .0
+            .get(1)
+            .copied(),
+        None => None,
+    };
+    let mut shared_total = None;
+    for n in plan
+        .nodes
+        .iter()
+        .filter(|n| n.op_type == "GroupQueryAttention")
+    {
+        let (Some(lengths), Some(total)) = (n.inputs.get(5), n.inputs.get(6)) else {
+            continue;
+        };
+        let value = |t| host_int_tensor(api, kctx, plan, t, 0);
+        let (Some((lengths, _)), Some((total, _))) = (value(lengths)?, value(total)?) else {
+            return Ok(false);
+        };
+        if lengths.len() != 1 || total.len() != 1 || lengths[0] != total[0] - 1 {
+            return Ok(false);
+        }
+        let live_total = n.inputs[6].source == Src::CtxInput && !n.inputs[6].constant;
+        if *shared_total.get_or_insert(total[0]) != total[0]
+            || (mask.is_some() && mask_width != Some(total[0]))
+            || (mask.is_none() && !live_total)
+        {
+            return Ok(false);
+        }
+    }
+    let mut seen = HashSet::new();
+    for inp in plan
+        .nodes
+        .iter()
+        .filter(|n| !has_gqa || guarded(n))
+        .flat_map(|node| node.inputs.iter())
+    {
+        let inp = match inp.source {
+            Src::CtxInput => inp,
+            Src::Intermediate => {
+                match crate::ops::attention::reshaped_boundary_input(&plan.nodes, &inp.name) {
+                    Some(input) => input,
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        if !inp.constant && seen.insert(inp.ctx_index) {
+            let (shape, _dtype) = read_ctx_input_metadata(api, kctx, inp.ctx_index)?;
+            if shape.len() >= 2 && shape[0] != 1 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Shapeless replay broadcasts skip normalization's residual Add, while eager rejects incompatible
+/// input/skip extents. Boundary operands are checked live; in decode slots an in-plan operand
+/// inherits the query's [1,S] token extent, and elsewhere it cannot be proven and declines.
+fn skip_norm_shapes_hold(
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    plan: &Plan,
+    slot: Slot,
+) -> Result<bool, MlxError> {
+    let seq_len = (slot == Slot::Decode)
+        .then(|| detect_seq_len(api, kctx, plan))
+        .flatten()
+        .map(i64::from);
+    for n in plan.nodes.iter().filter(|n| {
+        matches!(
+            n.op_type.as_str(),
+            "SkipLayerNormalization" | "SkipSimplifiedLayerNormalization"
+        )
+    }) {
+        let mut shapes = Vec::with_capacity(2);
+        for inp in n.inputs.iter().take(2) {
+            shapes.push(match inp.source {
+                Src::CtxInput if !inp.constant => {
+                    Some(read_ctx_input_metadata(api, kctx, inp.ctx_index)?.0)
+                }
+                Src::Intermediate => None,
+                _ => continue,
+            });
+        }
+        match (&shapes[..], seq_len) {
+            ([Some(input), Some(skip)], _) => {
+                if !crate::ops::norm::skip_shapes_compatible(input, skip) {
+                    return Ok(false);
+                }
+            }
+            (operands, _) if operands.iter().all(Option::is_none) => {}
+            (operands, Some(s)) => {
+                let token = |shape: &Vec<i64>| match shape.len() {
+                    1 => true,
+                    2 => shape[0] == s,
+                    3 => shape[0] == 1 && shape[1] == s,
+                    _ => false,
+                };
+                if !operands.iter().flatten().all(token) {
+                    return Ok(false);
+                }
+            }
+            (_, None) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Host value and shape of a small integer tensor, following value-exact integer chains such as
+/// GenAI's `Cast(ReduceSum(mask) - 1)` and `Cast(Gather(Shape(mask), 1))`. `None` when the chain
+/// leaves those ops or exceeds the element budget.
+type HostInts = Option<(Vec<i64>, Vec<i64>)>;
+
+fn host_int_tensor(
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    plan: &Plan,
+    t: &crate::engine::TensorRef,
+    depth: usize,
+) -> Result<HostInts, MlxError> {
+    const MAX_ELEMENTS: usize = 1 << 20;
+    let read = |data: *const c_void, dtype, count: usize| -> Option<Vec<i64>> {
+        if data.is_null() || count > MAX_ELEMENTS {
+            return None;
+        }
+        Some(match dtype {
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
+                unsafe { std::slice::from_raw_parts(data as *const i32, count) }
+                    .iter()
+                    .map(|&v| i64::from(v))
+                    .collect()
+            }
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
+                unsafe { std::slice::from_raw_parts(data as *const i64, count) }.to_vec()
+            }
+            _ => return None,
+        })
+    };
+    if let Some(init) = &t.init {
+        let count = init.shape.iter().product::<i64>() as usize;
+        return Ok((count == init.count)
+            .then(|| read(init.data, init.dtype, count))
+            .flatten()
+            .map(|values| (values, init.shape.clone())));
+    }
+    if t.source == Src::CtxInput {
+        if t.constant {
+            return Ok(None);
+        }
+        let (data, shape, dtype) = read_ctx_input_raw(api, kctx, t.ctx_index)?;
+        let count = shape.iter().product::<i64>() as usize;
+        return Ok(read(data, dtype, count).map(|values| (values, shape)));
+    }
+    if t.source != Src::Intermediate || depth > 16 {
+        return Ok(None);
+    }
+    let Some(node) = plan
+        .nodes
+        .iter()
+        .find(|n| n.outputs.first().is_some_and(|o| o.name == t.name))
+    else {
+        return Ok(None);
+    };
+    if !matches!(node.domain.as_str(), "" | "ai.onnx") {
+        return Ok(None);
+    }
+    let input = |i: usize| -> Result<HostInts, MlxError> {
+        match node.inputs.get(i).filter(|t| !t.name.is_empty()) {
+            Some(t) => host_int_tensor(api, kctx, plan, t, depth + 1),
+            None => Ok(None),
+        }
+    };
+    Ok(match node.op_type.as_str() {
+        "Identity" => input(0)?,
+        "Cast" => match node.ints.get("to").map(|&to| to as u32) {
+            Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) => input(0)?,
+            Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) => input(0)?
+                .map(|(values, shape)| {
+                    (values.iter().map(|&v| i64::from(v as i32)).collect(), shape)
+                }),
+            _ => None,
+        },
+        "Add" | "Sub" => match (input(0)?, input(1)?) {
+            (Some((a, a_shape)), Some((b, b_shape))) => {
+                let sub = node.op_type == "Sub";
+                let apply = |x: i64, y: i64| {
+                    if sub {
+                        x.wrapping_sub(y)
+                    } else {
+                        x.wrapping_add(y)
+                    }
+                };
+                if b.len() == 1 && a_shape.len() >= b_shape.len() {
+                    Some((a.iter().map(|&x| apply(x, b[0])).collect(), a_shape))
+                } else if a.len() == 1 && b_shape.len() >= a_shape.len() {
+                    Some((b.iter().map(|&y| apply(a[0], y)).collect(), b_shape))
+                } else if a_shape == b_shape {
+                    Some((
+                        a.iter().zip(&b).map(|(&x, &y)| apply(x, y)).collect(),
+                        a_shape,
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        "Shape" => node
+            .inputs
+            .first()
+            .filter(|t| t.source == Src::CtxInput && !t.constant)
+            .map(|t| read_ctx_input_metadata(api, kctx, t.ctx_index))
+            .transpose()?
+            .map(|(shape, _)| {
+                let rank = shape.len() as i64;
+                let clamp = |v: i64| (if v < 0 { v + rank } else { v }).clamp(0, rank) as usize;
+                let start = clamp(node.ints.get("start").copied().unwrap_or(0));
+                let end = clamp(node.ints.get("end").copied().unwrap_or(rank));
+                let dims = shape[start..end.max(start)].to_vec();
+                let len = dims.len() as i64;
+                (dims, vec![len])
+            }),
+        "Gather" => match (input(0)?, input(1)?) {
+            (Some((data, data_shape)), Some((indices, indices_shape)))
+                if data_shape.len() == 1 && node.ints.get("axis").copied().unwrap_or(0) == 0 =>
+            {
+                let n = data.len() as i64;
+                indices
+                    .iter()
+                    .map(|&i| {
+                        let i = if i < 0 { i + n } else { i };
+                        (0..n).contains(&i).then(|| data[i as usize])
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|values| (values, indices_shape))
+            }
+            _ => None,
+        },
+        "ReduceSum" => {
+            let Some((values, shape)) = input(0)? else {
+                return Ok(None);
+            };
+            let rank = shape.len() as i64;
+            let axes = if node.since_version >= 13 {
+                match input(1)? {
+                    Some((axes, _)) => Some(axes),
+                    None if node.inputs.get(1).is_none_or(|t| t.name.is_empty()) => None,
+                    None => return Ok(None),
+                }
+            } else {
+                node.int_arrays.get("axes").cloned()
+            };
+            let axes: Vec<usize> = match axes {
+                Some(axes) if !axes.is_empty() => {
+                    match axes
+                        .iter()
+                        .map(|&a| {
+                            let a = if a < 0 { a + rank } else { a };
+                            (0..rank).contains(&a).then_some(a as usize)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        Some(axes) => axes,
+                        None => return Ok(None),
+                    }
+                }
+                _ if node.ints.get("noop_with_empty_axes").copied().unwrap_or(0) != 0 => {
+                    return Ok(Some((values, shape)));
+                }
+                _ => (0..shape.len()).collect(),
+            };
+            let keep = node.ints.get("keepdims").copied().unwrap_or(1) != 0;
+            let out_dims: Vec<i64> = shape
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| if axes.contains(&i) { 1 } else { d })
+                .collect();
+            let Some(count) = out_dims
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?))
+                .filter(|&n| n <= MAX_ELEMENTS)
+            else {
+                return Ok(None);
+            };
+            let mut out = vec![0i64; count];
+            for (flat, &v) in values.iter().enumerate() {
+                let (mut rem, mut index, mut stride) = (flat, 0usize, 1usize);
+                for axis in (0..shape.len()).rev() {
+                    let coord = rem % shape[axis] as usize;
+                    rem /= shape[axis] as usize;
+                    if !axes.contains(&axis) {
+                        index += coord * stride;
+                    }
+                    stride *= out_dims[axis] as usize;
+                }
+                out[index] = out[index].wrapping_add(v);
+            }
+            let out_shape = if keep {
+                out_dims
+            } else {
+                (0..shape.len())
+                    .filter(|i| !axes.contains(i))
+                    .map(|i| shape[i])
+                    .collect()
+            };
+            Some((out, out_shape))
+        }
+        _ => None,
+    })
+}
+
+/// Smallest positive non-sliding GQA window. Compiled GQA attends to the whole valid prefix, which
+/// equals the windowed result only while every query sees at most `local_window_size` keys.
+fn compiled_gqa_window(plan: &Plan) -> i32 {
+    plan.nodes
+        .iter()
+        .filter(|n| {
+            n.op_type == "GroupQueryAttention"
+                && n.ints.get("sliding_window_cache").copied().unwrap_or(0) == 0
+        })
+        .filter_map(|n| n.ints.get("local_window_size").copied())
+        .filter(|&w| w > 0)
+        .min()
+        .map_or(i32::MAX, |w| w.min(i64::from(i32::MAX)) as i32)
+}
+
 pub fn detect_batch_size(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
@@ -681,8 +1040,25 @@ pub fn try_compiled(
             .cloned()
             .collect();
         if !nodes.is_empty() {
+            let producers: Vec<_> = unsafe { &*plan_ptr }
+                .nodes
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p.op_type.as_str(),
+                        "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Identity"
+                    ) && p.outputs.iter().any(|o| {
+                        nodes
+                            .iter()
+                            .any(|n| n.inputs.iter().any(|i| i.name == o.name))
+                    })
+                })
+                .cloned()
+                .collect();
             let mut ctx = TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream);
-            if !crate::ops::attention::validate_compiled_rotary_positions(&mut ctx, &nodes)? {
+            if !crate::ops::attention::validate_compiled_rotary_positions(
+                &mut ctx, &nodes, &producers,
+            )? {
                 return Ok(false);
             }
         }
@@ -769,6 +1145,15 @@ pub fn try_compiled(
             slot.get_mut(unsafe { &mut *plan_ptr }).config = cfg;
         }
     }
+    if (slot != Slot::General
+        && (!compiled_attention_contract_holds(api, kctx, unsafe { &*plan_ptr }, slot)?
+            || (!(cfg.rope_as_data || cfg.kv_alias)
+                && compiled_gqa_window(unsafe { &*plan_ptr }) < i32::MAX)))
+        || (cfg.shape_mode == ShapeMode::Shapeless
+            && !skip_norm_shapes_hold(api, kctx, unsafe { &*plan_ptr }, slot)?)
+    {
+        return Ok(false);
+    }
     // One-time discovery + compile. `build_closure` returns `false` for a TRANSIENT decline (the
     // constant cos/sin cache is not resident yet — it is only populated during the first eager
     // translation, which for prefill is the very first Compute call); in that case we leave
@@ -822,10 +1207,15 @@ pub fn try_compiled(
         // Native ONNX Attention supports empty past caches without freezing output geometry.
         // GQA append/writeback and integer-matmul zero outputs require eager empty calls.
         let reject_empty = cfg.shape_mode == ShapeMode::Shapeless
-            && unsafe { &*plan_ptr }
-                .nodes
-                .iter()
-                .any(|n| matches!(n.op_type.as_str(), "GroupQueryAttention" | "MatMulInteger"));
+            && unsafe { &*plan_ptr }.nodes.iter().any(|n| {
+                matches!(
+                    n.op_type.as_str(),
+                    "GroupQueryAttention"
+                        | "MatMulInteger"
+                        | "SkipLayerNormalization"
+                        | "SkipSimplifiedLayerNormalization"
+                )
+            });
         let stable_cross_indices = if unsafe { &*plan_ptr }.stable_cross_cache_enabled {
             unsafe { &*plan_ptr }.stable_cross_ctx_indices.clone()
         } else {
@@ -953,6 +1343,13 @@ pub fn try_compiled(
                 arena.push(row);
                 arena.push(full);
             }
+        }
+
+        if past
+            .checked_add(s)
+            .is_none_or(|total| total > compiled_gqa_window(unsafe { &*plan_ptr }))
+        {
+            return Ok(false);
         }
 
         // Shared-buffer contract: append the live `valid_past` (= `past`) as a [1] int32 closure

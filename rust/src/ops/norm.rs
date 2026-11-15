@@ -348,7 +348,7 @@ fn skip_rms_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), Ml
     skip_norm_op(ctx, n, false)
 }
 
-fn skip_shapes_compatible(input: &[i64], skip: &[i64]) -> bool {
+pub(crate) fn skip_shapes_compatible(input: &[i64], skip: &[i64]) -> bool {
     matches!(input.len(), 2 | 3)
         && (2..=input.len()).contains(&skip.len())
         && input[input.len() - skip.len()..]
@@ -1084,12 +1084,12 @@ fn skip_norm_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
     if !statistics
         && node
             .input_info(0)
-            .is_some_and(|x| x.shape.iter().all(|&d| d > 0))
+            .is_some_and(|x| x.shape.last().is_some_and(|&d| d > 0) && !x.shape.contains(&0))
     {
         CompileShapeSafety::Shapeless
     } else {
         CompileShapeSafety::ShapeKeyedOnly {
-            reason: "conservatively shape-keyed: saved statistics and empty versus fused skip normalization depend on concrete extents",
+            reason: "conservatively shape-keyed: saved statistics, a dynamic hidden size, and empty versus fused skip normalization depend on concrete extents",
         }
     }
 }

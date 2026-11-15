@@ -2010,8 +2010,6 @@ mod tests {
             ("com.microsoft", "VarlenCausalConvWithState", 1),
             ("com.microsoft", "Attention", 1),
             ("com.microsoft", "PackedMultiHeadAttention", 1),
-            ("", "RotaryEmbedding", 23),
-            ("com.microsoft", "RotaryEmbedding", 1),
             ("com.microsoft", "MRotaryEmbedding", 1),
             ("", "Scan", 24),
             ("", "DeformConv", 22),
@@ -2080,10 +2078,16 @@ mod tests {
             compile_shape_rule("", "RoiAlign", 24),
             CompileShapeRule::Classified(_)
         ));
-        assert!(matches!(
-            compile_shape_rule("com.microsoft", "GroupQueryAttention", 1),
-            CompileShapeRule::Classified(_)
-        ));
+        for (domain, op_type, since_version) in [
+            ("com.microsoft", "GroupQueryAttention", 1),
+            ("com.microsoft", "RotaryEmbedding", 1),
+            ("", "RotaryEmbedding", 23),
+        ] {
+            assert!(matches!(
+                compile_shape_rule(domain, op_type, since_version),
+                CompileShapeRule::Classified(_)
+            ));
+        }
         assert!(matches!(
             compile_shape_rule("", "Softmax", 11),
             CompileShapeRule::Classified(_)

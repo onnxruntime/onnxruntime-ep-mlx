@@ -318,28 +318,26 @@ pub(crate) unsafe fn get_capability(
                 &lookup_regions,
             )
         };
+        let is_padded_gqa = |node| {
+            let metadata = &snapshot.nodes[&node];
+            metadata.domain == "com.microsoft"
+                && metadata.op_type == "GroupQueryAttention"
+                && NodeView::new(ort_api, raw_nodes_by_id[&node])
+                    .input_info(5)
+                    .is_some_and(|input| input.shape.len() > 1)
+        };
         let padded_gqa = node_order
             .iter()
             .zip(&supported)
-            .zip(&compile_class)
-            .filter(|&((&node, &supported), &class)| {
-                if !supported || class != CompilePartitionClass::Eager {
-                    return false;
-                }
-                let metadata = &snapshot.nodes[&node];
-                metadata.domain == "com.microsoft"
-                    && metadata.op_type == "GroupQueryAttention"
-                    && NodeView::new(ort_api, raw_nodes_by_id[&node])
-                        .input_info(5)
-                        .is_some_and(|input| input.shape.len() > 1)
-            })
+            .filter(|&(&node, &supported)| supported && is_padded_gqa(node))
             .count();
-        let eager_count = compile_class
+        // Padded GQA may itself compile; any other eager colour keeps the normal partitioning.
+        let only_gqa_eager = node_order
             .iter()
-            .filter(|&&class| class == CompilePartitionClass::Eager)
-            .count();
+            .zip(&compile_class)
+            .all(|(&node, &class)| class != CompilePartitionClass::Eager || is_padded_gqa(node));
         if padded_gqa >= 8
-            && padded_gqa == eager_count
+            && only_gqa_eager
             && supported.iter().all(|&ok| ok)
             && !float64.iter().any(|&wide| wide)
             && !mixed_vision_quant_graph

@@ -1096,7 +1096,7 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
         && (b != 1
             || !present(n, 3)
             || attr_int(n, "causal", 1) == 0
-            || local_window >= 0
+            || (local_window >= 0 && !(local_window > 0 && ctx.rope_dynamic()))
             || gqa_composed(n)
             || (do_rotary && present(n, 9))
             || new_seq == 0)
@@ -2042,6 +2042,12 @@ fn rope_apply(
         let sin_full = concat2(ctx, sin4, sin4, 3)?;
         return gqa_rope_matmul(ctx, x4, cos_full, sin_full, hd, half);
     }
+    if ctx.shapeless_compile() {
+        return Err(format!(
+            "RotaryEmbedding: shapeless replay supports only full-head non-interleaved rotation \
+             (head size {hd}, rotary dim {rot}, interleaved {interleaved}); use eager execution"
+        ));
+    }
     let rotated = if !interleaved {
         let x1 = slice(ctx, x4, &[0, 0, 0, 0], &[b, nh, s, half])?;
         let x2 = slice(ctx, x4, &[0, 0, 0, half], &[b, nh, s, rot])?;
@@ -2150,9 +2156,13 @@ fn validate_rotary_positions(ctx: &mut TranslationContext, n: &NodeDesc) -> Resu
 }
 
 /// Boundary positions are checked before every compiled apply, not only on the first trace.
+/// In-plan positions are accepted only as a value-preserving reshape of a live boundary input,
+/// whose values are then checked against the cache: the live RoPE input's sequence rows for a
+/// rank-1 offset, one row per gathered position otherwise.
 pub(crate) fn validate_compiled_rotary_positions(
     ctx: &mut TranslationContext,
     nodes: &[NodeDesc],
+    plan_nodes: &[NodeDesc],
 ) -> Result<bool, MlxError> {
     for n in nodes {
         if n.subgraphs
@@ -2167,11 +2177,40 @@ pub(crate) fn validate_compiled_rotary_positions(
         if !present(n, pi) {
             continue;
         }
-        if [pi, ci]
-            .iter()
-            .any(|&i| n.inputs[i].source == Src::Intermediate)
-        {
+        if n.inputs[ci].source == Src::Intermediate {
             return Ok(false);
+        }
+        if n.inputs[pi].source == Src::Intermediate {
+            let producer = (n.op_type == "RotaryEmbedding")
+                .then(|| {
+                    plan_nodes
+                        .iter()
+                        .find(|p| p.outputs.iter().any(|o| o.name == n.inputs[pi].name))
+                })
+                .flatten();
+            let source =
+                producer.and_then(|_| reshaped_boundary_input(plan_nodes, &n.inputs[pi].name));
+            let (Some(producer), Some(source)) = (producer, source) else {
+                return Ok(false);
+            };
+            // Rank-1 positions are one offset covering the live sequence rows; higher ranks
+            // gather one row per position.
+            let span = match reshaped_rank(ctx, producer, source)? {
+                Some(rank) if rank >= 2 => 1,
+                Some(1) if n.inputs[0].source == Src::CtxInput => {
+                    let x = ctx.resolve(&n.inputs[0])?;
+                    let shape = ctx.shape_of(x);
+                    i64::from(shape[if shape.len() == 4 { 2 } else { 1 }])
+                }
+                _ => return Ok(false),
+            };
+            let cache = ctx.resolve(&n.inputs[ci])?;
+            let rows = ctx.shape_of(cache)[0] as i64;
+            let values = read_int_input(ctx, source)?;
+            if values.iter().any(|&value| value < 0 || value > rows - span) {
+                return Err("RotaryEmbedding: position_ids exceed the supplied cache".to_string());
+            }
+            continue;
         }
         let pos = ctx.resolve(&n.inputs[pi])?;
         if ctx.ndim(pos) == 1 && n.inputs[0].source == Src::Intermediate {
@@ -2180,6 +2219,99 @@ pub(crate) fn validate_compiled_rotary_positions(
         validate_rotary_positions(ctx, n)?;
     }
     Ok(true)
+}
+
+/// Live rank of a value-preserving reshape of `source`, when its target rank is fixed.
+fn reshaped_rank(
+    ctx: &mut TranslationContext,
+    producer: &NodeDesc,
+    source: &crate::engine::TensorRef,
+) -> Result<Option<usize>, MlxError> {
+    let resolved = ctx.resolve(source)?;
+    let shape = ctx.shape_of(resolved);
+    let constant = |i: usize| {
+        producer
+            .inputs
+            .get(i)
+            .filter(|r| r.source == Src::Initializer)
+    };
+    let axes = |ctx: &mut TranslationContext| -> Result<Option<usize>, MlxError> {
+        Ok(match (producer.int_arrays.get("axes"), constant(1)) {
+            (Some(axes), _) => Some(axes.len()),
+            (None, Some(axes)) => Some(read_int_input(ctx, axes)?.len()),
+            (None, None) => None,
+        })
+    };
+    Ok(match producer.op_type.as_str() {
+        "Identity" => Some(shape.len()),
+        "Flatten" => Some(2),
+        "Reshape" => match constant(1) {
+            Some(target) => Some(read_int_input(ctx, target)?.len()),
+            None => None,
+        },
+        "Unsqueeze" => axes(ctx)?.map(|count| shape.len() + count),
+        "Squeeze" => match axes(ctx)? {
+            Some(count) => Some(shape.len().saturating_sub(count)),
+            // Only omitted axes squeeze every unit dimension; unreadable explicit axes are unknown.
+            None if !producer.int_arrays.contains_key("axes") && !present(producer, 1) => {
+                Some(shape.iter().filter(|&&d| d != 1).count())
+            }
+            None => None,
+        },
+        _ => None,
+    })
+}
+
+pub(crate) fn reshaped_boundary_input<'a>(
+    nodes: &'a [NodeDesc],
+    name: &str,
+) -> Option<&'a crate::engine::TensorRef> {
+    let producer = nodes
+        .iter()
+        .find(|p| p.outputs.iter().any(|o| o.name == name))?;
+    (matches!(producer.domain.as_str(), "" | "ai.onnx")
+        && matches!(
+            producer.op_type.as_str(),
+            "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Identity"
+        ))
+    .then(|| producer.inputs.first())
+    .flatten()
+    .filter(|input| input.source == Src::CtxInput)
+}
+
+/// Full-head, non-interleaved RoPE over a position-gathered cache traces without MLX Slice.
+fn rotary_embedding_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
+    let ms = node.domain() == "com.microsoft";
+    let (pi, ci) = if ms { (1, 2) } else { (3, 1) };
+    let half = node
+        .input_info(ci)
+        .filter(|cache| cache.shape.len() == 2)
+        .and_then(|cache| cache.shape.last().copied())
+        .filter(|&half| half > 0);
+    let head = node.input_info(0).and_then(|x| match x.shape.as_slice() {
+        [_, _, _, head] => Some(*head),
+        [_, _, hidden] => match node.int_attr("num_heads", 0) {
+            0 => half
+                .map(|half| 2 * half)
+                .filter(|&head| *hidden > 0 && hidden % head == 0),
+            heads if heads > 0 && *hidden > 0 && hidden % heads == 0 => Some(hidden / heads),
+            _ => None,
+        },
+        _ => None,
+    });
+    let rotary_dim = node.int_attr("rotary_embedding_dim", 0);
+    if node.int_attr("interleaved", 0) == 0
+        && node.input_present(pi)
+        && half.is_some_and(|half| {
+            head == Some(2 * half) && (rotary_dim == 0 || rotary_dim == 2 * half)
+        })
+    {
+        CompileShapeSafety::Shapeless
+    } else {
+        CompileShapeSafety::ShapeKeyedOnly {
+            reason: crate::registry::MLX_SLICE_SHAPE_REASON,
+        }
+    }
 }
 
 fn rotary_embedding_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
@@ -2820,11 +2952,6 @@ fn group_query_attention_compile_shape_safety_for(
 }
 
 fn group_query_attention_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
-    if node.input_info(5).is_some_and(|v| v.shape.len() != 1) {
-        return CompileShapeSafety::EagerOnly {
-            reason: "singleton-padded GQA sequence lengths require live shape validation",
-        };
-    }
     if node.int_attr("kv_cache_bit_width", 0) != 0 {
         return CompileShapeSafety::EagerOnly {
             reason: "integer KV cache quantization uses live eager scales and byte-preserving writes",
@@ -2848,16 +2975,16 @@ fn group_query_attention_compile_shape_safety(node: &NodeView) -> CompileShapeSa
             reason: "composed GQA logits, diagnostics and sinks use live eager geometry",
         };
     }
+    // A symbolic batch and an unsaturated local window are admitted only because compiled replay
+    // checks the live batch is 1 and the window covers every key (see `compiled_gqa_geometry`).
     if node
         .input_info(0)
-        .is_none_or(|q| q.shape.first() != Some(&1))
+        .is_none_or(|q| q.shape.first().is_none_or(|&b| b != 1 && b >= 0))
         || !node.input_present(3)
         || node.int_attr("causal", 1) == 0
-        || (node.int_attr("local_window_size", -1) > 0
-            && node.int_attr("sliding_window_cache", 0) == 0)
     {
         return CompileShapeSafety::EagerOnly {
-            reason: "per-batch sequence lengths and local/bidirectional GQA use live eager geometry",
+            reason: "per-batch sequence lengths and bidirectional GQA use live eager geometry",
         };
     }
     group_query_attention_compile_shape_safety_for(
@@ -4751,25 +4878,27 @@ pub fn register_attention(registry: &mut OpRegistry) {
         crate::registry::MLX_SLICE_SHAPE_REASON,
     );
     // RotaryEmbedding: ai.onnx entered at opset 23; com.microsoft is version-insensitive.
-    shape_keyed(
-        registry,
-        "",
-        "RotaryEmbedding",
-        23,
-        K_ANY_OPSET,
-        rotary_embedding_op,
-        rotary_embedding_claim,
-        crate::registry::MLX_SLICE_SHAPE_REASON,
+    registry.register_shape_classified(
+        OpRegistration {
+            domain: "",
+            op_type: "RotaryEmbedding",
+            min_opset: 23,
+            max_opset: K_ANY_OPSET,
+            handler: rotary_embedding_op,
+            claim: rotary_embedding_claim,
+        },
+        rotary_embedding_compile_shape_safety,
     );
-    shape_keyed(
-        registry,
-        "com.microsoft",
-        "RotaryEmbedding",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
-        rotary_embedding_op,
-        rotary_embedding_claim,
-        crate::registry::MLX_SLICE_SHAPE_REASON,
+    registry.register_shape_classified(
+        OpRegistration {
+            domain: "com.microsoft",
+            op_type: "RotaryEmbedding",
+            min_opset: K_ANY_OPSET,
+            max_opset: K_ANY_OPSET,
+            handler: rotary_embedding_op,
+            claim: rotary_embedding_claim,
+        },
+        rotary_embedding_compile_shape_safety,
     );
     shape_keyed(
         registry,

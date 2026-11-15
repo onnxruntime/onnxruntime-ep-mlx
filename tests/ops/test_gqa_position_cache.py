@@ -719,3 +719,239 @@ def test_gqa_sliding_bias_absolute_columns(dtype, batch, seq, cap, window, broad
             for got, want in zip(actual[1:], cpu[1:]):
                 np.testing.assert_allclose(got[b, :, :resident], want[b, :, :resident],
                                            rtol=3e-3, atol=3e-3)
+
+
+def _qwen_layer_model(window, mask_lengths=False, mask_total=False):
+    info, T = onnx.helper.make_tensor_value_info, onnx.TensorProto
+    rng = np.random.default_rng(156)
+    inputs = [info("q", T.FLOAT, ["batch", "seq", 64]), info("k", T.FLOAT, ["batch", "seq", 32]),
+              info("v", T.FLOAT, ["batch", "seq", 32]), info("pos", T.INT64, ["batch", "seq"]),
+              info("pk", T.FLOAT, ["batch", 1, "cap", 32]), info("pv", T.FLOAT, ["batch", 1, "cap", 32]),
+              info("attention_mask", T.INT64, ["batch", "total"]) if mask_lengths else
+              info("lengths", T.INT32, ["batch", 1])] + ([] if mask_total else [info("total", T.INT32, [1])])
+    init = [onnx.numpy_helper.from_array(a, n) for n, a in [
+        ("cos", rng.uniform(0.5, 1.5, (64, 16)).astype(np.float32)),
+        ("sin", rng.uniform(-0.5, 0.5, (64, 16)).astype(np.float32)),
+        ("gamma", rng.uniform(0.5, 1.5, 64).astype(np.float32)),
+        ("pos_shape", np.array([0, -1], np.int64)), ("one", np.array([1], np.int64))]]
+    nodes = [
+        onnx.helper.make_node("Reshape", ["pos", "pos_shape"], ["pos2"]),
+        onnx.helper.make_node("RotaryEmbedding", ["q", "pos2", "cos", "sin"], ["qr"],
+                              domain="com.microsoft", num_heads=2),
+        onnx.helper.make_node("RotaryEmbedding", ["k", "pos2", "cos", "sin"], ["kr"],
+                              domain="com.microsoft", num_heads=1),
+        # GenAI derives seqlens_k from attention_mask inside the decoder partition.
+        *([onnx.helper.make_node("ReduceSum", ["attention_mask", "one"], ["mask_sum"]),
+           onnx.helper.make_node("Sub", ["mask_sum", "one"], ["lengths64"]),
+           onnx.helper.make_node("Cast", ["lengths64"], ["lengths"], to=T.INT32)] if mask_lengths else []),
+        # Valid-key count rather than mask width: compiled replay must not substitute the width.
+        *([onnx.helper.make_node("ReduceSum", ["attention_mask"], ["total64"], keepdims=0),
+           onnx.helper.make_node("Cast", ["total64"], ["total"], to=T.INT32)] if mask_total else []),
+        onnx.helper.make_node("GroupQueryAttention", ["qr", "kr", "v", "pk", "pv", "lengths", "total"],
+                              ["y", "present_k", "present_v"], domain="com.microsoft",
+                              num_heads=2, kv_num_heads=1, local_window_size=window),
+        onnx.helper.make_node("SkipSimplifiedLayerNormalization", ["y", "q", "gamma"], ["out"],
+                              domain="com.microsoft", epsilon=1e-6),
+    ]
+    outputs = [info("out", T.FLOAT, ["batch", "seq", 64]),
+               info("present_k", T.FLOAT, ["batch", 1, "cap", 32]),
+               info("present_v", T.FLOAT, ["batch", 1, "cap", 32])]
+    model = onnx.helper.make_model(
+        onnx.helper.make_graph(nodes, "qwen_layer", inputs, outputs, init),
+        opset_imports=[onnx.helper.make_opsetid("", 18), onnx.helper.make_opsetid("com.microsoft", 1)],
+        ir_version=10)
+    return model.SerializeToString()
+
+
+@pytest.mark.skipif(os.environ.get("MLX_QWEN_LAYER_CHILD") != "1", reason="run by trace test")
+def test_qwen_layer_decode_child():
+    window, batch = int(os.environ["MLX_QWEN_WINDOW"]), int(os.environ["MLX_QWEN_BATCH"])
+    # 0: boundary lengths/total; 1: mask-derived lengths; 2: mask-derived lengths and total.
+    mode, pad = int(os.environ["MLX_QWEN_MASK"]), os.environ["MLX_QWEN_PAD"] == "1"
+    model = _qwen_layer_model(window, mode > 0, mode == 2)
+    session = _strict_session(model)
+    session.disable_fallback()
+    rng = np.random.default_rng(7)
+    cap = 16
+    pk, pv = (np.zeros((batch, 1, cap, 32), np.float32) for _ in range(2))
+    total = 0
+    steps = [3] + [1] * 6
+    for step, seq in enumerate(steps):
+        total += seq
+        feeds = dict(q=rng.normal(size=(batch, seq, 64)).astype(np.float32),
+                     k=rng.normal(size=(batch, seq, 32)).astype(np.float32),
+                     v=rng.normal(size=(batch, seq, 32)).astype(np.float32),
+                     pos=np.tile(np.arange(total - seq, total, dtype=np.int64), (batch, 1)),
+                     pk=pk, pv=pv)
+        if mode:
+            # A left-padded mask is wider than the valid-key total that GQA consumes.
+            width = total + 2 if pad and step == len(steps) - 1 else total
+            feeds["attention_mask"] = np.pad(np.ones((batch, total), np.int64),
+                                             ((0, 0), (width - total, 0)))
+        else:
+            feeds["lengths"] = np.full((batch, 1), total - 1, np.int32)
+        if mode < 2:
+            feeds["total"] = np.array([total], np.int32)
+        actual = session.run(None, {k: v.copy() for k, v in feeds.items()})
+        expected = m.run_cpu(model, {k: v.copy() for k, v in feeds.items()})
+        np.testing.assert_allclose(actual[0], expected[0], rtol=1e-4, atol=1e-4, err_msg=f"total={total}")
+        for got, want in zip(actual[1:], expected[1:]):
+            np.testing.assert_allclose(got[:, :, :total], want[:, :, :total], rtol=1e-5, atol=1e-5)
+        pk, pv = expected[1], expected[2]
+    # Compiled GQA ignores seqlens values; the replay guard must still reject a mismatch.
+    if mode == 1:
+        feeds["attention_mask"][:, 0] = 0
+    elif mode == 0:
+        feeds["lengths"][:] = total
+    if batch == 1 and mode < 2 and not pad:
+        with pytest.raises(Exception, match="inconsistent sequence lengths"):
+            session.run(None, feeds)
+
+
+@pytest.mark.parametrize("window,batch,mask,pad,compiled", [
+    (32768, 1, 0, 0, 6), (-1, 1, 0, 0, 6), (5, 1, 0, 0, None), (32768, 2, 0, 0, None),
+    (32768, 1, 1, 0, 6), (32768, 1, 2, 0, 6), (32768, 1, 1, 1, 5), (32768, 1, 2, 1, 5)])
+def test_qwen_layer_decode_compiles(tmp_path, window, batch, mask, pad, compiled):
+    trace = tmp_path / "qwen_layer.json"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", f"{Path(__file__)}::test_qwen_layer_decode_child",
+         "-q", "-p", "no:cacheprovider"],
+        check=False, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace), "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0",
+             "MLX_QWEN_LAYER_CHILD": "1", "MLX_QWEN_WINDOW": str(window), "MLX_QWEN_BATCH": str(batch),
+             "MLX_QWEN_MASK": str(mask), "MLX_QWEN_PAD": str(pad)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    events = json.loads(trace.read_text())
+    claim = next(event["args"] for event in events if event.get("name") == "mlx.getcapability")
+    assert claim["unclaimed"] == 0 and claim["fused_subgraphs"] == 1
+    decode = [event["args"].get("cache") for event in events if event.get("name") == "mlx.compute[decode]"]
+    if compiled:
+        # A padded final step keeps the compiled trace but must replay eagerly.
+        assert decode == ["MISS"] + ["HIT"] * (compiled - 1)
+    else:
+        # Past the window, or with batch > 1, compiled GQA would ignore live geometry.
+        assert len(decode) < 6
+
+
+def _replay_guard_model(case):
+    info, T, node = onnx.helper.make_tensor_value_info, onnx.TensorProto, onnx.helper.make_node
+    rng = np.random.default_rng(157)
+    gqas = 2 if case == "totals" else 1
+    inputs = [info("q", T.FLOAT, ["batch", "seq", 64]), info("k", T.FLOAT, ["batch", "seq", 32]),
+              info("v", T.FLOAT, ["batch", "seq", 32]), info("pos", T.INT64, ["batch", "seq"])]
+    outputs = [info("out", T.FLOAT, ["batch", "seq", 64])]
+    init = [onnx.numpy_helper.from_array(a, n) for n, a in [
+        ("cos", rng.uniform(0.5, 1.5, (64, 16)).astype(np.float32)),
+        ("sin", rng.uniform(-0.5, 0.5, (64, 16)).astype(np.float32)),
+        ("gamma", rng.uniform(0.5, 1.5, 64).astype(np.float32)),
+        ("pos_shape", np.array([0, -1], np.int64)), ("offset_shape", np.array([1], np.int64))]]
+    nodes = [node("Reshape", ["pos", "pos_shape"], ["pos2"]),
+             node("RotaryEmbedding", ["q", "pos2", "cos", "sin"], ["qr"], domain="com.microsoft", num_heads=2),
+             node("RotaryEmbedding", ["k", "pos2", "cos", "sin"], ["kr"], domain="com.microsoft", num_heads=1)]
+    for i in range(gqas):
+        inputs += [info(f"pk{i}", T.FLOAT, ["batch", 1, "cap", 32]), info(f"pv{i}", T.FLOAT, ["batch", 1, "cap", 32]),
+                   info(f"lengths{i}", T.INT32, ["batch", 1]), info(f"total{i}", T.INT32, [1])]
+        outputs += [info(f"present_k{i}", T.FLOAT, ["batch", 1, "cap", 32]),
+                    info(f"present_v{i}", T.FLOAT, ["batch", 1, "cap", 32])]
+        nodes.append(node("GroupQueryAttention", ["qr", "kr", "v", f"pk{i}", f"pv{i}", f"lengths{i}", f"total{i}"],
+                          [f"y{i}", f"present_k{i}", f"present_v{i}"], domain="com.microsoft",
+                          num_heads=2, kv_num_heads=1))
+    if gqas == 2:
+        nodes.append(node("Add", ["y0", "y1"], ["y"]))
+    else:
+        nodes.append(node("Identity", ["y0"], ["y"]))
+    skip = "q"
+    if case == "skip":
+        inputs.append(info("residual", T.FLOAT, ["batch", "rows", 64]))
+        skip = "residual"
+    if case == "offset":
+        # Rank-4 [batch, heads, rows, head] RoPE with one reshaped offset covers `rows` cache rows.
+        inputs += [info("r", T.FLOAT, ["batch", 2, "rows", 32]), info("offset", T.INT64, [1, 1])]
+        outputs.append(info("rr", T.FLOAT, ["batch", 2, "rows", 32]))
+        nodes += [node("Reshape", ["offset", "offset_shape"], ["offset1"]),
+                  node("RotaryEmbedding", ["r", "offset1", "cos", "sin"], ["rr"], domain="com.microsoft")]
+    nodes.append(node("SkipSimplifiedLayerNormalization", ["y", skip, "gamma"], ["out"],
+                      domain="com.microsoft", epsilon=1e-6))
+    model = onnx.helper.make_model(
+        onnx.helper.make_graph(nodes, "replay_guard", inputs, outputs, init),
+        opset_imports=[onnx.helper.make_opsetid("", 18), onnx.helper.make_opsetid("com.microsoft", 1)],
+        ir_version=10)
+    return model.SerializeToString()
+
+
+@pytest.mark.skipif(os.environ.get("MLX_REPLAY_GUARD_CHILD") is None, reason="run by replay guard test")
+def test_replay_guard_child():
+    case = os.environ["MLX_REPLAY_GUARD_CHILD"]
+    model = _replay_guard_model(case)
+    session = _strict_session(model)
+    session.disable_fallback()
+    rng = np.random.default_rng(3)
+    gqas, cap, total = 2 if case == "totals" else 1, 16, 0
+    caches = [np.zeros((1, 1, cap, 32), np.float32) for _ in range(2 * gqas)]
+    steps = [3] + [1] * 6
+    for step, seq in enumerate(steps):
+        total += seq
+        last = step == len(steps) - 1
+        feeds = dict(q=rng.normal(size=(1, seq, 64)).astype(np.float32),
+                     k=rng.normal(size=(1, seq, 32)).astype(np.float32),
+                     v=rng.normal(size=(1, seq, 32)).astype(np.float32),
+                     pos=np.arange(total - seq, total, dtype=np.int64)[None])
+        for i in range(gqas):
+            # The second attention runs ahead on the final step; one shared offset would misplace it.
+            live = total + 4 if last and i == 1 else total
+            feeds.update({f"pk{i}": caches[2 * i], f"pv{i}": caches[2 * i + 1],
+                          f"lengths{i}": np.array([[live - 1]], np.int32), f"total{i}": np.array([live], np.int32)})
+        rows = 2 if last else seq
+        if case == "skip":
+            feeds["residual"] = rng.normal(size=(1, rows, 64)).astype(np.float32)
+        if case == "offset":
+            rows = 3 if last else 1
+            feeds.update(r=rng.normal(size=(1, 2, rows, 32)).astype(np.float32),
+                         offset=np.array([[62 if last else total - 1]], np.int64))
+        if last and case in ("skip", "offset"):
+            with pytest.raises(Exception, match="incompatible input/skip shapes|position_ids exceed"):
+                session.run(None, feeds)
+            return
+        actual = session.run(None, {k: v.copy() for k, v in feeds.items()})
+        expected = m.run_cpu(model, {k: v.copy() for k, v in feeds.items()})
+        for got, want in zip(actual, expected):
+            np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-4, err_msg=f"total={total}")
+        caches = expected[1:1 + 2 * gqas]
+
+
+@pytest.mark.parametrize("case", ["totals", "skip", "offset"])
+def test_replay_guards_decline_incompatible_live_geometry(tmp_path, case):
+    trace = tmp_path / "replay_guard.json"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", f"{Path(__file__)}::test_replay_guard_child",
+         "-q", "-p", "no:cacheprovider"],
+        check=False, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace), "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0",
+             "MLX_REPLAY_GUARD_CHILD": case},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    events = json.loads(trace.read_text())
+    decode = [event["args"].get("cache") for event in events if event.get("name") == "mlx.compute[decode]"]
+    # Valid steps replay the compiled decode; the incompatible final step must not.
+    assert decode == ["MISS"] + ["HIT"] * 4
+
+
+def test_qwen_layer_gathered_positions_reach_cache_end():
+    # Reshaped [batch, seq] positions gather one cache row each, so the last rows are valid.
+    model = _qwen_layer_model(-1)
+    rng = np.random.default_rng(11)
+    feeds = dict(q=rng.normal(size=(1, 3, 64)).astype(np.float32),
+                 k=rng.normal(size=(1, 3, 32)).astype(np.float32),
+                 v=rng.normal(size=(1, 3, 32)).astype(np.float32),
+                 pos=np.array([[61, 62, 63]], np.int64),
+                 pk=np.zeros((1, 1, 4, 32), np.float32), pv=np.zeros((1, 1, 4, 32), np.float32),
+                 lengths=np.array([[2]], np.int32), total=np.array([3], np.int32))
+    session = _strict_session(model)
+    session.disable_fallback()
+    actual = session.run(None, {k: v.copy() for k, v in feeds.items()})
+    expected = m.run_cpu(model, {k: v.copy() for k, v in feeds.items()})
+    np.testing.assert_allclose(actual[0], expected[0], rtol=1e-4, atol=1e-4)
+    feeds["pos"] = np.array([[62, 63, 64]], np.int64)
+    with pytest.raises(Exception, match="position_ids exceed"):
+        session.run(None, feeds)
