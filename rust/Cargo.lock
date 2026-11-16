@@ -410,6 +410,7 @@ name = "onnxruntime-ep-mlx"
 version = "0.31.1"
 dependencies = [
  "bindgen",
+ "cc",
  "half",
  "image",
  "jpeg2k",

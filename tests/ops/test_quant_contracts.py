@@ -605,6 +605,18 @@ def _large_nbits_session(model):
     )
 
 
+def _assert_one_hot_rows(session, feeds, expected):
+    """One-hot activations read back each dequantized weight column through the dense route
+    (all K rows at once) and the exact GEMV route (eight rows per run)."""
+    k = expected.shape[1]
+    identity = np.eye(k, dtype=np.float32)[None]
+    feeds["a"] = identity
+    np.testing.assert_array_equal(session.run(None, feeds)[0], expected)
+    for start in range(0, k, 8):
+        feeds["a"] = identity[:, start:start + 8]
+        np.testing.assert_array_equal(session.run(None, feeds)[0], expected[:, start:start + 8])
+
+
 @pytest.mark.parametrize("bits", [2, 4, 8])
 @pytest.mark.parametrize("block", [256, 512])
 @pytest.mark.parametrize("dtype", [np.float32, np.float16, ml_dtypes.bfloat16])
@@ -636,11 +648,10 @@ def test_matmulnbits_large_dequantized_weights(bits, dtype, zp_kind):
         if tensor.name == "bias":
             tensor.CopyFrom(numpy_helper.from_array(bias, "bias"))
     k = feeds["a"].shape[-1]
-    feeds["a"] = np.eye(k, dtype=np.float32)[None]
     expected = ((codes.astype(np.float32) - zps.astype(np.float32)[..., None])
                 * scales.astype(np.float32)[..., None]).astype(dtype).astype(np.float32)
     expected = expected.reshape(codes.shape[0], -1)[:, :k].T[None]
-    np.testing.assert_array_equal(_large_nbits_session(model).run(None, feeds)[0], expected)
+    _assert_one_hot_rows(_large_nbits_session(model), feeds, expected)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float16, ml_dtypes.bfloat16])
@@ -662,11 +673,10 @@ def test_matmulnbits_large_zero_negative_and_tiny_scales(dtype, zp_kind):
     for tensor in model.graph.initializer:
         if tensor.name in replacements:
             tensor.CopyFrom(numpy_helper.from_array(replacements[tensor.name], tensor.name))
-    feeds["a"] = np.eye(block, dtype=np.float32)[None]
     expected = ((codes.astype(np.float32) - zps.astype(np.float32)[..., None])
                 * scales.astype(np.float32)[..., None]).astype(dtype).astype(np.float32)
     expected = expected.reshape(codes.shape[0], -1).T[None]
-    np.testing.assert_array_equal(_large_nbits_session(model).run(None, feeds)[0], expected)
+    _assert_one_hot_rows(_large_nbits_session(model), feeds, expected)
 
 
 @pytest.mark.parametrize("k", [1, 256, 257, 512])
@@ -878,29 +888,36 @@ def test_matmulnbits_large_overridable_initializers(parameter):
 
 def test_matmulnbits_large_block_dispatch_probe(monkeypatch):
     cases = [
-        ("large_fast_sym", 4, np.float32, "symmetric", None, None, False),
-        ("large_fast_packed", 2, np.float32, "packed", None, 1 / 64, False),
-        ("large_fast_packed_fp16", 8, np.float16, "packed", None, None, False),
-        ("large_live_weight", 4, np.float32, "packed", "b", None, False),
-        ("large_live_scale", 4, np.float32, "packed", "s", None, False),
-        ("large_live_zp", 4, np.float32, "packed", "zp", None, False),
-        ("large_float_zp", 4, np.float32, "float", None, None, False),
-        ("large_inexact_bias", 8, np.float32, "packed", None, 0.1, False),
-        ("large_nonfinite", 4, np.float32, "symmetric", None, np.inf, False),
-        ("large_subnormal", 4, np.float32, "symmetric", None, 1e-40, False),
-        ("large_overflow", 4, np.float16, "packed", None, 5000, False),
-        ("large_disabled", 4, np.float32, "symmetric", None, None, True),
+        ("large_fast_sym", 4, np.float32, "symmetric", None, None, None),
+        ("large_fast_packed", 2, np.float32, "packed", None, 1 / 64, None),
+        ("large_fast_packed_fp16", 8, np.float16, "packed", None, None, None),
+        ("large_live_weight", 4, np.float32, "packed", "b", None, None),
+        ("large_live_scale", 4, np.float32, "packed", "s", None, None),
+        ("large_live_zp", 4, np.float32, "packed", "zp", None, None),
+        ("large_float_zp", 4, np.float32, "float", None, None, None),
+        ("large_inexact_bias", 8, np.float32, "packed", None, 0.1, None),
+        ("large_nonfinite", 4, np.float32, "symmetric", None, np.inf, None),
+        ("large_subnormal", 4, np.float32, "symmetric", None, 1e-40, None),
+        ("large_overflow", 4, np.float16, "packed", None, 5000, None),
+        ("large_disabled", 4, np.float32, "symmetric", None, None,
+         "ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT"),
+        ("large_exact_disabled", 4, np.float32, "symmetric", None, None,
+         "ONNXRUNTIME_EP_MLX_NO_EXACT_QGEMV"),
     ]
     for name, bits, dtype, zp_kind, live, scale, disabled in cases:
-        if disabled:
-            monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT", "1")
-        else:
-            monkeypatch.delenv("ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT", raising=False)
+        for variable in ["ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT",
+                         "ONNXRUNTIME_EP_MLX_NO_EXACT_QGEMV"]:
+            if variable == disabled:
+                monkeypatch.setenv(variable, "1")
+            else:
+                monkeypatch.delenv(variable, raising=False)
         model, feeds, *_ = _large_nbits_model(
             bits, 256, dtype, zp_kind, live=live, name=name, scale_override=scale
         )
-        feeds["a"].fill(0.125)
-        _large_nbits_session(model).run(None, feeds)
+        session = _large_nbits_session(model)
+        for rows in [1, 8, 9]:
+            feeds["a"] = np.full((1, rows, feeds["a"].shape[-1]), 0.125, np.float32)
+            session.run(None, feeds)
 
 
 def test_matmulnbits_large_block_actual_dispatch(tmp_path):
@@ -916,13 +933,91 @@ def test_matmulnbits_large_block_actual_dispatch(tmp_path):
     for event in json.loads(trace.read_text()):
         args = event.get("args", {})
         if event.get("cat") in {"op.fast", "op.composed"} and args.get("node", "").startswith("large_"):
-            paths[args["node"]] = (event["cat"], args.get("kernel"))
+            paths.setdefault(args["node"], set()).add((event["cat"], args.get("kernel")))
+    # Up to eight rows use the exact compressed GEMV; more rows dequantize for a dense matmul.
     for name in ["large_fast_sym", "large_fast_packed", "large_fast_packed_fp16"]:
-        assert paths[name] == ("op.fast", "mlx_dequantize_large_block_matmul")
+        assert paths[name] == {("op.fast", "mlx_exact_large_block_gemv"),
+                               ("op.fast", "mlx_dequantize_large_block_matmul")}, (name, paths)
+    assert paths["large_exact_disabled"] == {("op.fast", "mlx_dequantize_large_block_matmul")}
     for name in ["large_live_weight", "large_live_scale", "large_live_zp", "large_float_zp",
                  "large_inexact_bias", "large_nonfinite", "large_subnormal", "large_overflow",
                  "large_disabled"]:
-        assert paths[name][0] == "op.composed", (name, paths)
+        assert {cat for cat, _ in paths[name]} == {"op.composed"}, (name, paths)
+
+
+@pytest.mark.parametrize("bits", [2, 4, 8])
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+def test_matmulnbits_large_block_compiled_decode(bits, dtype):
+    """A block-256 projection after GQA replays inside the shapeless decode closure. A
+    single-position cache makes attention return its one-hot value, so each output is an exact
+    dequantized weight column."""
+    # Four blocks keep packed zero points byte-aligned, so the projection stays shapeless.
+    k, n, blocks = 1024, 64, 4
+    rng = np.random.default_rng(5)
+    codes = rng.integers(0, 1 << bits, (n, blocks, 256), dtype=np.uint8)
+    scales = rng.uniform(1 / 512, 1 / 32, (n, blocks)).astype(dtype)
+    zps = rng.integers(0, 1 << bits, (n, blocks), dtype=np.uint8)
+    weights = ((codes.astype(np.float32) - zps[..., None]) * scales.astype(np.float32)[..., None])
+    weights = weights.astype(dtype).reshape(n, k)
+    tensor_type = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    nodes = [
+        helper.make_node(
+            "GroupQueryAttention", ["a", "a", "a", "pk", "pv", "lengths", "total"],
+            ["attention", "present_k", "present_v"], name="decode_attention",
+            domain="com.microsoft", num_heads=1, kv_num_heads=1, do_rotary=0,
+        ),
+        helper.make_node("MatMulNBits", ["attention", "b", "s", "zp"], ["proj"],
+                         name="decode_proj", domain="com.microsoft", K=k, N=n,
+                         block_size=256, bits=bits),
+    ]
+    model = helper.make_model(helper.make_graph(nodes, "large_nbits_decode", [
+        helper.make_tensor_value_info("a", tensor_type, [1, 1, k]),
+        helper.make_tensor_value_info("pk", tensor_type, [1, 1, 4, k]),
+        helper.make_tensor_value_info("pv", tensor_type, [1, 1, 4, k]),
+        helper.make_tensor_value_info("lengths", TensorProto.INT32, [1]),
+        helper.make_tensor_value_info("total", TensorProto.INT32, [1]),
+    ], [
+        helper.make_tensor_value_info("proj", tensor_type, [1, 1, n]),
+        helper.make_tensor_value_info("present_k", tensor_type, [1, 1, 4, k]),
+        helper.make_tensor_value_info("present_v", tensor_type, [1, 1, 4, k]),
+    ], [
+        numpy_helper.from_array(_pack_nbits(codes, bits), "b"),
+        numpy_helper.from_array(scales, "s"),
+        numpy_helper.from_array(_pack_nbits(zps, bits), "zp"),
+    ]), opset_imports=[helper.make_opsetid("", 24), helper.make_opsetid("com.microsoft", 1)],
+        ir_version=11)
+    session = _large_nbits_session(model)
+    zeros = np.zeros((1, 1, 4, k), dtype)
+    for step in range(6):
+        column = (37 * step + 11) % k
+        activation = np.zeros((1, 1, k), dtype)
+        activation[..., column] = 1
+        proj = session.run(None, {
+            "a": activation, "pk": zeros, "pv": zeros,
+            "lengths": np.array([0], np.int32), "total": np.array([1], np.int32),
+        })[0]
+        np.testing.assert_array_equal(proj, weights[None, None, :, column])
+
+
+def test_matmulnbits_large_block_compiled_decode_trace(tmp_path):
+    trace = tmp_path / "large-nbits-decode.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_matmulnbits_large_block_compiled_decode[float16-4]",
+         "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=120, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace),
+             "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0"},
+    )
+    events = json.loads(trace.read_text())
+    paths = [event["args"] for event in events if event.get("cat") == "ep.path"
+             and "decode_proj" in event.get("args", {}).get("node_names", "")]
+    assert [path["path"] for path in paths] == ["decode"] * 6, paths
+    assert [path["cache"] for path in paths] == ["MISS"] + ["HIT"] * 5, paths
+    kernels = {(event["cat"], event["args"].get("kernel")) for event in events
+               if event.get("cat") in {"op.fast", "op.composed"}
+               and event.get("args", {}).get("node") == "decode_proj"}
+    assert kernels == {("op.fast", "mlx_exact_large_block_gemv")}, kernels
 
 
 @pytest.mark.parametrize("op", ["QuantizeLinear", "DequantizeLinear"])

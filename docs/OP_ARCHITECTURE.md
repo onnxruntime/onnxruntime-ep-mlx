@@ -969,6 +969,14 @@ floating zero points and unsafe scales retain the original in-graph
 dequantization path. `ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT=1` selects
 that path for same-binary comparisons.
 
+On GPU, eligible 2/4/8-bit calls with at most eight activation rows (decode)
+skip the transient weight: an EP-local Metal GEMV (`rust/src/exact_qgemv.cpp`)
+dequantizes each element with the same expression and rounding as MLX's
+dequantizer and accumulates in FP32. Its MLX primitive supplies output shapes so
+it replays inside shapeless compiled decode; the row count is fixed per trace by
+the activation reshape. Larger row counts keep the faster dense matmul.
+`ONNXRUNTIME_EP_MLX_NO_EXACT_QGEMV=1` forces the dense route.
+
 `MatMulInteger` accepts rank-2 int8/uint8 matrices, including symbolic M/N and
 live weights or scalar/per-axis zero points. K must be static and match on both
 inputs. For K >256, Metal kernels directly accumulate in int32 for up to 16

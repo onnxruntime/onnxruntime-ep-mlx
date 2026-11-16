@@ -8,7 +8,8 @@
 //!     (32/64/128) the weight is repacked ONCE to MLX affine uint32 words + per-block scales/biases
 //!     and run through `mlx_quantized_matmul` (weights stay compressed — the decode memory win).
 //!     Larger blocks with constant, safe quantization parameters use native dequantization with
-//!     repeated 128-element groups, followed by dense matmul. Other block sizes or live/intermediate
+//!     repeated 128-element groups: up to 8 rows run an exact compressed GEMV (src/exact_qgemv.cpp,
+//!     2/4/8 bits), larger row counts a dense matmul. Other block sizes or live/intermediate
 //!     parameters use in-graph dequantization, preserving live dependencies during compiled replay.
 //!   * GatherBlockQuantized — packed uint8 2/4/8-bit block-quantized gather + dequant along axis 0,
 //!     with default (2^(bits-1)) or explicit packed `zero_points`.
@@ -1264,6 +1265,72 @@ fn matmulnbits_repeat_groups(
     ctx.cache_contiguous(key, expanded)
 }
 
+unsafe extern "C" {
+    fn onnxruntime_mlx_exact_qgemv(
+        res: *mut mlx::mlx_array,
+        x: mlx::mlx_array,
+        w: mlx::mlx_array,
+        scales: mlx::mlx_array,
+        biases: mlx::mlx_array,
+        n: i32,
+        bits: i32,
+        group: i32,
+        stream: mlx::mlx_stream,
+        error: *mut std::os::raw::c_char,
+        error_len: usize,
+    ) -> i32;
+}
+
+/// Above this many activation rows the dense dequantize + matmul route is faster than the
+/// row-at-a-time exact GEMV (measured on Qwen2.5-1.5B projection shapes).
+const EXACT_QGEMV_MAX_ROWS: i32 = 8;
+
+/// The exact GEMV is chosen from the traced row count. MatMulNBits reshapes activations to a fixed
+/// `[m, K]`, so neither shapeless nor shape-keyed replay can reach it with a different `m`.
+fn exact_qgemv_eligible(ctx: &TranslationContext, m: i32, bits: i64) -> Result<bool, MlxError> {
+    Ok((1..=EXACT_QGEMV_MAX_ROWS).contains(&m)
+        && matches!(bits, 2 | 4 | 8)
+        && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_EXACT_QGEMV")
+            .is_some_and(|value| value != "0" && !value.is_empty())
+        && metal::is_gpu(ctx)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exact_qgemv(
+    ctx: &mut TranslationContext,
+    x: mlx::mlx_array,
+    w: mlx::mlx_array,
+    scales: mlx::mlx_array,
+    biases: mlx::mlx_array,
+    n: i32,
+    bits: i32,
+    group: i32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let mut error = [0 as std::os::raw::c_char; 256];
+    ctx.emit(|res, stream| unsafe {
+        onnxruntime_mlx_exact_qgemv(
+            res,
+            x,
+            w,
+            scales,
+            biases,
+            n,
+            bits,
+            group,
+            stream,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    })
+    .map_err(|_| {
+        let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+        format!(
+            "MatMulNBits: exact large-block GEMV failed ({detail}); set \
+             ONNXRUNTIME_EP_MLX_NO_EXACT_QGEMV=1 to use dequantize + matmul instead"
+        )
+    })
+}
+
 fn matmulnbits_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let k = *n.ints.get("K").ok_or("MatMulNBits: missing K")?;
     let big_n = *n.ints.get("N").ok_or("MatMulNBits: missing N")?;
@@ -1412,7 +1479,19 @@ fn matmulnbits_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
         } else {
             let a2 = ctx.reshape(a, &[m, k as i32])?;
             let a2 = pad_last_dim(ctx, a2, (padded_k - k) as i32, act_dt)?;
-            if large_block {
+            if large_block && exact_qgemv_eligible(ctx, m, bits)? {
+                ctx.mark_fast("mlx_exact_large_block_gemv");
+                exact_qgemv(
+                    ctx,
+                    a2,
+                    w,
+                    scales2d,
+                    biases,
+                    big_n as i32,
+                    bits as i32,
+                    group as i32,
+                )?
+            } else if large_block {
                 let group_size = mlx::mlx_optional_int_ {
                     value: group as i32,
                     has_value: true,
