@@ -98,7 +98,9 @@ use stock MLX's FP16 compute path by default. Set
 `ONNXRUNTIME_EP_MLX_BF16_QMM_FP16=0` to disable it.
 
 Eligible constant `MatMulNBits` blocks of size 256 or larger use native MLX
-dequantization followed by dense matmul. Set
+dequantization followed by dense matmul; on GPU, up to eight activation rows
+instead use an exact compressed GEMV that never materializes the weight. Set
+`ONNXRUNTIME_EP_MLX_NO_EXACT_QGEMV=1` to force the dense matmul, or
 `ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT=1` to compare the original path;
 eligibility and precision guards are described in the
 [operator guide](OP_ARCHITECTURE.md#31-quantized-matmul).

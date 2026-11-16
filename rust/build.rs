@@ -83,6 +83,17 @@ fn main() {
         .write_to_file(out.join("mlx.rs"))
         .unwrap();
 
+    // EP-local MLX C++ primitives (see src/exact_qgemv.cpp). They link against the same libmlx.
+    println!("cargo:rerun-if-changed=src/exact_qgemv.cpp");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++20")
+        .file("src/exact_qgemv.cpp")
+        .include(format!("{mlx}/include"))
+        .include(format!("{mlxc}/include"))
+        .warnings(false)
+        .compile("onnxruntime_mlx_cpp");
+
     // We call ORT purely through the OrtApi function-pointer table handed to
     // CreateEpFactories, so we do NOT link libonnxruntime. Only mlx-c + mlx + frameworks.
     println!("cargo:rustc-link-search=native={mlxc}/lib");
