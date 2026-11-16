@@ -26,6 +26,10 @@ python -m pytest tests/backend -q
 Set `ORT_HOME` to the release root from the build guide, or point
 `DYLD_LIBRARY_PATH` at the corresponding ORT `lib/` directory.
 
+`tests/ops/conftest.py` disables ORT Python's retry-on-EP-error, which would rebuild a failed
+session or `run()` with CPU only. An MLX EP failure therefore fails the test instead of passing
+on CPU output. Nodes the EP declines are still assigned to CPU during partitioning.
+
 An independent CI lint job gates all Rust targets with
 `cargo clippy --release --all-targets -- -D warnings` after provisioning the same native
 dependencies, in parallel with the build/test job. Install the lint component with
