@@ -24,6 +24,7 @@ from pathlib import Path
 
 import numpy as np
 import onnx_ir as ir
+import onnxruntime as ort
 import pytest
 from onnx_ir import DataType as DT
 
@@ -291,7 +292,7 @@ def test_gqa_shared_buffer_valid_prefix(seq, monkeypatch):
         np.testing.assert_array_equal(buffer[:, :, 5 + 4 * seq :], 7.0)
 
 
-def _gqa_decoder(cap, window=64, broadcast_kv=False, heads=2, kv_heads=2, head=16):
+def _gqa_decoder(cap, window=64, broadcast_kv=False, heads=2, kv_heads=2, head=16, elem=None, name=""):
     from onnx import TensorProto, helper, numpy_helper
 
     rng = np.random.default_rng(3)
@@ -307,30 +308,38 @@ def _gqa_decoder(cap, window=64, broadcast_kv=False, heads=2, kv_heads=2, head=1
             nodes.append(helper.make_node("Gather", [t, "one"], [f"{t}0"], axis=2))
             nodes.append(helper.make_node("Expand", [f"{t}0", "width"], [f"{t}b"]))
         kv = ["kb", "vb"]
+    qkv, attention = ["q", *kv], "attention"
+    elem = elem or TensorProto.FLOAT
+    if elem != TensorProto.FLOAT:
+        # K/V caches stay direct graph I/O in `elem` so the shared-buffer route still applies.
+        nodes += [helper.make_node("Cast", [t], [f"{t}_e"], to=elem) for t in qkv]
+        qkv, attention = [f"{t}_e" for t in qkv], "attention_e"
     nodes.append(
         helper.make_node(
-            "GroupQueryAttention", ["q", *kv, "pk", "pv", "lengths", "total"],
-            ["attention", "present_k", "present_v"], domain="com.microsoft",
+            "GroupQueryAttention", [*qkv, "pk", "pv", "lengths", "total"],
+            [attention, "present_k", "present_v"], name=name, domain="com.microsoft",
             num_heads=heads, kv_num_heads=kv_heads, do_rotary=0, local_window_size=window,
         )
     )
+    if elem != TensorProto.FLOAT:
+        nodes.append(helper.make_node("Cast", [attention], ["attention"], to=TensorProto.FLOAT))
     cache = [1, kv_heads, cap, head]
     graph = helper.make_graph(
         nodes,
         "shared_kv_decoder",
         [
             helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, "s"]),
-            helper.make_tensor_value_info("pk", TensorProto.FLOAT, cache),
-            helper.make_tensor_value_info("pv", TensorProto.FLOAT, cache),
+            helper.make_tensor_value_info("pk", elem, cache),
+            helper.make_tensor_value_info("pv", elem, cache),
             helper.make_tensor_value_info("lengths", TensorProto.INT32, [1]),
             helper.make_tensor_value_info("total", TensorProto.INT32, [1]),
         ],
         [
             helper.make_tensor_value_info("attention", TensorProto.FLOAT, [1, "s", heads * head]),
-            helper.make_tensor_value_info("present_k", TensorProto.FLOAT, cache),
-            helper.make_tensor_value_info("present_v", TensorProto.FLOAT, cache),
+            helper.make_tensor_value_info("present_k", elem, cache),
+            helper.make_tensor_value_info("present_v", elem, cache),
         ],
-        [numpy_helper.from_array(table, name) for name, table in tables.items()],
+        [numpy_helper.from_array(table, t) for t, table in tables.items()],
     )
     model = helper.make_model(
         graph, ir_version=10,
@@ -376,24 +385,49 @@ def test_gqa_shared_buffer_valid_prefix_compiled(monkeypatch):
         np.testing.assert_array_equal(buffer[:, :, 9:], 7.0)
 
 
-def _decode_grouped_kv(providers, steps=300, cap=320, head=64):
+def _as_float(value):
+    """Read an ORT value as FP32; BF16 has no NumPy type, so it is cast by a CPU session."""
+    if not isinstance(value, ort.OrtValue):
+        return value.astype(np.float32)
+    if value.data_type() != "tensor(bfloat16)":
+        return value.numpy().astype(np.float32)
+    from onnx import TensorProto, helper
+
+    shape = value.shape()
+    graph = helper.make_graph(
+        [helper.make_node("Cast", ["x"], ["y"], to=TensorProto.FLOAT)], "bf16_to_float",
+        [helper.make_tensor_value_info("x", TensorProto.BFLOAT16, shape)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, shape)],
+    )
+    model = helper.make_model(graph, ir_version=10, opset_imports=[helper.make_opsetid("", 21)])
+    return m._session(model.SerializeToString(), ["CPUExecutionProvider"]).run(None, {"x": value})[0]
+
+
+def _decode_grouped_kv(providers, steps=300, cap=320, head=64, dtype="float32", name=""):
     """Grouped-query decode (6 query heads per KV head) from an empty past across many lengths."""
-    shape = (1, 2, cap, head)
-    session = m._session(_gqa_decoder(cap, window=-1, heads=12, head=head), providers)
+    from onnx import TensorProto
+
+    elem = {"float32": TensorProto.FLOAT, "float16": TensorProto.FLOAT16, "bfloat16": TensorProto.BFLOAT16}[dtype]
+    session = m._session(_gqa_decoder(cap, window=-1, heads=12, head=head, elem=elem, name=name), providers)
     session.disable_fallback()
-    pk, pv = (np.full(shape, 7.0, np.float32) for _ in range(2))
+    cache = np.full((1, 2, cap, head), 7.0, np.float32)
+    if dtype == "bfloat16":
+        bits = cache.view(np.uint32) >> 16  # 7.0 is exact in BF16.
+        pk = pv = ort.OrtValue.ortvalue_from_numpy_with_onnx_type(bits.astype(np.uint16), elem)
+    else:
+        pk = pv = ort.OrtValue.ortvalue_from_numpy(cache.astype(dtype))
     outputs = []
     for valid in range(1, steps + 1):
         feeds = {
-            "input_ids": np.array([[valid % 8]], np.int64),
+            "input_ids": ort.OrtValue.ortvalue_from_numpy(np.array([[valid % 8]], np.int64)),
             "pk": pk,
             "pv": pv,
-            "lengths": np.array([valid - 1], np.int32),
-            "total": np.array([valid], np.int32),
+            "lengths": ort.OrtValue.ortvalue_from_numpy(np.array([valid - 1], np.int32)),
+            "total": ort.OrtValue.ortvalue_from_numpy(np.array([valid], np.int32)),
         }
-        attention, pk, pv = session.run(None, feeds)
-        outputs.append(attention)
-    return outputs + [pk, pv]
+        attention, pk, pv = session.run_with_ort_values(None, feeds)
+        outputs.append(attention.numpy())
+    return outputs + [_as_float(pk), _as_float(pv)]
 
 
 def test_gqa_shared_buffer_fused_decode_attention(monkeypatch):
@@ -413,17 +447,41 @@ def test_gqa_shared_buffer_fused_decode_attention(monkeypatch):
         np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
 
 
+_FUSED_DECODE_CASES = [("float16", 32), ("float16", 96), ("bfloat16", 64), ("bfloat16", 256), ("float32", 256)]
+
+
+@pytest.mark.parametrize(("dtype", "head"), _FUSED_DECODE_CASES)
+def test_gqa_fused_decode_attention_dtypes_and_widths(monkeypatch, dtype, head):
+    """Reduced-precision kernels and other merge layouts match the concat+SDPA route."""
+    name = f"fused_{dtype}_{head}"
+    actual = _decode_grouped_kv(m.EP_PROVIDERS, steps=150, cap=160, head=head, dtype=dtype, name=name)
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION", "1")
+    concat = _decode_grouped_kv(m.EP_PROVIDERS, steps=150, cap=160, head=head, dtype=dtype, name=name)
+    tolerance = {"float32": 1e-5, "float16": 2e-3, "bfloat16": 2e-2}[dtype]
+    for got, want in zip(actual[:-2], concat[:-2], strict=True):
+        np.testing.assert_allclose(got, want, rtol=tolerance, atol=tolerance)
+    for got, want in zip(actual[-2:], concat[-2:], strict=True):
+        np.testing.assert_array_equal(got, want)
+        np.testing.assert_array_equal(got[:, :, 150:], 7.0)
+
+
 def test_gqa_shared_buffer_fused_decode_attention_is_compiled(tmp_path):
     trace = tmp_path / "fused_decode_trace.json"
     subprocess.run(
         [sys.executable, "-m", "pytest",
-         f"{Path(__file__)}::test_gqa_shared_buffer_fused_decode_attention", "-q", "-p", "no:cacheprovider"],
+         f"{Path(__file__)}::test_gqa_shared_buffer_fused_decode_attention",
+         f"{Path(__file__)}::test_gqa_fused_decode_attention_dtypes_and_widths", "-q", "-p", "no:cacheprovider"],
         check=True, timeout=300, capture_output=True, text=True,
         env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace)},
     )
     events = json.loads(trace.read_text())
     kernels = [event["args"].get("kernel") for event in events if event.get("name") == "GroupQueryAttention"]
     assert "onnxruntime_mlx_decode_attention" in kernels, kernels
+    fused = {
+        event["args"].get("node") for event in events
+        if event.get("args", {}).get("kernel") == "onnxruntime_mlx_decode_attention"
+    }
+    assert {f"fused_{dtype}_{head}" for dtype, head in _FUSED_DECODE_CASES} <= fused, fused
     paths = [event["args"]["path"] for event in events if event.get("cat") == "ep.path"]
     assert paths.count("decode") >= 500, paths.count("decode")
 
@@ -507,8 +565,6 @@ def _bound_kv_decode(providers, cap=512):
     then the whole range remapped at the same addresses with new contents, and two caches
     alternating on one session."""
     import ctypes
-
-    import onnxruntime as ort
 
     libc = ctypes.CDLL(None, use_errno=True)
     libc.mmap.restype = ctypes.c_void_p
