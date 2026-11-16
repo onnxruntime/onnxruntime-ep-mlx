@@ -1412,19 +1412,19 @@ pub fn try_compiled(
                         * unsafe { mlxsys::mlx_dtype_size(mlx_dtype_from_onnx(dtype)) },
                 );
                 let plan = unsafe { &mut *plan_ptr };
-                let view =
-                    match plan
-                        .kv_wraps
-                        .get(di.ctx_index, data, &ishape, mlx_dtype_from_onnx(dtype))
-                    {
-                        Some(full) => mk_slice(
-                            full.as_raw(),
-                            &[0; 4],
-                            &[ishape[0], ishape[1], vp, ishape[3]],
-                            stream,
-                        )?,
-                        None => kv_prefix_input(data, &ishape, dtype, vp, stream, &mut arena)?,
-                    };
+                let wrap =
+                    plan.kv_wraps
+                        .get(di.ctx_index, data, &ishape, mlx_dtype_from_onnx(dtype));
+                crate::trace::tracer().record_kv_wrap(wrap.as_ref().map(|&(_, created)| created));
+                let view = match wrap {
+                    Some((full, _)) => mk_slice(
+                        full.as_raw(),
+                        &[0; 4],
+                        &[ishape[0], ishape[1], vp, ishape[3]],
+                        stream,
+                    )?,
+                    None => kv_prefix_input(data, &ishape, dtype, vp, stream, &mut arena)?,
+                };
                 input.append(view.as_raw());
                 arena.push(view);
                 continue;
