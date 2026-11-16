@@ -281,6 +281,88 @@ fn sdpa(
     }
 }
 
+unsafe extern "C" {
+    fn onnxruntime_mlx_decode_attention(
+        res: *mut mlx::mlx_array,
+        q: mlx::mlx_array,
+        k: mlx::mlx_array,
+        v: mlx::mlx_array,
+        kn: mlx::mlx_array,
+        vn: mlx::mlx_array,
+        scale: f32,
+        stream: mlx::mlx_stream,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> i32;
+}
+
+/// Whether single-query attention over `past ++ new row` can run as the fused kernel in
+/// src/decode_attention.cpp instead of concatenating the whole past prefix every token.
+fn decode_attention_eligible(
+    ctx: &TranslationContext,
+    q: mlx::mlx_array,
+    past_k: mlx::mlx_array,
+    past_v: mlx::mlx_array,
+    k: mlx::mlx_array,
+    v: mlx::mlx_array,
+) -> Result<bool, MlxError> {
+    let (qs, ks) = (ctx.shape_of(q), ctx.shape_of(past_k));
+    let dtype = ctx.dtype_of(q);
+    let (head, groups) = (qs[3], qs[1] / ks[1].max(1));
+    Ok(qs[2] == 1
+        && ks[1] > 0
+        && qs[1] % ks[1] == 0
+        && head % 32 == 0
+        && head <= 256
+        && groups * head <= 2048
+        && matches!(
+            dtype,
+            mlx::mlx_dtype__MLX_FLOAT16
+                | mlx::mlx_dtype__MLX_BFLOAT16
+                | mlx::mlx_dtype__MLX_FLOAT32
+        )
+        && [past_k, past_v, k, v]
+            .iter()
+            .all(|&a| ctx.dtype_of(a) == dtype)
+        && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION")
+            .is_some_and(|value| value != "0" && !value.is_empty())
+        && crate::mlx::metal::is_gpu(ctx)?)
+}
+
+fn decode_attention(
+    ctx: &mut TranslationContext,
+    q: mlx::mlx_array,
+    past_k: mlx::mlx_array,
+    past_v: mlx::mlx_array,
+    k: mlx::mlx_array,
+    v: mlx::mlx_array,
+    scale: f32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let mut error = [0 as c_char; 256];
+    ctx.mark_fast("onnxruntime_mlx_decode_attention");
+    ctx.emit(|res, stream| unsafe {
+        onnxruntime_mlx_decode_attention(
+            res,
+            q,
+            past_k,
+            past_v,
+            k,
+            v,
+            scale,
+            stream,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    })
+    .map_err(|_| {
+        let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+        format!(
+            "GroupQueryAttention: fused decode attention failed ({detail}); set \
+             ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION=1 to concatenate K/V and use MLX SDPA instead"
+        )
+    })
+}
+
 /// Dispatch SDPA over the (mutually exclusive) causal / array-mask / no-mask cases.
 // The dispatch needs all kernel inputs to preserve the separate mask cases.
 #[allow(clippy::too_many_arguments)]
@@ -1457,9 +1539,13 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
                 "GroupQueryAttention: compiled valid-prefix decode expects one query token, got {s}; using eager"
             ));
         }
-        let ak = concat2(ctx, past_k, kh, 2)?;
-        let av = concat2(ctx, past_v, vh, 2)?;
-        let attn = sdpa(ctx, qh, ak, av, scale, b"\0", empty_array())?;
+        let attn = if decode_attention_eligible(ctx, qh, past_k, past_v, kh, vh)? {
+            decode_attention(ctx, qh, past_k, past_v, kh, vh, scale)?
+        } else {
+            let ak = concat2(ctx, past_k, kh, 2)?;
+            let av = concat2(ctx, past_v, vh, 2)?;
+            sdpa(ctx, qh, ak, av, scale, b"\0", empty_array())?
+        };
         // Copy-out reads present as dense rows after earlier outputs were written, so it must
         // neither alias borrowed input storage nor keep a broadcast layout. MLX `Copy` and
         // `Contiguous` may share the source buffer; an exact multiply by one cannot donate a

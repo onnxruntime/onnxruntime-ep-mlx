@@ -83,6 +83,11 @@ the same address on consecutive decode tokens is registered with Metal once and
 sliced per token. Each run first drops registrations whose pages no longer back
 their address, so a freed cache stays pinned only until the session's next run
 or release. Set `ONNXRUNTIME_EP_MLX_NO_KV_PREFIX=1` to pass full-capacity buffers.
+On GPU, compiled single-token decode (head size a multiple of 32 up to 256)
+attends over the past view and the new row with an EP-local Metal kernel
+(`rust/src/decode_attention.cpp`, FP32 accumulation) instead of concatenating
+the prefix each token; set `ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION=1` to use
+concatenation and MLX SDPA.
 
 ## Compilation and precision
 
