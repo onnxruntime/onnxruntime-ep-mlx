@@ -403,14 +403,15 @@ def test_gqa_shared_buffer_chunked_prefill_valid_prefix():
         np.testing.assert_allclose(got[:, :, :9], want[:, :, :9], rtol=1e-6, atol=1e-6)
 
 
-def test_session_runs_only_on_a_thread_other_than_its_creator():
-    """MLX default streams are thread-local; a run thread must not reuse the creator's."""
-    a = np.arange(128, dtype=np.float32).reshape(2, 64) / 128
-    b = np.arange(4096, dtype=np.float32).reshape(64, 64) / 4096
-    a_in = m.tensor("a", DT.FLOAT, [2, 64])
-    b_in = m.tensor("b", DT.FLOAT, [64, 64])
+@pytest.mark.parametrize(("dtype", "elem"), [(np.float32, DT.FLOAT), (np.float64, DT.DOUBLE)])
+def test_session_runs_only_on_a_thread_other_than_its_creator(dtype, elem):
+    """MLX default GPU/CPU streams are thread-local; a run thread must not reuse the creator's."""
+    a = (np.arange(128).reshape(2, 64) / 128).astype(dtype)
+    b = (np.arange(4096).reshape(64, 64) / 4096).astype(dtype)
+    a_in = m.tensor("a", elem, [2, 64])
+    b_in = m.tensor("b", elem, [64, 64])
     b_in.const_value = ir.tensor(b)
-    y = m.tensor("y", DT.FLOAT, [2, 64])
+    y = m.tensor("y", elem, [2, 64])
     graph = ir.Graph(
         [a_in], [y], nodes=[ir.node("MatMul", [a_in, b_in], outputs=[y])],
         initializers=[b_in], opset_imports={"": 24}, name="thread_matmul",
