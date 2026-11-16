@@ -1010,7 +1010,8 @@ const KV_PAGE: usize = 16384;
 /// Wrap only the valid `[0, valid_past)` rows of each `[cap, hd]` slab of a borrowed
 /// `[B,kv,cap,hd]` KV buffer. A GPU kernel that binds a no-copy wrap maps the whole buffer, so
 /// importing the full fixed-capacity cache costs O(capacity) per token even when attention reads
-/// only the prefix. Each slab wrap is rounded up to whole Metal pages within its slab.
+/// only the prefix. Each slab wrap is rounded up to whole Metal pages within its slab. A buffer that
+/// stays in place reuses a persistent whole-buffer wrap instead (see [`crate::kv_wrap`]).
 fn kv_prefix_input(
     data: *const std::os::raw::c_void,
     shape: &[i32],
@@ -1410,7 +1411,20 @@ pub fn try_compiled(
                         * ishape[3] as usize
                         * unsafe { mlxsys::mlx_dtype_size(mlx_dtype_from_onnx(dtype)) },
                 );
-                let view = kv_prefix_input(data, &ishape, dtype, vp, stream, &mut arena)?;
+                let plan = unsafe { &mut *plan_ptr };
+                let view =
+                    match plan
+                        .kv_wraps
+                        .get(di.ctx_index, data, &ishape, mlx_dtype_from_onnx(dtype))
+                    {
+                        Some(full) => mk_slice(
+                            full.as_raw(),
+                            &[0; 4],
+                            &[ishape[0], ishape[1], vp, ishape[3]],
+                            stream,
+                        )?,
+                        None => kv_prefix_input(data, &ishape, dtype, vp, stream, &mut arena)?,
+                    };
                 input.append(view.as_raw());
                 arena.push(view);
                 continue;

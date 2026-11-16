@@ -495,6 +495,8 @@ pub struct Plan {
     pub narrow_kv_inputs: Vec<usize>,
     /// Size bucket of the last valid-prefix decode transients (see `compiled::apply`).
     pub narrow_kv_bucket: usize,
+    /// Persistent whole-buffer wraps of the `narrow_kv_inputs` reused across decode tokens.
+    pub kv_wraps: crate::kv_wrap::KvWraps,
     /// Compiled-decode fast-path state (shapeless + decode features; see [`CompiledConfig::decode`]).
     pub compiled: CompiledSubgraph,
     /// Compiled-prefill fast-path state (shape-keyed + decode features; see [`CompiledConfig::prefill`]).
@@ -729,6 +731,7 @@ impl Plan {
             narrow_shared_kv: !narrow_kv_inputs.is_empty(),
             narrow_kv_inputs,
             narrow_kv_bucket: 0,
+            kv_wraps: Default::default(),
             compiled: CompiledSubgraph::new(CompiledConfig::decode()),
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),

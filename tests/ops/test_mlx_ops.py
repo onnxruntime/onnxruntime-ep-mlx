@@ -448,6 +448,70 @@ def test_gqa_shared_buffer_valid_prefix_uses_compiled_decode(tmp_path):
     assert paths.count("decode") >= 8, paths
 
 
+def _bound_kv_decode(providers, cap=512):
+    """Decode in place over caller-owned page-aligned K/V buffers bound through IOBinding, like
+    GenAI's shared past/present buffers. Covers a buffer reused across tokens, the same addresses
+    remapped to fresh pages with new contents, and two caches alternating on one session."""
+    import ctypes
+
+    import onnxruntime as ort
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+    shape, nbytes = (1, 2, cap, 16), 2 * cap * 16 * 4
+    map_fixed = 0x10
+
+    def mapped(seed, at=None):
+        flags = 0x1000 | 0x2 | (map_fixed if at else 0)  # MAP_ANON | MAP_PRIVATE
+        if at:
+            assert libc.munmap(ctypes.c_void_p(at), ctypes.c_size_t(2 * nbytes)) == 0
+        address = libc.mmap(at, 2 * nbytes, 0x3, flags, -1, 0)
+        assert address not in (None, ctypes.c_void_p(-1).value) and (at is None or address == at)
+        caches = np.ctypeslib.as_array((ctypes.c_float * (2 * nbytes // 4)).from_address(address))
+        caches = caches.reshape(2, *shape)
+        caches[...] = 7.0
+        caches[:, :, :, :3] = np.random.default_rng(seed).standard_normal((2, 1, 2, 3, 16))
+        return address, caches
+
+    session = m._session(_gqa_decoder(cap), providers)
+    session.disable_fallback()
+    binding = session.io_binding()
+
+    def step(address, valid):
+        binding.clear_binding_inputs()
+        binding.clear_binding_outputs()
+        binding.bind_output("attention", "cpu")
+        binding.bind_cpu_input("input_ids", np.array([[valid % 8]], np.int64))
+        binding.bind_cpu_input("lengths", np.array([valid - 1], np.int32))
+        binding.bind_cpu_input("total", np.array([valid], np.int32))
+        for index, (src, dst) in enumerate((("pk", "present_k"), ("pv", "present_v"))):
+            pointer = address + index * nbytes
+            binding.bind_input(src, "cpu", 0, np.float32, shape, pointer)
+            binding.bind_output(dst, "cpu", 0, np.float32, shape, pointer)
+        session.run_with_iobinding(binding)
+        return binding.copy_outputs_to_cpu()[0]
+
+    outputs = []
+    a, a_caches = mapped(1)
+    outputs += [step(a, valid) for valid in range(4, 10)]
+    a, a_caches = mapped(2, at=a)
+    outputs += [step(a, valid) for valid in range(4, 8)]
+    b, b_caches = mapped(3)
+    outputs += [step(address, valid) for valid in range(8, 12) for address in (a, b)]
+    outputs += [a_caches[:, :, :, :12].copy(), b_caches[:, :, :, :12].copy()]
+    return outputs
+
+
+def test_gqa_shared_buffer_in_place_wraps_follow_buffer_identity():
+    """Whole-buffer wraps reused across decode tokens must never read pages that no longer back
+    the bound address, and alternating caches must each read their own contents."""
+    reference = _bound_kv_decode(["CPUExecutionProvider"])
+    actual = _bound_kv_decode(m.EP_PROVIDERS)
+    for got, want in zip(actual, reference, strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+
 def _mixed_kv_decoder(cap):
     from onnx import TensorProto, helper, numpy_helper
 
