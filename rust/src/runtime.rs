@@ -14,12 +14,10 @@ use crate::engine::{Plan, Slot, TranslationContext};
 use crate::factory::ORT_API_VERSION;
 use crate::mlx::Stream;
 use crate::plan_builder;
-use crate::sys::{mlx, ort};
+use crate::sys::ort;
 
 /// Session-owned execution settings copied into each fused plan.
 pub(crate) struct CompileOptions {
-    pub gpu_stream: mlx::mlx_stream,
-    pub cpu_stream: mlx::mlx_stream,
     pub enable_compile: bool,
 }
 
@@ -48,13 +46,8 @@ pub(crate) unsafe fn compile(
                         plan.prefill.enabled = false;
                         plan.general.enabled = false;
                     }
-                    let stream = if plan.requires_cpu_stream {
-                        options.cpu_stream
-                    } else {
-                        options.gpu_stream
-                    };
-                    *node_compute_infos.add(index) = SubgraphComputeInfo::new(ort_api, stream, plan)
-                        as *mut ort::OrtNodeComputeInfo;
+                    *node_compute_infos.add(index) =
+                        SubgraphComputeInfo::new(ort_api, plan) as *mut ort::OrtNodeComputeInfo;
                 }
                 Err(message) => {
                     let message = CString::new(message)
@@ -92,7 +85,9 @@ pub(crate) unsafe fn release_node_compute_infos(
 struct SubgraphComputeInfo {
     base: ort::OrtNodeComputeInfo,
     ort_api: *const ort::OrtApi,
-    stream: mlx::mlx_stream,
+    // MLX default streams are thread-local, so the run-owner thread resolves its own on first
+    // Compute; a stream from the EP-construction thread fails to evaluate on any other thread.
+    run_stream: Mutex<Option<Stream>>,
     decode_stream: Mutex<Option<Stream>>,
     run_gate: RunGate,
     // Held only while `run_gate` is held. This second lock makes the mutation
@@ -101,11 +96,7 @@ struct SubgraphComputeInfo {
 }
 
 impl SubgraphComputeInfo {
-    fn new(
-        ort_api: *const ort::OrtApi,
-        stream: mlx::mlx_stream,
-        plan: Plan,
-    ) -> *mut SubgraphComputeInfo {
+    fn new(ort_api: *const ort::OrtApi, plan: Plan) -> *mut SubgraphComputeInfo {
         let mut base: ort::OrtNodeComputeInfo = unsafe { std::mem::zeroed() };
         base.ort_version_supported = ORT_API_VERSION;
         base.CreateState = Some(create_state);
@@ -114,7 +105,7 @@ impl SubgraphComputeInfo {
         Box::into_raw(Box::new(Self {
             base,
             ort_api,
-            stream,
+            run_stream: Mutex::new(None),
             decode_stream: Mutex::new(None),
             run_gate: RunGate::new(),
             plan: Mutex::new(plan),
@@ -211,6 +202,10 @@ unsafe fn compute_impl(
         if new_generation {
             reset_stable_cross_caches(&mut plan, generation_key);
         }
+        let mut run_stream = info
+            .run_stream
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut decode_stream = info
             .decode_stream
             .lock()
@@ -218,7 +213,15 @@ unsafe fn compute_impl(
         let stream = if use_dedicated_decode_stream(plan.dedicated_decode_stream, seq_len) {
             decode_stream.get_or_insert_with(Stream::new_gpu).as_raw()
         } else {
-            info.stream
+            run_stream
+                .get_or_insert_with(|| {
+                    if plan.requires_cpu_stream {
+                        Stream::new_default_cpu()
+                    } else {
+                        Stream::new_default_gpu()
+                    }
+                })
+                .as_raw()
         };
 
         let tr = crate::trace::tracer();
