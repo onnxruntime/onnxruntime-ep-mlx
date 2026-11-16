@@ -78,8 +78,11 @@ fixed-capacity K/V buffer and write back only new rows, so decode cost follows
 the live context rather than the buffer capacity. Because MLX reuses a cached
 buffer only within two pages of a request, compiled decode clears the
 process-wide MLX buffer cache each time the prefix grows by 32 KiB per K/V
-buffer, releasing stranded smaller transients. Set
-`ONNXRUNTIME_EP_MLX_NO_KV_PREFIX=1` to pass full-capacity buffers.
+buffer, releasing stranded smaller transients. A page-aligned buffer seen at
+the same address on consecutive decode tokens is registered with Metal once and
+sliced per token. Each run first drops registrations whose pages no longer back
+their address, so a freed cache stays pinned only until the session's next run
+or release. Set `ONNXRUNTIME_EP_MLX_NO_KV_PREFIX=1` to pass full-capacity buffers.
 
 ## Compilation and precision
 

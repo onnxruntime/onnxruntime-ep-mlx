@@ -614,6 +614,25 @@ impl MlxTracer {
         }
     }
 
+    /// **Memory view** — record how compiled decode read one shared-buffer K/V prefix:
+    /// `Some(created)` through a persistent whole-buffer wrap (`created` when this call wrapped
+    /// it), `None` through a per-token prefix wrap. Emits an `ep.kv_wrap` instant (JSON only).
+    pub fn record_kv_wrap(&self, persistent: Option<bool>) {
+        if !self.is_enabled() {
+            return;
+        }
+        let mode = match persistent {
+            Some(true) => "created",
+            Some(false) => "reused",
+            None => "per_token",
+        };
+        self.ctx.instant(
+            "mlx.kv_wrap".to_string(),
+            "ep.kv_wrap",
+            Some(Args::new().with("mode", mode)),
+        );
+    }
+
     /// **Memory view** — record one boundary input that was COPIED (a `from_data` copy-wrap
     /// of a constant/parameter into MLX-managed memory). Folds bytes into the summary.
     pub fn record_copy_wrap(&self, bytes: u64) {

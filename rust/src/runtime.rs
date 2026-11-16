@@ -193,6 +193,7 @@ unsafe fn compute_impl(
             Err(message) => return ep_fail_status(api, message),
         };
         let mut plan = info.plan.lock().unwrap_or_else(|error| error.into_inner());
+        plan.kv_wraps.prune();
         let seq_len = crate::compiled::detect_seq_len(info.ort_api, kctx, &plan);
         let generation_key =
             crate::compiled::detect_attention_generation_key(info.ort_api, kctx, &plan);
