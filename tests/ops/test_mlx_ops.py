@@ -303,7 +303,7 @@ def _gqa_decoder(cap, window=64, broadcast_kv=False, heads=2, kv_heads=2, head=1
     if broadcast_kv:
         # Stride-zero K/V rows: each token's key/value repeats one gathered element.
         nodes.append(helper.make_node("Constant", [], ["one"], value_ints=[0]))
-        nodes.append(helper.make_node("Constant", [], ["width"], value_ints=[1, 1, 32]))
+        nodes.append(helper.make_node("Constant", [], ["width"], value_ints=[1, 1, kv_heads * head]))
         for t in kv:
             nodes.append(helper.make_node("Gather", [t, "one"], [f"{t}0"], axis=2))
             nodes.append(helper.make_node("Expand", [f"{t}0", "width"], [f"{t}b"]))
@@ -403,12 +403,12 @@ def _as_float(value):
     return m._session(model.SerializeToString(), ["CPUExecutionProvider"]).run(None, {"x": value})[0]
 
 
-def _decode_grouped_kv(providers, steps=300, cap=320, head=64, dtype="float32", name=""):
+def _decode_grouped_kv(providers, steps=300, cap=320, head=64, dtype="float32", name="", broadcast_kv=False):
     """Grouped-query decode (6 query heads per KV head) from an empty past across many lengths."""
     from onnx import TensorProto
 
     elem = {"float32": TensorProto.FLOAT, "float16": TensorProto.FLOAT16, "bfloat16": TensorProto.BFLOAT16}[dtype]
-    session = m._session(_gqa_decoder(cap, window=-1, heads=12, head=head, elem=elem, name=name), providers)
+    session = m._session(_gqa_decoder(cap, window=-1, broadcast_kv=broadcast_kv, heads=12, head=head, elem=elem, name=name), providers)
     session.disable_fallback()
     cache = np.full((1, 2, cap, head), 7.0, np.float32)
     if dtype == "bfloat16":
@@ -447,16 +447,21 @@ def test_gqa_shared_buffer_fused_decode_attention(monkeypatch):
         np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
 
 
-_FUSED_DECODE_CASES = [("float16", 32), ("float16", 96), ("bfloat16", 64), ("bfloat16", 256), ("float32", 256)]
+_FUSED_DECODE_CASES = [
+    ("float16", 32, False), ("float16", 96, False), ("bfloat16", 64, False), ("bfloat16", 256, False),
+    ("float32", 256, False), ("float32", 64, True),
+]
 
 
-@pytest.mark.parametrize(("dtype", "head"), _FUSED_DECODE_CASES)
-def test_gqa_fused_decode_attention_dtypes_and_widths(monkeypatch, dtype, head):
-    """Reduced-precision kernels and other merge layouts match the concat+SDPA route."""
-    name = f"fused_{dtype}_{head}"
-    actual = _decode_grouped_kv(m.EP_PROVIDERS, steps=150, cap=160, head=head, dtype=dtype, name=name)
+@pytest.mark.parametrize(("dtype", "head", "broadcast_kv"), _FUSED_DECODE_CASES)
+def test_gqa_fused_decode_attention_dtypes_and_widths(monkeypatch, dtype, head, broadcast_kv):
+    """Reduced-precision kernels, other merge layouts and stride-zero new K/V rows match the
+    concat+SDPA route."""
+    name = f"fused_{dtype}_{head}" + ("_broadcast" if broadcast_kv else "")
+    run = dict(steps=150, cap=160, head=head, dtype=dtype, name=name, broadcast_kv=broadcast_kv)
+    actual = _decode_grouped_kv(m.EP_PROVIDERS, **run)
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION", "1")
-    concat = _decode_grouped_kv(m.EP_PROVIDERS, steps=150, cap=160, head=head, dtype=dtype, name=name)
+    concat = _decode_grouped_kv(m.EP_PROVIDERS, **run)
     tolerance = {"float32": 1e-5, "float16": 2e-3, "bfloat16": 2e-2}[dtype]
     for got, want in zip(actual[:-2], concat[:-2], strict=True):
         np.testing.assert_allclose(got, want, rtol=tolerance, atol=tolerance)
@@ -481,7 +486,8 @@ def test_gqa_shared_buffer_fused_decode_attention_is_compiled(tmp_path):
         event["args"].get("node") for event in events
         if event.get("args", {}).get("kernel") == "onnxruntime_mlx_decode_attention"
     }
-    assert {f"fused_{dtype}_{head}" for dtype, head in _FUSED_DECODE_CASES} <= fused, fused
+    expected = {f"fused_{d}_{h}" + ("_broadcast" if b else "") for d, h, b in _FUSED_DECODE_CASES}
+    assert expected <= fused, fused
     paths = [event["args"]["path"] for event in events if event.get("cat") == "ep.path"]
     assert paths.count("decode") >= 500, paths.count("decode")
 
