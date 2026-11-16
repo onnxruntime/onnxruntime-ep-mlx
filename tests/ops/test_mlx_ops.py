@@ -19,9 +19,11 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+import onnx_ir as ir
 import pytest
 from onnx_ir import DataType as DT
 
@@ -399,6 +401,26 @@ def test_gqa_shared_buffer_chunked_prefill_valid_prefix():
         np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
     for got, want in zip(actual[-2:], reference[-2:], strict=True):
         np.testing.assert_allclose(got[:, :, :9], want[:, :, :9], rtol=1e-6, atol=1e-6)
+
+
+def test_session_runs_only_on_a_thread_other_than_its_creator():
+    """MLX default streams are thread-local; a run thread must not reuse the creator's."""
+    a = np.arange(128, dtype=np.float32).reshape(2, 64) / 128
+    b = np.arange(4096, dtype=np.float32).reshape(64, 64) / 4096
+    a_in = m.tensor("a", DT.FLOAT, [2, 64])
+    b_in = m.tensor("b", DT.FLOAT, [64, 64])
+    b_in.const_value = ir.tensor(b)
+    y = m.tensor("y", DT.FLOAT, [2, 64])
+    graph = ir.Graph(
+        [a_in], [y], nodes=[ir.node("MatMul", [a_in, b_in], outputs=[y])],
+        initializers=[b_in], opset_imports={"": 24}, name="thread_matmul",
+    )
+    model = ir.to_proto(ir.Model(graph, ir_version=11)).SerializeToString()
+    session = m._session(model, ["MLXExecutionProvider"])
+    session.disable_fallback()  # otherwise run() silently retries an EP failure on CPU
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        (actual,) = pool.submit(session.run, None, {"a": a}).result()
+    np.testing.assert_allclose(actual, a @ b, rtol=1e-6)
 
 
 def test_gqa_shared_buffer_valid_prefix_broadcast_rows(monkeypatch):
