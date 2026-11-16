@@ -30,3 +30,23 @@ def register_mlx_ep() -> None:
     if not os.path.isfile(lib):
         pytest.skip(f"MLX EP library not found at {lib}", allow_module_level=True)
     ort.register_execution_provider_library(EP_NAME, lib)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def disable_ort_python_fallback() -> None:
+    """Make MLX EP failures fail the test instead of silently rerunning on CPU.
+
+    ORT Python retries a failed session construction, or a ``run()`` that raises ``EPFail``,
+    with CPU only and keeps that CPU session. A test would then pass on CPU output. This only
+    disables that retry; nodes the EP declines are still assigned to CPU during partitioning.
+    A test may still opt in with an explicit ``enable_fallback=True``.
+    """
+    original = ort.InferenceSession.__init__
+
+    def init(self, *args, **kwargs):
+        kwargs.setdefault("enable_fallback", False)
+        original(self, *args, **kwargs)
+
+    ort.InferenceSession.__init__ = init
+    yield
+    ort.InferenceSession.__init__ = original

@@ -903,22 +903,68 @@ fn concat_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError>
     Ok(())
 }
 
+/// Resolve an ONNX Reshape target against the input shape, keeping `-1` for MLX to infer.
+/// Invalid runtime targets are reported here, with the shapes involved, instead of as an
+/// opaque MLX failure.
+fn reshape_target(
+    in_shape: &[i32],
+    requested: &[i64],
+    allowzero: bool,
+) -> Result<Vec<i32>, String> {
+    let invalid = |why: String| {
+        format!(
+            "cannot reshape input of shape {in_shape:?} ({} elements) to requested shape \
+             {requested:?}: {why}; pass a shape input whose dimensions multiply to the input \
+             element count, with at most one -1",
+            in_shape.iter().map(|&d| i64::from(d)).product::<i64>()
+        )
+    };
+    let mut infer = None;
+    let mut target = Vec::with_capacity(requested.len());
+    for (i, &d) in requested.iter().enumerate() {
+        let dim = match d {
+            0 if !allowzero && i < in_shape.len() => in_shape[i],
+            -1 if infer.is_some() => return Err(invalid("more than one -1 dimension".into())),
+            -1 => {
+                infer = Some(i);
+                -1
+            }
+            d if d < -1 => return Err(invalid(format!("dimension {i} is {d}"))),
+            d => dim_i32(d)?,
+        };
+        target.push(dim);
+    }
+    if allowzero && infer.is_some() && target.contains(&0) {
+        return Err(invalid("allowzero=1 forbids combining 0 and -1".into()));
+    }
+    let total: i64 = in_shape.iter().map(|&d| i64::from(d)).product();
+    let known: i64 = target
+        .iter()
+        .filter(|&&d| d != -1)
+        .map(|&d| i64::from(d))
+        .product();
+    let problem = match infer {
+        Some(_) if known == 0 => Some("-1 cannot be inferred next to a zero dimension".to_string()),
+        Some(_) if total % known != 0 => Some(format!("{total} is not divisible by {known}")),
+        None if total != known => Some(format!("the requested shape has {known} elements")),
+        _ => None,
+    };
+    if let Some(why) = problem {
+        return Err(invalid(why));
+    }
+    Ok(target)
+}
+
 fn reshape_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let data = ctx.resolve(&n.inputs[0])?;
     let shape = read_ints(ctx, n, 1)?;
     let in_shape = ctx.shape_of(data);
     let allowzero = int_attr(n, "allowzero", 0) != 0;
-    let target: Vec<i32> = shape
-        .iter()
-        .enumerate()
-        .map(|(i, &d)| {
-            if d == 0 && !allowzero && i < in_shape.len() {
-                Ok(in_shape[i]) // allowzero=0: copy the input dim
-            } else {
-                dim_i32(d) // preserves -1 (infer); errors on >i32 dims
-            }
-        })
-        .collect::<Result<_, _>>()?;
+    let target =
+        reshape_target(&in_shape, &shape, allowzero).map_err(|why| match n.name.as_str() {
+            "" => format!("Reshape node: {why}"),
+            name => format!("Reshape node '{name}': {why}"),
+        })?;
     let r = ctx.reshape(data, &target)?;
     ctx.bind(&n.outputs[0], r);
     Ok(())

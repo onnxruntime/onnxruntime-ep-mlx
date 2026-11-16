@@ -1138,7 +1138,23 @@ def test_boundary_reshape_invalid_target_then_recovery() -> None:
     session = ort.InferenceSession(model, providers=m.EP_PROVIDERS)
     x = np.arange(12, dtype=np.float32)
     session.run(None, {"x": x, "shape": np.array([3, 4], np.int64)})
-    with pytest.raises(Exception, match="Reshape|reshape"):
-        session.run(None, {"x": x, "shape": np.array([5, 5], np.int64)})
+    bad = {
+        (5, 5): "the requested shape has 25 elements",
+        (-1, 5): "12 is not divisible by 5",
+        (-1, -1): "more than one -1 dimension",
+        (0, 7): "the requested shape has 84 elements",
+        (4, -3): "dimension 1 is -3",
+    }
+    for shape, why in bad.items():
+        with pytest.raises(ort.capi.onnxruntime_pybind11_state.EPFail) as error:
+            session.run(None, {"x": x, "shape": np.array(shape, np.int64)})
+        message = str(error.value)
+        assert "Reshape node" in message and "input of shape [12] (12 elements)" in message
+        assert why in message
+    # A failed run must not leave the session silently switched to CPU.
+    assert session.get_providers()[0] == "MLXExecutionProvider"
     actual = session.run(None, {"x": x + 1, "shape": np.array([2, 6], np.int64)})[0]
     np.testing.assert_array_equal(actual, (x + 1).reshape(2, 6))
+    assert session.get_providers()[0] == "MLXExecutionProvider"
+    m.assert_mlx_claims(model, {"x": x, "shape": np.array([2, 6], np.int64)})
+
