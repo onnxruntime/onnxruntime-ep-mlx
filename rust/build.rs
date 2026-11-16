@@ -83,12 +83,14 @@ fn main() {
         .write_to_file(out.join("mlx.rs"))
         .unwrap();
 
-    // EP-local MLX C++ primitives (see src/exact_qgemv.cpp). They link against the same libmlx.
+    // EP-local MLX C++ primitives (src/*.cpp). They link against the same libmlx.
     println!("cargo:rerun-if-changed=src/exact_qgemv.cpp");
+    println!("cargo:rerun-if-changed=src/decode_attention.cpp");
     cc::Build::new()
         .cpp(true)
         .std("c++20")
         .file("src/exact_qgemv.cpp")
+        .file("src/decode_attention.cpp")
         .include(format!("{mlx}/include"))
         .include(format!("{mlxc}/include"))
         .warnings(false)

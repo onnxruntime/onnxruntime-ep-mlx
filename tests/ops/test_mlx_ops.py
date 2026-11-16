@@ -291,11 +291,12 @@ def test_gqa_shared_buffer_valid_prefix(seq, monkeypatch):
         np.testing.assert_array_equal(buffer[:, :, 5 + 4 * seq :], 7.0)
 
 
-def _gqa_decoder(cap, window=64, broadcast_kv=False):
+def _gqa_decoder(cap, window=64, broadcast_kv=False, heads=2, kv_heads=2, head=16):
     from onnx import TensorProto, helper, numpy_helper
 
     rng = np.random.default_rng(3)
-    tables = {name: rng.standard_normal((8, 32)).astype(np.float32) for name in ("eq", "ek", "ev")}
+    widths = {"eq": heads * head, "ek": kv_heads * head, "ev": kv_heads * head}
+    tables = {name: rng.standard_normal((8, width)).astype(np.float32) for name, width in widths.items()}
     nodes = [helper.make_node("Gather", [t, "input_ids"], [t[1]], axis=0) for t in tables]
     kv = ["k", "v"]
     if broadcast_kv:
@@ -310,10 +311,10 @@ def _gqa_decoder(cap, window=64, broadcast_kv=False):
         helper.make_node(
             "GroupQueryAttention", ["q", *kv, "pk", "pv", "lengths", "total"],
             ["attention", "present_k", "present_v"], domain="com.microsoft",
-            num_heads=2, kv_num_heads=2, do_rotary=0, local_window_size=window,
+            num_heads=heads, kv_num_heads=kv_heads, do_rotary=0, local_window_size=window,
         )
     )
-    cache = [1, 2, cap, 16]
+    cache = [1, kv_heads, cap, head]
     graph = helper.make_graph(
         nodes,
         "shared_kv_decoder",
@@ -325,7 +326,7 @@ def _gqa_decoder(cap, window=64, broadcast_kv=False):
             helper.make_tensor_value_info("total", TensorProto.INT32, [1]),
         ],
         [
-            helper.make_tensor_value_info("attention", TensorProto.FLOAT, [1, "s", 32]),
+            helper.make_tensor_value_info("attention", TensorProto.FLOAT, [1, "s", heads * head]),
             helper.make_tensor_value_info("present_k", TensorProto.FLOAT, cache),
             helper.make_tensor_value_info("present_v", TensorProto.FLOAT, cache),
         ],
@@ -373,6 +374,58 @@ def test_gqa_shared_buffer_valid_prefix_compiled(monkeypatch):
         np.testing.assert_array_equal(got, want)
     for buffer in actual[-2:]:
         np.testing.assert_array_equal(buffer[:, :, 9:], 7.0)
+
+
+def _decode_grouped_kv(providers, steps=300, cap=320, head=64):
+    """Grouped-query decode (6 query heads per KV head) from an empty past across many lengths."""
+    shape = (1, 2, cap, head)
+    session = m._session(_gqa_decoder(cap, window=-1, heads=12, head=head), providers)
+    session.disable_fallback()
+    pk, pv = (np.full(shape, 7.0, np.float32) for _ in range(2))
+    outputs = []
+    for valid in range(1, steps + 1):
+        feeds = {
+            "input_ids": np.array([[valid % 8]], np.int64),
+            "pk": pk,
+            "pv": pv,
+            "lengths": np.array([valid - 1], np.int32),
+            "total": np.array([valid], np.int32),
+        }
+        attention, pk, pv = session.run(None, feeds)
+        outputs.append(attention)
+    return outputs + [pk, pv]
+
+
+def test_gqa_shared_buffer_fused_decode_attention(monkeypatch):
+    """The fused past-plus-new-row decode kernel matches CPU and the concat+SDPA route from an empty
+    past through multi-row kernel blocks, and leaves the unwritten buffer tail intact."""
+    actual = _decode_grouped_kv(m.EP_PROVIDERS)
+    reference = _decode_grouped_kv(["CPUExecutionProvider"])
+    for got, want in zip(actual[:-2], reference[:-2], strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-4)
+    for got, want in zip(actual[-2:], reference[-2:], strict=True):
+        np.testing.assert_allclose(got[:, :, :300], want[:, :, :300], rtol=1e-6, atol=1e-6)
+    for buffer in actual[-2:]:
+        np.testing.assert_array_equal(buffer[:, :, 300:], 7.0)
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION", "1")
+    concat = _decode_grouped_kv(m.EP_PROVIDERS)
+    for got, want in zip(actual, concat, strict=True):
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+
+def test_gqa_shared_buffer_fused_decode_attention_is_compiled(tmp_path):
+    trace = tmp_path / "fused_decode_trace.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest",
+         f"{Path(__file__)}::test_gqa_shared_buffer_fused_decode_attention", "-q", "-p", "no:cacheprovider"],
+        check=True, timeout=300, capture_output=True, text=True,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace)},
+    )
+    events = json.loads(trace.read_text())
+    kernels = [event["args"].get("kernel") for event in events if event.get("name") == "GroupQueryAttention"]
+    assert "onnxruntime_mlx_decode_attention" in kernels, kernels
+    paths = [event["args"]["path"] for event in events if event.get("cat") == "ep.path"]
+    assert paths.count("decode") >= 500, paths.count("decode")
 
 
 def _prefill_shared_kv(providers=None, chunk=3, chunks=3, cap=40):
