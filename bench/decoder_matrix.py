@@ -314,6 +314,8 @@ def run_case_process(args, name: str, library: Path | None, repetitions: int) ->
 
 
 def merge(case: dict, more: dict) -> None:
+    if more["prompt_sha256"] != case["prompt_sha256"]:
+        raise CorrectnessError(f"{case['case']}: prompt differs between processes")
     if more["tokens"] != case["tokens"]:
         raise CorrectnessError(
             f"{case['case']}: greedy tokens differ between processes of one build"

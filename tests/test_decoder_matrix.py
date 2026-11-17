@@ -58,17 +58,28 @@ def test_timing_flags_require_threshold_and_disjoint_samples():
     assert regressions == 0
 
 
-def test_merging_processes_requires_identical_tokens():
+def test_merging_processes_requires_identical_prompt_and_tokens():
     case = {
         "case": "short",
+        "prompt_sha256": "p",
         "tokens": [1, 2],
         "runs": [{}],
         "samples": {"ttft_ms": [1.0]},
     }
-    merge(case, {"tokens": [1, 2], "runs": [{}], "samples": {"ttft_ms": [2.0]}})
+    merge(
+        case,
+        {
+            "prompt_sha256": "p",
+            "tokens": [1, 2],
+            "runs": [{}],
+            "samples": {"ttft_ms": [2.0]},
+        },
+    )
     assert case["samples"]["ttft_ms"] == [1.0, 2.0] and len(case["runs"]) == 2
     with pytest.raises(CorrectnessError, match="differ between processes"):
-        merge(case, {"tokens": [1, 3], "runs": [], "samples": {}})
+        merge(case, {"prompt_sha256": "p", "tokens": [1, 3], "runs": [], "samples": {}})
+    with pytest.raises(CorrectnessError, match="prompt differs"):
+        merge(case, {"prompt_sha256": "q", "tokens": [1, 2], "runs": [], "samples": {}})
 
 
 def test_missing_or_empty_cases_fail_the_comparison():
