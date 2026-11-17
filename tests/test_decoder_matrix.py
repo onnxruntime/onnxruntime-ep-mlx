@@ -63,3 +63,11 @@ def test_merging_processes_requires_identical_tokens():
     assert case["samples"]["ttft_ms"] == [1.0, 2.0] and len(case["runs"]) == 2
     with pytest.raises(RuntimeError, match="differ between processes"):
         merge(case, {"tokens": [1, 3], "runs": [], "samples": {}})
+
+
+def test_missing_or_empty_cases_fail_the_comparison():
+    base = _report([1], [10.0, 10.0])
+    _, failures, _ = compare(base, {"cases": []}, 10)
+    assert failures == 1
+    _, failures, _ = compare({"cases": []}, {"cases": []}, 10)
+    assert failures == 1

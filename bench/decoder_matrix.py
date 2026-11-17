@@ -373,6 +373,13 @@ def compare(base: dict, new: dict, threshold: float) -> tuple[list[str], int, in
     ]
     failures = regressions = 0
     base_cases = {case["case"]: case for case in base["cases"]}
+    new_cases = {case["case"]: case for case in new["cases"]}
+    if not new_cases or base_cases.keys() != new_cases.keys():
+        failures += 1
+        rows.append(
+            f"| {','.join(base_cases) or '-'} vs {','.join(new_cases) or '-'} | cases "
+            "| | | | | | ⛔ case sets differ or are empty; rerun the missing cases |"
+        )
     for case in new["cases"]:
         ref = base_cases.get(case["case"])
         if ref is None:
@@ -486,6 +493,11 @@ def main() -> None:
         base, new = json.loads(args.base.read_text()), json.loads(args.new.read_text())
         report_comparison(base, new, args.threshold, args.fail_on_regression)
         return
+    for name in ("ONNXRUNTIME_EP_MLX_TRACE", "ONNXRUNTIME_EP_MLX_GPU_CAPTURE"):
+        if os.environ.get(name):
+            parser.error(
+                f"unset {name}; tracing and capture distort latency and memory"
+            )
     args.model = args.model.resolve()
     libraries = ("base", "new") if args.command == "ab" else ("library",)
     for name in libraries:
