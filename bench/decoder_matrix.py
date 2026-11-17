@@ -526,6 +526,12 @@ def main() -> None:
             f"--warmups must be at least {MIN_WARMUPS} so compilation is excluded"
         )
     args.model = args.model.resolve()
+    if args.command != "case":
+        output = args.output_dir if args.command == "ab" else args.output
+        if output.resolve().is_relative_to(args.model):
+            parser.error(
+                f"write results outside {args.model}; files there change its fingerprint"
+            )
     libraries = ("base", "new") if args.command == "ab" else ("library",)
     for name in libraries:
         library = getattr(args, name)
