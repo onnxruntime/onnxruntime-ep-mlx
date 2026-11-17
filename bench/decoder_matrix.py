@@ -38,11 +38,6 @@ class CorrectnessError(RuntimeError):
     """Prompt or greedy-token mismatch; exits with CORRECTNESS_EXIT, unlike other failures."""
 
 
-def decoder_filename(model: Path) -> str:
-    config = json.loads((model / "genai_config.json").read_text())
-    return config["model"]["decoder"]["filename"]
-
-
 # name: (prompt tokens, generated tokens, KV capacity or None for prompt+generated, prefill chunk)
 CASES = {
     "short": (128, 256, None, None),
@@ -258,7 +253,11 @@ def metadata(model: Path, library: Path | None, warmups: int, repetitions: int) 
 
     return {
         "model": str(model),
-        "decoder_sha256": sha256(model / decoder_filename(model)),
+        "model_files_sha256": {
+            path.name: sha256(path)
+            for path in sorted(model.iterdir())
+            if path.is_file()
+        },
         "provider": "mlx" if library else "cpu",
         "plugin": str(library) if library else None,
         "plugin_sha256": sha256(library) if library else None,
@@ -391,6 +390,11 @@ def compare(base: dict, new: dict, threshold: float) -> tuple[list[str], int, in
         "|---|---|---:|---:|---:|---|---|---|",
     ]
     failures = regressions = 0
+    if base["metadata"].get("model_files_sha256") != new["metadata"].get(
+        "model_files_sha256"
+    ):
+        failures += 1
+        rows.append("| - | model | | | | | | ⛔ model files differ; not comparable |")
     base_cases = {case["case"]: case for case in base["cases"]}
     new_cases = {case["case"]: case for case in new["cases"]}
     if not new_cases or base_cases.keys() != new_cases.keys():

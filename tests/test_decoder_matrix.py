@@ -5,7 +5,6 @@ import pytest
 from bench.decoder_matrix import (
     CorrectnessError,
     compare,
-    decoder_filename,
     merge,
     parse_footprint,
 )
@@ -29,6 +28,7 @@ def test_parse_footprint_separates_dirty_and_clean_rows():
 
 def _report(tokens, decode, prompt="p"):
     return {
+        "metadata": {"model_files_sha256": {"model.onnx.data": "w"}},
         "cases": [
             {
                 "case": "short",
@@ -36,7 +36,7 @@ def _report(tokens, decode, prompt="p"):
                 "tokens": tokens,
                 "samples": {"decode_ms_per_token": decode},
             }
-        ]
+        ],
     }
 
 
@@ -84,14 +84,15 @@ def test_merging_processes_requires_identical_prompt_and_tokens():
 
 def test_missing_or_empty_cases_fail_the_comparison():
     base = _report([1], [10.0, 10.0])
-    _, failures, _ = compare(base, {"cases": []}, 10)
+    empty = {"metadata": base["metadata"], "cases": []}
+    _, failures, _ = compare(base, empty, 10)
     assert failures == 1
-    _, failures, _ = compare({"cases": []}, {"cases": []}, 10)
+    _, failures, _ = compare(empty, empty, 10)
     assert failures == 1
 
 
-def test_decoder_hash_uses_configured_filename(tmp_path):
-    (tmp_path / "genai_config.json").write_text(
-        '{"model": {"decoder": {"filename": "decoder.onnx"}}}'
-    )
-    assert decoder_filename(tmp_path) == "decoder.onnx"
+def test_different_model_files_fail_the_comparison():
+    new = _report([1], [10.0, 10.0])
+    new["metadata"]["model_files_sha256"] = {"model.onnx.data": "other"}
+    rows, failures, _ = compare(_report([1], [10.0, 10.0]), new, 10)
+    assert failures == 1 and "model files differ" in rows[2]

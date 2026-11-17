@@ -140,13 +140,13 @@ python bench/decoder_matrix.py ab --model "$MODEL" --base main.dylib --new new.d
 so slow drift on a shared machine affects both builds. Add `--cases short,4k,8k,16k,32k`
 for long contexts. Use `run --model "$MODEL" [--library X] --output run.json` for a single
 build, omitting `--library` to measure ORT CPU, and `compare --base a.json --new b.json` to
-compare saved results. Results keep hardware, OS, runtime
-versions, model and plugin hashes, `ONNXRUNTIME_EP_MLX_*` variables, prompt hash, tokens
-and raw per-run samples.
+compare saved results. Results keep hardware, OS, runtime versions, hashes of every model
+file and the plugin, `ONNXRUNTIME_EP_MLX_*` variables, prompt hash, tokens and raw per-run
+samples.
 
-`ab` and `compare` exit 2 when prompt hashes or greedy tokens differ, including
-between repetitions or processes of one build. That is the
-correctness gate. Timing and memory are flagged only when the median moves by more than `--threshold`
+`ab` and `compare` exit 2 when model-file hashes, prompt hashes or greedy tokens differ,
+including between repetitions or processes of one build. That is the correctness gate.
+Timing and memory are flagged only when the median moves by more than `--threshold`
 (default 10%) and the base and new sample ranges do not overlap. They fail the command
 only with `--fail-on-regression`. On a loaded M1 Max, two separate same-binary `run`s
 reported a disjoint 15.8% short-decode difference. Interleaved same-binary `ab` stayed
