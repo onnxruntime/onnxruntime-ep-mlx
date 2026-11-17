@@ -33,16 +33,11 @@ def memory_info():
 
 
 @pytest.mark.parametrize("eager", [False, True])
-@pytest.mark.parametrize("owned", [None, "0", "1"])
 @pytest.mark.parametrize("count", [1024, 1025])
 def test_cpu_input_ownership_threshold_and_output_lifetime(
-    monkeypatch, eager, owned, count
+    monkeypatch, eager, count
 ):
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "1" if eager else "0")
-    if owned is None:
-        monkeypatch.delenv("ONNXRUNTIME_EP_MLX_OWN_SMALL_INPUTS", raising=False)
-    else:
-        monkeypatch.setenv("ONNXRUNTIME_EP_MLX_OWN_SMALL_INPUTS", owned)
     graph = helper.make_graph(
         [helper.make_node("Add", ["x", "one"], ["y"])],
         "owned_cpu_input",

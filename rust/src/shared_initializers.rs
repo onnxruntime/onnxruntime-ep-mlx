@@ -86,11 +86,6 @@ pub(crate) fn get_view(
     shape: &[i32],
     dtype: mlx::mlx_dtype,
 ) -> Result<Option<Arc<SharedInitializer>>, MlxError> {
-    if std::env::var_os("ONNXRUNTIME_EP_MLX_NO_SHARED_QUANT_VIEWS")
-        .is_some_and(|value| value != "0")
-    {
-        return Ok(None);
-    }
     get_typed(init, shape, dtype)
 }
 
@@ -113,11 +108,7 @@ pub(crate) fn get_derived(
             data.len()
         ));
     }
-    if !enabled()
-        || data.len() < 4096
-        || std::env::var_os("ONNXRUNTIME_EP_MLX_NO_SHARED_QUANT_VIEWS")
-            .is_some_and(|value| value != "0")
-    {
+    if !enabled() || data.len() < 4096 {
         return Ok(None);
     }
     let logical_shape: Vec<i64> = shape.iter().map(|&dim| i64::from(dim)).collect();

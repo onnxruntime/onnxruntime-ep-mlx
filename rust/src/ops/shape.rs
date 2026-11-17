@@ -1017,7 +1017,6 @@ fn transpose_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxErr
         && shape[1] / shape[0] >= 8
         && ctx.size_of(data) >= 1024 * 1024
         && ctx.dtype_of(data) == mlx::mlx_dtype__MLX_FLOAT32
-        && std::env::var("ONNXRUNTIME_EP_MLX_PACK_FROZEN_VIEWS").as_deref() != Ok("0")
         && let Some(origin) = ctx.frozen_key(&n.inputs[0])
     {
         t = ctx.cache_contiguous(format!("__frozen_transpose__{origin}:{shape:?}"), t)?;

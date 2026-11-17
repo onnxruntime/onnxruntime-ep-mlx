@@ -130,11 +130,10 @@ def main():
         parser.error("Unique routes require --selections <= --active-experts")
     if args.dtype != "float32" and args.format == "int8":
         parser.error("The native int8 fused comparison requires --dtype float32")
-    if os.environ.get("ONNXRUNTIME_EP_MLX_TRACE") or any(
-        os.environ.get(key, "0") not in ["", "0"]
-        for key in ["ONNXRUNTIME_EP_MLX_TRACE_FINE", "ONNXRUNTIME_EP_MLX_VERBOSE"]
-    ):
-        parser.error("Unset MLX trace/fine-trace/verbose variables before measuring latency")
+    if os.environ.get("ONNXRUNTIME_EP_MLX_TRACE") or os.environ.get(
+        "ONNXRUNTIME_EP_MLX_VERBOSE", "0"
+    ) not in ("", "0"):
+        parser.error("Unset MLX trace/verbose variables before measuring latency")
     library = args.library.resolve(strict=True)
     for key in ["ONNXRUNTIME_EP_MLX_NO_QDQ_FUSION", "ONNXRUNTIME_EP_MLX_NO_PACKED_FUSION"]:
         os.environ[key] = "1" if args.disable_fusion else "0"

@@ -70,7 +70,6 @@ normal and all-eager convex grouping. If the normal graph has at least 64
 fragments and eager grouping reduces that count by at least fourfold, it
 chooses eager grouping before the layer cuts. FP64, mixed vision/quantized,
 packed-SSM and specialized Q8 Whisper graphs are excluded.
-`ONNXRUNTIME_EP_MLX_NO_PADDED_GQA=1` restores the previous GQA placement.
 
 Shared-buffer `GroupQueryAttention` caches (`past_present_share_buffer`, as
 GenAI uses with `max_length`) attend over only the valid prefix of each

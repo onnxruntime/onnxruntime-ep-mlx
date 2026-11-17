@@ -2967,12 +2967,6 @@ fn group_query_attention_claim(node: &NodeView) -> ClaimResult {
         "seqlens_k must be [batch] or have one batch dimension and singleton dimensions"
     );
     require!(
-        seqlens.is_none_or(|v| v.shape.len() == 1)
-            || !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_PADDED_GQA")
-                .is_some_and(|v| v != "0" && !v.is_empty()),
-        "singleton-padded seqlens_k disabled by ONNXRUNTIME_EP_MLX_NO_PADDED_GQA"
-    );
-    require!(
         node.input_info(6)
             .is_some_and(|v| v.shape.is_empty() || v.shape == [1]),
         "total_sequence_length must be scalar or [1]"

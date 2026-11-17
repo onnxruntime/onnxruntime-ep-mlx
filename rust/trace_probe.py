@@ -1,8 +1,7 @@
-"""Ad-hoc probe: run a MULTI-OP subgraph through the MLX EP to exercise the
-fine-grained per-op tracing (ONNXRUNTIME_EP_MLX_TRACE_FINE) and GPU capture modes.
+"""Ad-hoc multi-op subgraph probe for JSON tracing and GPU capture.
 
-Builds Add -> Sigmoid -> Mul -> Add (4 nodes, one fused subgraph) so the trace
-should show several `gpu.op` spans instead of one opaque `mlx.eval` blob.
+Builds Add -> Sigmoid -> Mul -> Add (4 nodes, one fused subgraph).
+Set ONNXRUNTIME_EP_MLX_TRACE to write a trace; compiled fusion is preserved.
 """
 
 from __future__ import annotations

@@ -16,6 +16,7 @@
 #include <mlx/mlx.h>
 #include <mlx/primitives.h>
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <map>
@@ -175,7 +176,7 @@ using Key = std::tuple<int, int, int, int, int, int, int>;
 std::pair<std::shared_ptr<Wrapped>, std::shared_ptr<Wrapped>> primitives(
     int hkv, int g, int d, uint32_t scale_bits, mx::Dtype t, const mx::Stream& stream) {
   static std::mutex mutex;
-  static std::map<Key, std::pair<std::shared_ptr<Wrapped>, std::shared_ptr<Wrapped>>> cache;
+  static std::map<Key, std::pair<std::weak_ptr<Wrapped>, std::weak_ptr<Wrapped>>> cache;
   static auto partials = mx::fast::metal_kernel(
       "onnxruntime_mlx_decode_attention_partials", {"q", "k", "v", "kn", "vn"},
       {"part", "sums", "maxs"}, kPartials, "", false);
@@ -185,8 +186,15 @@ std::pair<std::shared_ptr<Wrapped>, std::shared_ptr<Wrapped>> primitives(
           static_cast<int>(scale_bits), static_cast<int>(t.val())};
   std::lock_guard<std::mutex> lock(mutex);
   if (auto found = cache.find(key); found != cache.end()) {
-    return found->second;
+    auto partials = found->second.first.lock();
+    auto merge = found->second.second.lock();
+    if (partials && merge) {
+      return {std::move(partials), std::move(merge)};
+    }
   }
+  std::erase_if(cache, [](const auto& entry) {
+    return entry.second.first.expired() && entry.second.second.expired();
+  });
   // Placeholders are never evaluated. They must exceed metal_kernel's constant-buffer size limit
   // so every input is declared in the device address space, as live K/V views require.
   int hq = hkv * g;
@@ -205,7 +213,7 @@ std::pair<std::shared_ptr<Wrapped>, std::shared_ptr<Wrapped>> primitives(
   auto made = std::make_pair(
       std::make_shared<Wrapped>(stream, traced[0].primitive_ptr(), true, kBlocks),
       std::make_shared<Wrapped>(stream, merged[0].primitive_ptr(), false, kBlocks));
-  cache.emplace(key, made);
+  cache.insert_or_assign(key, made);
   return made;
 }
 

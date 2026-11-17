@@ -2167,11 +2167,7 @@ fn matmul_integer_large(
     }
     let constant_weight = node.inputs[1].constant || node.inputs[1].source == Src::Initializer;
     let max_metal_rows = if constant_weight { 16 } else { 4 };
-    if m > max_metal_rows
-        || !metal::is_gpu(ctx)?
-        || std::env::var_os("ONNXRUNTIME_EP_MLX_NO_MATMUL_INTEGER_METAL")
-            .is_some_and(|value| value != "0" && !value.is_empty())
-    {
+    if m > max_metal_rows || !metal::is_gpu(ctx)? {
         return matmul_integer_large_composed(ctx, inputs, modes, [m, k, n]);
     }
     let a = ctx.contiguous(a)?;
@@ -3266,11 +3262,6 @@ fn matmul_integer_claim(node: &NodeView) -> ClaimResult {
         }
     }
     if k > MAX_EXACT_ACCUM {
-        require!(
-            std::env::var_os("ONNXRUNTIME_EP_MLX_NO_LARGE_MATMUL_INTEGER")
-                .is_none_or(|value| value == "0" || value.is_empty()),
-            "large MatMulInteger is disabled by ONNXRUNTIME_EP_MLX_NO_LARGE_MATMUL_INTEGER"
-        );
         for (index, dtype, axis) in [(2, a.dtype, a.shape[0]), (3, b.dtype, b.shape[1])] {
             if node.input_present(index) {
                 let info = node.input_info(index).expect("zero point validated above");
