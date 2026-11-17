@@ -122,7 +122,7 @@ before drawing conclusions. Correctness tests remain automatic and separate.
 
 `decoder_matrix.py` is an opt-in regression check for a local GenAI decoder export (CI has
 no model). Each case runs in a fresh process: greedy batch 1, repetition penalty 1.0, a
-deterministic pydoc prompt, one warmup and three repetitions. MLX sessions set
+deterministic pydoc prompt, three warmups and three repetitions. MLX sessions set
 `session.disable_cpu_ep_fallback`, so a node leaving the EP fails the run.
 
 | case | prompt | generated | KV capacity | prefill chunk |
@@ -144,7 +144,8 @@ compare saved results. Results keep hardware, OS, runtime
 versions, model and plugin hashes, `ONNXRUNTIME_EP_MLX_*` variables, prompt hash, tokens
 and raw per-run samples.
 
-`ab` and `compare` exit 2 when prompt hashes or greedy tokens differ. That is the
+`ab` and `compare` exit 2 when prompt hashes or greedy tokens differ, including
+between repetitions or processes of one build. That is the
 correctness gate. Timing and memory are flagged only when the median moves by more than `--threshold`
 (default 10%) and the base and new sample ranges do not overlap. They fail the command
 only with `--fail-on-regression`. On a loaded M1 Max, two separate same-binary `run`s

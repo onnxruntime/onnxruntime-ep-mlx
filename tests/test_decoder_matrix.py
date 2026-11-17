@@ -2,7 +2,13 @@
 
 import pytest
 
-from bench.decoder_matrix import compare, merge, parse_footprint
+from bench.decoder_matrix import (
+    CorrectnessError,
+    compare,
+    decoder_filename,
+    merge,
+    parse_footprint,
+)
 
 FOOTPRINT = """\
   Dirty      Clean  Reclaimable    Regions    Category
@@ -61,7 +67,7 @@ def test_merging_processes_requires_identical_tokens():
     }
     merge(case, {"tokens": [1, 2], "runs": [{}], "samples": {"ttft_ms": [2.0]}})
     assert case["samples"]["ttft_ms"] == [1.0, 2.0] and len(case["runs"]) == 2
-    with pytest.raises(RuntimeError, match="differ between processes"):
+    with pytest.raises(CorrectnessError, match="differ between processes"):
         merge(case, {"tokens": [1, 3], "runs": [], "samples": {}})
 
 
@@ -71,3 +77,10 @@ def test_missing_or_empty_cases_fail_the_comparison():
     assert failures == 1
     _, failures, _ = compare({"cases": []}, {"cases": []}, 10)
     assert failures == 1
+
+
+def test_decoder_hash_uses_configured_filename(tmp_path):
+    (tmp_path / "genai_config.json").write_text(
+        '{"model": {"decoder": {"filename": "decoder.onnx"}}}'
+    )
+    assert decoder_filename(tmp_path) == "decoder.onnx"

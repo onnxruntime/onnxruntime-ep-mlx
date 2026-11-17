@@ -30,6 +30,19 @@ from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
 
+CORRECTNESS_EXIT = 2
+MIN_WARMUPS = 3
+
+
+class CorrectnessError(RuntimeError):
+    """Prompt or greedy-token mismatch; exits with CORRECTNESS_EXIT, unlike other failures."""
+
+
+def decoder_filename(model: Path) -> str:
+    config = json.loads((model / "genai_config.json").read_text())
+    return config["model"]["decoder"]["filename"]
+
+
 # name: (prompt tokens, generated tokens, KV capacity or None for prompt+generated, prefill chunk)
 CASES = {
     "short": (128, 256, None, None),
@@ -197,7 +210,7 @@ def run_case(args) -> dict:
                 }
             )
     if any(run["tokens"] != runs[0]["tokens"] for run in runs):
-        raise RuntimeError(f"{args.case}: greedy tokens differ between repetitions")
+        raise CorrectnessError(f"{args.case}: greedy tokens differ between repetitions")
     return {
         "case": args.case,
         "context": context,
@@ -245,7 +258,7 @@ def metadata(model: Path, library: Path | None, warmups: int, repetitions: int) 
 
     return {
         "model": str(model),
-        "model_onnx_sha256": sha256(model / "model.onnx"),
+        "decoder_sha256": sha256(model / decoder_filename(model)),
         "provider": "mlx" if library else "cpu",
         "plugin": str(library) if library else None,
         "plugin_sha256": sha256(library) if library else None,
@@ -292,13 +305,17 @@ def run_case_process(args, name: str, library: Path | None, repetitions: int) ->
         ]
         if library:
             command += ["--library", str(library)]
-        subprocess.run(command, check=True)
+        status = subprocess.run(command, check=False).returncode
+        if status == CORRECTNESS_EXIT:
+            raise CorrectnessError(f"{name}: correctness check failed in {library}")
+        if status:
+            raise subprocess.CalledProcessError(status, command)
         return json.loads(output.read_text())
 
 
 def merge(case: dict, more: dict) -> None:
     if more["tokens"] != case["tokens"]:
-        raise RuntimeError(
+        raise CorrectnessError(
             f"{case['case']}: greedy tokens differ between processes of one build"
         )
     case["runs"] += more["runs"]
@@ -440,7 +457,7 @@ def report_comparison(
         )
     print()
     if failures:
-        raise SystemExit(2)
+        raise SystemExit(CORRECTNESS_EXIT)
     if regressions and fail_on_regression:
         raise SystemExit(1)
 
@@ -453,7 +470,7 @@ def main() -> None:
     run, case, ab = (commands.add_parser(name) for name in ("run", "case", "ab"))
     for command in (run, case, ab):
         command.add_argument("--model", type=Path, required=True)
-        command.add_argument("--warmups", type=int, default=1)
+        command.add_argument("--warmups", type=int, default=MIN_WARMUPS)
     for command in (run, case):
         command.add_argument(
             "--library", type=Path, help="MLX EP dylib; omit to measure ORT CPU"
@@ -498,6 +515,10 @@ def main() -> None:
             parser.error(
                 f"unset {name}; tracing and capture distort latency and memory"
             )
+    if args.warmups < MIN_WARMUPS:
+        parser.error(
+            f"--warmups must be at least {MIN_WARMUPS} so compilation is excluded"
+        )
     args.model = args.model.resolve()
     libraries = ("base", "new") if args.command == "ab" else ("library",)
     for name in libraries:
@@ -505,13 +526,17 @@ def main() -> None:
         if library and not library.is_file():
             parser.error(f"--{name} {library} does not exist; build rust/ first")
         setattr(args, name, library.resolve() if library else None)
-    if args.command == "case":
-        args.output.write_text(json.dumps(run_case(args)) + "\n")
-    elif args.command == "run":
-        run_matrix(args)
-    else:
-        base, new = run_ab(args)
-        report_comparison(base, new, args.threshold, args.fail_on_regression)
+    try:
+        if args.command == "case":
+            args.output.write_text(json.dumps(run_case(args)) + "\n")
+        elif args.command == "run":
+            run_matrix(args)
+        else:
+            base, new = run_ab(args)
+            report_comparison(base, new, args.threshold, args.fail_on_regression)
+    except CorrectnessError as error:
+        print(f"decoder_matrix.py: correctness failure: {error}", file=sys.stderr)
+        raise SystemExit(CORRECTNESS_EXIT) from None
 
 
 if __name__ == "__main__":
