@@ -118,6 +118,56 @@ Shared-runner timings are too noisy for reliable regression detection, even when
 both builds use the same runner. Reproduce timing changes locally on an idle machine
 before drawing conclusions. Correctness tests remain automatic and separate.
 
+## Real-model decoder matrix
+
+`decoder_matrix.py` is an opt-in regression check for a local GenAI decoder export (CI has
+no model). Each case runs in a fresh process: greedy batch 1, repetition penalty 1.0, a
+deterministic pydoc prompt, three warmups and three repetitions. MLX sessions set
+`session.disable_cpu_ep_fallback`, so a node leaving the EP fails the run.
+
+| case | prompt | generated | KV capacity | prefill chunk |
+|---|---:|---:|---:|---:|
+| `short` (default) | 128 | 256 | 384 | whole prompt |
+| `4k` (default) | 4096 | 128 | 32768 | 2048 |
+| `8k`, `16k`, `32k` | 8192, 16384, 32000 | 128 | 32768 | 2048 |
+
+```sh
+python bench/decoder_matrix.py ab --model "$MODEL" --base main.dylib --new new.dylib \
+  --output-dir /tmp/decoder-ab
+```
+
+`ab` alternates base and new processes for three rounds per case and pools their samples,
+so slow drift on a shared machine affects both builds. Add `--cases short,4k,8k,16k,32k`
+for long contexts. Use `run --model "$MODEL" [--library X] --output run.json` for a single
+build, omitting `--library` to measure ORT CPU, and `compare --base a.json --new b.json` to
+compare saved results. Results keep hardware, OS, runtime versions, hashes of every model
+file and the plugin, `ONNXRUNTIME_EP_MLX_*` variables, prompt hash, tokens and raw per-run
+samples.
+
+`ab` and `compare` exit 2 when model-file hashes, prompt hashes or greedy tokens differ,
+including between repetitions or processes of one build. That is the correctness gate.
+Timing and memory are flagged only when the median moves by more than `--threshold`
+(default 10%) and the base and new sample ranges do not overlap. They fail the command
+only with `--fail-on-regression`. On a loaded M1 Max, two separate same-binary `run`s
+reported a disjoint 15.8% short-decode difference. Interleaved same-binary `ab` stayed
+within 2.6% on every metric. Prefer `ab`, and do not lower the threshold below the drift
+you observe.
+
+Memory metrics answer different questions:
+
+- `phys_footprint` / `max_phys_footprint`: dirty and compressed process memory, which is
+  what macOS memory pressure charges.
+- `resident` (RSS): pages mapped in the CPU page tables, including clean file-backed pages.
+- `mlx_active` / `mlx_peak`: MLX allocator bytes, including no-copy Metal buffers over
+  mapped external weights.
+- `footprint` rows: dirty and clean bytes of the `mapped file` and `TOTAL` categories.
+
+External-data weights are mapped from the model file and imported into Metal without
+copying. The GPU reads them from the system file cache, so they count in `mlx_active` but
+appear in neither `phys_footprint` nor RSS. For stock Qwen2.5-1.5B INT4, `vmmap` shows a
+1.2 GB mapped file with about 2 MB resident in the process. Add these metrics together
+only after accounting for that overlap.
+
 ## Static-weight decode consumers
 
 `fp8_block_products.py` compares `MatMulBlockQuantizedFp8Weight`, equivalent
