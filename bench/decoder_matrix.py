@@ -254,8 +254,8 @@ def metadata(model: Path, library: Path | None, warmups: int, repetitions: int) 
     return {
         "model": str(model),
         "model_files_sha256": {
-            path.name: sha256(path)
-            for path in sorted(model.iterdir())
+            str(path.relative_to(model)): sha256(path)
+            for path in sorted(model.rglob("*"))
             if path.is_file()
         },
         "provider": "mlx" if library else "cpu",
