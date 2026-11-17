@@ -27,7 +27,20 @@ def test_native_primitive_cache_uses_weak_ownership(tmp_path, name):
           if (observed.expired()) return 2;
           second.reset();
           if (!observed.expired()) return 3;
-          return make() ? 0 : 4;
+          {
+            auto graph_primitive = make();
+            observed = graph_primitive;
+            mx::array out({1, 16}, mx::float32, graph_primitive,
+                          {mx::ones({1, 256}, mx::float32, stream),
+                           mx::zeros({16, 32}, mx::uint32, stream),
+                           mx::ones({16, 2}, mx::float32, stream),
+                           mx::ones({16, 2}, mx::float32, stream)});
+            graph_primitive.reset();
+            if (observed.expired()) return 4;
+            mx::eval(out);
+            if (!mx::all(mx::equal(out, mx::array(256.0f))).item<bool>()) return 5;
+          }
+          return observed.expired() ? 0 : 6;
         """
     else:
         check = """
@@ -42,8 +55,35 @@ def test_native_primitive_cache_uses_weak_ownership(tmp_path, name):
           if (partials.expired() || merge.expired()) return 2;
           second = {};
           if (!partials.expired() || !merge.expired()) return 3;
-          auto fresh = make();
-          return fresh.first && fresh.second ? 0 : 4;
+          for (bool retain_partials : {false, true}) {
+            auto split = make();
+            auto keep = retain_partials ? split.first : split.second;
+            std::weak_ptr<Wrapped> observed = keep;
+            split = {};
+            auto replay = make();
+            keep.reset();
+            replay = {};
+            if (!observed.expired()) return 4;
+          }
+          {
+            auto graph_primitives = make();
+            partials = graph_primitives.first;
+            merge = graph_primitives.second;
+            auto q = mx::ones({1, 1, 1, 32}, mx::float32, stream);
+            auto past = mx::ones({1, 1, 2, 32}, mx::float32, stream);
+            auto parts = mx::array::make_arrays(
+                {{1, 1, 128, 32}, {1, 1, 128}, {1, 1, 128}},
+                {mx::float32, mx::float32, mx::float32},
+                graph_primitives.first, {q, past, past, q, q});
+            mx::array out({1, 1, 1, 32}, mx::float32, graph_primitives.second,
+                          {parts[0], parts[1], parts[2]});
+            graph_primitives = {};
+            parts.clear();
+            if (partials.expired() || merge.expired()) return 5;
+            mx::eval(out);
+            if (!mx::all(mx::equal(out, mx::array(1.0f))).item<bool>()) return 6;
+          }
+          return partials.expired() && merge.expired() ? 0 : 7;
         """
     source = tmp_path / "lifetime.cpp"
     source.write_text(
