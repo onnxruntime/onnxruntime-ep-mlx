@@ -1,8 +1,8 @@
 # MLX EP tests
 
 The EP is MLX-native and written in Rust (`rust/`): an ONNX fused decoder subgraph is translated to
-an MLX graph, with MLX as the sole compute path. The suites are **Python** (pytest); there is no
-longer any C++/CTest build.
+an MLX graph. The suites are **Python** (pytest) and Rust unit tests; Cargo also builds the
+EP-local C++20 MLX primitives, without a separate CMake/CTest test target.
 
 Build the EP and configure its dependencies first (see [building](../docs/BUILDING.md)).
 Run these commands from the repository root:

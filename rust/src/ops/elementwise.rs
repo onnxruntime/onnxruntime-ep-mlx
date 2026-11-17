@@ -82,7 +82,6 @@ fn cast_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let r = if !ctx.is_capturing()
         && float_storage(ctx.dtype_of(x))
         && float_storage(target)
-        && std::env::var("ONNXRUNTIME_EP_MLX_PACK_FROZEN_VIEWS").as_deref() != Ok("0")
         && ctx.size_of(x) >= 16384
         && let Some(origin) = ctx.frozen_key(&n.inputs[0])
     {

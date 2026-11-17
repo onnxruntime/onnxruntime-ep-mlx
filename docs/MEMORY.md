@@ -76,9 +76,8 @@ own handle and a strong backing-storage owner; initializer names are not
 identities, and overridable inputs remain live. GPU outputs may retain this
 storage after their originating session closes.
 
-Set `ONNXRUNTIME_EP_MLX_NO_SHARED_QUANT_VIEWS=1` to disable only quantized-view
-sharing, or `ONNXRUNTIME_EP_MLX_NO_SHARED_INITIALIZERS=1` to disable all
-initializer interning. These controls do not change quantization arithmetic.
+Set `ONNXRUNTIME_EP_MLX_NO_SHARED_INITIALIZERS=1` to disable initializer
+interning, including quantized views. This does not change quantization arithmetic.
 Derived biases preserve the existing CPU FP16/BF16/FP32 rounding and are interned
 by their resulting bytes, dtype, and shape; runtime scales are never interned.
 A Qwen 27B target/draft diagnostic reduced reported MLX active allocations by
@@ -108,15 +107,14 @@ and KV; MLX active memory is unchanged.
 
 ## Runtime input ownership
 
-CPU runtime inputs of at most 4096 bytes are copied into owned MLX arrays by
-default. This removes their borrowed-buffer synchronization requirement when
+CPU runtime inputs of at most 4096 bytes are copied into owned MLX arrays.
+This removes their borrowed-buffer synchronization requirement when
 all boundary outputs are GPU-owned. Public GPU inputs retain their zero-copy
 wrapping. Larger CPU inputs still use borrowed wrapping and synchronous
 evaluation; CPU outputs and side-effecting input writebacks also retain their
 synchronous boundary.
 
-Set `ONNXRUNTIME_EP_MLX_OWN_SMALL_INPUTS=0` to restore borrowed wrapping for
-small CPU inputs. The byte limit applies to actual tensor storage, including
+The byte limit applies to actual tensor storage, including
 packed-input storage, rather than just the element count.
 
 ## Paged-prefill workspace

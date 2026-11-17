@@ -994,8 +994,6 @@ back to sequential chunks. The constant-weight Metal path caches an additional
 transposed weight.
 Isolated matmuls may be slower than CPU even when keeping a decoder on MLX is
 faster.
-`ONNXRUNTIME_EP_MLX_NO_LARGE_MATMUL_INTEGER=1` disables the new K >256 claims;
-`ONNXRUNTIME_EP_MLX_NO_MATMUL_INTEGER_METAL=1` selects the composed path.
 
 ### 3.2 Attention and KV cache
 
@@ -1015,8 +1013,6 @@ still covers the whole prefix; otherwise it runs eagerly, so
 live sequence lengths and windows stay exact. Full-head, non-interleaved
 `RotaryEmbedding` with position IDs (directly or through a boundary reshape)
 joins the same closure.
-Set `ONNXRUNTIME_EP_MLX_NO_PADDED_GQA=1` to leave padded forms to ORT's other
-providers.
 
 The translator maps it to:
 

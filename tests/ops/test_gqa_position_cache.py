@@ -250,16 +250,6 @@ def test_gqa_singleton_padded_seqlens_declines_invalid_static_shape(shape):
         _strict_session(_seqlens_shape(model, shape))
 
 
-def test_gqa_singleton_padded_seqlens_opt_out(monkeypatch):
-    model, feeds = _case(batch=1, seq=1, rotary=False, positions=False, bias=False)
-    model = _seqlens_shape(model, (1, 1))
-    feeds["lengths"] = feeds["lengths"].reshape(1, 1)
-    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_PADDED_GQA", "1")
-    m.assert_op_declined(model, feeds, "GroupQueryAttention")
-    actual, expected = m.run_mlx(model, feeds), m.run_cpu(model, feeds)
-    _check(actual, expected, np.float32)
-
-
 def _fragmented_padded_gqa_model(*, extra_eager=False):
     info = onnx.helper.make_tensor_value_info
     inputs = [
@@ -357,7 +347,7 @@ def test_fragmented_padded_gqa_partitioning(tmp_path, extra_eager):
          "-q", "-p", "no:cacheprovider"],
         check=False, timeout=120, capture_output=True, text=True,
         env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace),
-             "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0", "ONNXRUNTIME_EP_MLX_NO_PADDED_GQA": "0",
+             "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0",
              "MLX_PADDED_GQA_CHILD": "1", "MLX_PADDED_GQA_EXTRA": str(int(extra_eager))},
     )
     assert result.returncode == 0, result.stdout + result.stderr

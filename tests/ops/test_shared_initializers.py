@@ -223,9 +223,9 @@ def test_quantized_view_sharing_control_and_session_lifetime(
 ):
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "0" if compiled else "1")
     if sharing:
-        monkeypatch.delenv("ONNXRUNTIME_EP_MLX_NO_SHARED_QUANT_VIEWS", raising=False)
+        monkeypatch.delenv("ONNXRUNTIME_EP_MLX_NO_SHARED_INITIALIZERS", raising=False)
     else:
-        monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_SHARED_QUANT_VIEWS", "1")
+        monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_SHARED_INITIALIZERS", "1")
     before = active_bytes()
     first, packed, scales = quantized_session(prefix="target", dtype=dtype)
     feed_dtype = np.float32 if dtype is ml_dtypes.bfloat16 else dtype
@@ -250,7 +250,7 @@ def test_quantized_view_sharing_control_and_session_lifetime(
 @pytest.mark.parametrize("compiled", [False, True])
 def test_quantized_shared_views_keep_overridable_scales_live(monkeypatch, compiled):
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "0" if compiled else "1")
-    monkeypatch.delenv("ONNXRUNTIME_EP_MLX_NO_SHARED_QUANT_VIEWS", raising=False)
+    monkeypatch.delenv("ONNXRUNTIME_EP_MLX_NO_SHARED_INITIALIZERS", raising=False)
     executor, _, scales = quantized_session(prefix="live", overridable=True)
     for multiplier in (1, 2, 3):
         current = scales * multiplier

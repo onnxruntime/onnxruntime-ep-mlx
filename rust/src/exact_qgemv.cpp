@@ -14,6 +14,7 @@
 #include <mlx/mlx.h>
 #include <mlx/primitives.h>
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -91,15 +92,18 @@ using Key = std::tuple<int, int, int, int, int, int, int, int>;
 std::shared_ptr<ExactQGemv> primitive(int k, int n, int bits, int group, mx::Dtype t, mx::Dtype p,
                                       const mx::Stream& stream) {
   static std::mutex mutex;
-  static std::map<Key, std::shared_ptr<ExactQGemv>> cache;
+  static std::map<Key, std::weak_ptr<ExactQGemv>> cache;
   static auto kernel = mx::fast::metal_kernel("onnxruntime_mlx_exact_qgemv",
                                               {"x", "w", "scales", "biases"}, {"y"}, kSource);
   Key key{stream.index, static_cast<int>(stream.device.type), k, n, bits, group,
           static_cast<int>(t.val()), static_cast<int>(p.val())};
   std::lock_guard<std::mutex> lock(mutex);
   if (auto found = cache.find(key); found != cache.end()) {
-    return found->second;
+    if (auto live = found->second.lock()) {
+      return live;
+    }
   }
+  std::erase_if(cache, [](const auto& entry) { return entry.second.expired(); });
   // Placeholder inputs are never evaluated; they only let metal_kernel build the CustomKernel.
   auto params = mx::zeros({n, k / group}, p, stream);
   auto traced = kernel({mx::zeros({1, k}, t, stream), mx::zeros({n, k * bits / 32}, mx::uint32, stream),
@@ -108,7 +112,7 @@ std::shared_ptr<ExactQGemv> primitive(int k, int n, int bits, int group, mx::Dty
                        {{"T", t}, {"P", p}, {"K", k}, {"N", n}, {"BITS", bits}, {"GROUP", group}},
                        std::nullopt, false, stream);
   auto made = std::make_shared<ExactQGemv>(stream, traced[0].primitive_ptr(), n);
-  cache.emplace(key, made);
+  cache.insert_or_assign(key, made);
   return made;
 }
 

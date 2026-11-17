@@ -870,7 +870,6 @@ pub struct TranslationContext<'a> {
     /// Fused-handler intermediates shared only within this graph translation.
     temporary_arrays: HashMap<String, mlxsys::mlx_array>,
     shape_stream: Option<mlx::Stream>,
-    cpu_shape_ops: bool,
     /// Immutable Cast/Transpose/Identity provenance; runtime data never enters this map.
     frozen_views: HashMap<String, String>,
     /// Path a handler declared for the CURRENT node (fast vs composed); the dispatcher
@@ -949,8 +948,6 @@ impl<'a> TranslationContext<'a> {
             astype_cache: HashMap::new(),
             temporary_arrays: HashMap::new(),
             shape_stream: None,
-            cpu_shape_ops: std::env::var_os("ONNXRUNTIME_EP_MLX_GPU_SHAPE_OPS")
-                .is_none_or(|v| v != "1"),
             frozen_views: HashMap::new(),
             path_mark: None,
             trace_enabled: crate::trace::tracer().is_enabled(),
@@ -986,10 +983,7 @@ impl<'a> TranslationContext<'a> {
     }
 
     fn host_shape_ops_enabled(&self) -> bool {
-        !self.in_compiled_trace
-            && !self.in_general_trace
-            && !self.rope_dynamic
-            && self.cpu_shape_ops
+        !self.in_compiled_trace && !self.in_general_trace && !self.rope_dynamic
     }
 
     pub(crate) fn translate_shape_aware(
@@ -1142,10 +1136,7 @@ impl<'a> TranslationContext<'a> {
                     .and_then(|dtype| dtype.checked_storage_bytes(count))
             })
             .is_some_and(|bytes| bytes <= 4096);
-        if small
-            && std::env::var_os("ONNXRUNTIME_EP_MLX_OWN_SMALL_INPUTS")
-                .is_none_or(|value| value != "0" && !value.is_empty())
-        {
+        if small {
             Array::from_data(data, shape, mlx_dtype_from_onnx(dtype))
         } else {
             self.borrowed_runtime_inputs = true;

@@ -569,9 +569,8 @@ def test_matmul_integer_large_full_range(rows, constant, k):
     assert actual[0, 1] == -k * 65025
 
 
-@pytest.mark.parametrize("rows", [1, 7])
-def test_matmul_integer_large_portable_fallback(monkeypatch, rows):
-    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_MATMUL_INTEGER_METAL", "1")
+@pytest.mark.parametrize("rows", [5, 7])
+def test_matmul_integer_large_portable_fallback(rows):
     rng = np.random.default_rng(rows)
     k, columns = 515, 7
     model = _large_matmul_integer_model(k, np.int8, np.uint8, "axis", "axis")

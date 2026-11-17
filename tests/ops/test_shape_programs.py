@@ -6,14 +6,9 @@ import onnxruntime as ort
 import pytest
 
 
-@pytest.mark.parametrize("gpu_shapes", [False, True])
 @pytest.mark.parametrize("eager", [False, True])
-def test_dynamic_broadcast_axes_and_live_nonzero(gpu_shapes, eager, monkeypatch):
+def test_dynamic_broadcast_axes_and_live_nonzero(eager, monkeypatch):
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "1" if eager else "0")
-    if gpu_shapes:
-        monkeypatch.setenv("ONNXRUNTIME_EP_MLX_GPU_SHAPE_OPS", "1")
-    else:
-        monkeypatch.delenv("ONNXRUNTIME_EP_MLX_GPU_SHAPE_OPS", raising=False)
     target = ir.val("target", dtype=ir.DataType.FLOAT, shape=["target_batch", 3])
     gradient = ir.val("gradient", dtype=ir.DataType.FLOAT, shape=["gradient_batch", 3])
     tape = ir.tape.Tape()

@@ -58,6 +58,7 @@ Use `session.get_inputs()` to inspect the required input names, shapes, and type
 | For | Guide |
 |---|---|
 | Runtime compatibility, native bindings, decoder tuning | [Integration](docs/INTEGRATION.md) |
+| Release changes and removed experimental controls | [Release notes](docs/RELEASE_NOTES.md) |
 | Fused gated-delta pullbacks and decoder measurement | [Gated-delta scans](docs/GATED_DELTA_REVERSE.md) |
 | Setting allocator cache budgets | [Memory](docs/MEMORY.md) |
 | Building the plugin or Python wheel | [Build from source](docs/BUILDING.md) |

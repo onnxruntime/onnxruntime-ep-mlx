@@ -76,10 +76,9 @@ def main():
         parser.error("dimensions, block size and iterations must be positive")
     if args.warmup < 1:
         parser.error("warmup must be positive")
-    if os.environ.get("ONNXRUNTIME_EP_MLX_TRACE") or any(
-        os.environ.get(key, "0") not in ("", "0")
-        for key in ["ONNXRUNTIME_EP_MLX_TRACE_FINE", "ONNXRUNTIME_EP_MLX_VERBOSE"]
-    ):
+    if os.environ.get("ONNXRUNTIME_EP_MLX_TRACE") or os.environ.get(
+        "ONNXRUNTIME_EP_MLX_VERBOSE", "0"
+    ) not in ("", "0"):
         parser.error("unset MLX tracing and verbose output before timing")
     library = args.library.resolve()
     ort.register_execution_provider_library("MLXExecutionProvider", str(library))

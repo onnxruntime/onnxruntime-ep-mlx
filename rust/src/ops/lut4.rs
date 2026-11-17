@@ -756,9 +756,7 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         };
         ctx.mark_composed("frozen lookup4 decode + CPU matmul");
         ctx.binary(mlx::mlx_matmul, x, weight)?
-    } else if pattern.rounding != 0
-        || (m >= 128 && std::env::var("ONNXRUNTIME_EP_MLX_LUT4_GEMM").as_deref() != Ok("0"))
-    {
+    } else if pattern.rounding != 0 || m >= 128 {
         decoded_gemm(ctx, pattern, x)?
     } else {
         let x = ctx.contiguous(x)?;

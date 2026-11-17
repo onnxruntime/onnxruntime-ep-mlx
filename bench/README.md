@@ -674,8 +674,8 @@ prefill and decode independently; different QMM/QMV paths can change rounding.
 keeps CPU runtime inputs of at most 4096 bytes in owned MLX arrays, allowing
 GPU-only boundaries to use their existing asynchronous evaluation path.
 Large borrowed CPU inputs, CPU outputs, and input writebacks remain synchronous.
-The owned path is default; `ONNXRUNTIME_EP_MLX_OWN_SMALL_INPUTS=0` restores
-borrowed wrapping for small inputs.
+Small inputs now always use the owned path; borrowed wrapping remains for
+inputs above the threshold.
 
 On M1 Max 32 GiB, the same-binary 16K/256 qualification used three warmups and
 three measured requests per arm. Aggregate K1 MTP decode rose from 11.483 to
