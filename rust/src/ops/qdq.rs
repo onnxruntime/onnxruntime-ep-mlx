@@ -1220,6 +1220,7 @@ mod tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
         let values: Vec<i32> = (-8..7).collect();
         for dtype in [
@@ -1269,6 +1270,7 @@ mod tests {
                             std::ptr::null(),
                             std::ptr::null_mut(),
                             stream.as_raw(),
+                            &crate::resources::OperationResources::UNMANAGED,
                         );
                         let (m, n, groups, selections) = (3, 5, if grouped { 3 } else { 1 }, 1);
                         let signed = |dtype| dtype == types[0] || dtype == types[2];
@@ -1389,6 +1391,7 @@ mod tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
         let x = [1.0f32, 2.0f32.powi(-24)];
         let indices = [2i32, 0];
@@ -1636,6 +1639,7 @@ mod tests {
                             std::ptr::null(),
                             std::ptr::null_mut(),
                             stream.as_raw(),
+                            &crate::resources::OperationResources::UNMANAGED,
                         );
                         let (m, n, groups, selections) = (
                             2,
@@ -1800,6 +1804,7 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             let mut a = dq("a");
             a.ints.insert("axis".into(), 0);
@@ -1928,6 +1933,7 @@ mod tests {
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     stream.as_raw(),
+                    &crate::resources::OperationResources::UNMANAGED,
                 );
                 let mut a = dq("a");
                 let mut w = dq("w");

@@ -614,6 +614,13 @@ impl MlxTracer {
         }
     }
 
+    /// Record a successful first import of certified immutable bytes, never a cache hit.
+    #[cfg(nxrt_resources)]
+    pub(crate) fn record_immutable_import(&self, bytes: u64) {
+        if self.is_enabled() {
+            self.push_counter("mlx.immutable_import_bytes", "bytes", bytes as f64);
+        }
+    }
     /// **Memory view** — record how compiled decode read one shared-buffer K/V prefix:
     /// `Some(created)` through a persistent whole-buffer wrap (`created` when this call wrapped
     /// it), `None` through a per-token prefix wrap. Emits an `ep.kv_wrap` instant (JSON only).

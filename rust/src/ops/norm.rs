@@ -1689,6 +1689,7 @@ mod schema_contract_tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             bind_float(&mut ctx, "x", &[2], &[10000., 10002.]);
             let mut mvn = node("MeanVarianceNormalization", &["x"], 29);

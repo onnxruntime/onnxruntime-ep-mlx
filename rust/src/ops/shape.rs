@@ -4805,6 +4805,7 @@ mod schema_contract_tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             for int32 in [false, true] {
                 bind_float(&mut ctx, "x", &[2, 2], &[1., 2., 3., 4.]);
@@ -4869,6 +4870,7 @@ mod schema_contract_tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
         for signed in [false, true] {
             let (dtype, values, updates, expected) = if signed {
@@ -4911,6 +4913,7 @@ mod schema_contract_tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
         let large = 2f64.powi(40);
         for (name, values) in [("x", [large, -1.]), ("updates", [large + 0.125, -2.])] {

@@ -952,7 +952,7 @@ fn gqa_rope_matmul(
     half: i32,
 ) -> Result<mlx::mlx_array, MlxError> {
     let dt = ctx.dtype_of(x);
-    let m = ctx.rotate_half_matrix(hd, half);
+    let m = ctx.rotate_half_matrix(hd, half)?;
     let m = ctx.astype(m, dt)?;
     let cos_c = ctx.astype(cos_full, dt)?;
     let sin_c = ctx.astype(sin_full, dt)?;
@@ -2604,10 +2604,13 @@ fn mrotary_embedding_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<()
             Some(array) => array,
             None => {
                 let values: Vec<i32> = (0..half).collect();
-                ctx.cache_put(
-                    key,
-                    Array::from_data(values.as_ptr().cast(), &[half], mlx::mlx_dtype__MLX_INT32),
-                )
+                ctx.build_cached(key, crate::resources::Class::Session, |_| {
+                    Ok(Array::from_data(
+                        values.as_ptr().cast(),
+                        &[half],
+                        mlx::mlx_dtype__MLX_INT32,
+                    ))
+                })?
             }
         };
         let key = format!("{}#mrope_streams", n.outputs[0].name);
@@ -2615,10 +2618,13 @@ fn mrotary_embedding_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<()
             Some(array) => array,
             None => {
                 let values: Vec<i32> = assignment.iter().map(|&stream| stream as i32).collect();
-                ctx.cache_put(
-                    key,
-                    Array::from_data(values.as_ptr().cast(), &[half], mlx::mlx_dtype__MLX_INT32),
-                )
+                ctx.build_cached(key, crate::resources::Class::Session, |_| {
+                    Ok(Array::from_data(
+                        values.as_ptr().cast(),
+                        &[half],
+                        mlx::mlx_dtype__MLX_INT32,
+                    ))
+                })?
             }
         };
         let pos = ctx.astype(pos, mlx::mlx_dtype__MLX_INT32)?;

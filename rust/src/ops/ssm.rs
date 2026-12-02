@@ -1296,7 +1296,7 @@ fn linear_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         }
         if (257..=512).contains(&d_k) {
             // Unused common preparation is not an evaluation root, but its arena handles can
-            // remain in compiled trace_transient until plan teardown. Keep that ownership cost.
+            // are retained by owning graph outputs and the MLX specialization tape.
             if let Some((output, present)) =
                 linear_attention_scan_wide(ctx, n, initial_state, scale)?
             {
@@ -1958,6 +1958,7 @@ mod tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
         let state = ctx
             .zeros(&[1, 1, 3, 2], mlx::mlx_dtype__MLX_FLOAT32)
@@ -1987,6 +1988,7 @@ mod tests {
                         std::ptr::null(),
                         std::ptr::null_mut(),
                         stream.as_raw(),
+                        &crate::resources::OperationResources::UNMANAGED,
                     );
                     let mut node = NodeDesc::new(
                         "LinearAttention".into(),
@@ -2126,6 +2128,7 @@ mod schema_contract_tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             bind_float(&mut ctx, "x", &[1, 1, 3], &[1., 2., 3.]);
             bind_float(&mut ctx, "w", &[1, 1, 2], &[1., 10.]);

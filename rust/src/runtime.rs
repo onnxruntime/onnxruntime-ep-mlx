@@ -186,6 +186,26 @@ unsafe fn compute_impl(
     kctx: *mut ort::OrtKernelContext,
 ) -> *mut ort::OrtStatus {
     unsafe {
+        let api = (*(state as *const SubgraphComputeInfo)).ort_api;
+        let resources = match crate::resources::OperationResources::from_context(api, kctx) {
+            Ok(resources) => resources,
+            Err(error) => return ep_fail_status(&*api, error),
+        };
+        match resources.with_scope(crate::resources::Class::Step, || {
+            Ok(compute_body(state, kctx, &resources))
+        }) {
+            Ok(status) => status,
+            Err(error) => ep_fail_status(&*api, error),
+        }
+    }
+}
+
+unsafe fn compute_body(
+    state: *mut c_void,
+    kctx: *mut ort::OrtKernelContext,
+    resources: &crate::resources::OperationResources,
+) -> *mut ort::OrtStatus {
+    unsafe {
         let info = &*(state as *const SubgraphComputeInfo);
         let api = &*info.ort_api;
         let _run = match info.run_gate.enter() {
@@ -239,6 +259,7 @@ unsafe fn compute_impl(
                 info.ort_api,
                 kctx,
                 stream,
+                resources,
             ) {
                 Ok(true) => {
                     tr.record_compute_path(
@@ -261,6 +282,7 @@ unsafe fn compute_impl(
                 info.ort_api,
                 kctx,
                 stream,
+                resources,
             ) {
                 Ok(true) => {
                     let key = seq_len
@@ -286,6 +308,7 @@ unsafe fn compute_impl(
                 info.ort_api,
                 kctx,
                 stream,
+                resources,
             ) {
                 Ok(true) => {
                     let key = if tr.active() {
@@ -314,7 +337,7 @@ unsafe fn compute_impl(
             }
         }
 
-        let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream);
+        let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream, resources);
         match context.execute() {
             Ok(()) => {
                 tr.record_compute_path(
