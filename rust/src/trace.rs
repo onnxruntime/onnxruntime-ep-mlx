@@ -621,6 +621,22 @@ impl MlxTracer {
             self.push_counter("mlx.immutable_import_bytes", "bytes", bytes as f64);
         }
     }
+    /// Registered mutable backing only. Cache hits never issue a retain or quota request.
+    pub(crate) fn record_input_wrap(&self, index: usize, persistent: Option<bool>) {
+        if !self.is_enabled() {
+            return;
+        }
+        let mode = match persistent {
+            Some(true) => "created",
+            Some(false) => "reused",
+            None => "scoped",
+        };
+        self.ctx.instant(
+            "mlx.input_wrap".to_string(),
+            "ep.input_wrap",
+            Some(Args::new().with("input", index as u64).with("mode", mode)),
+        );
+    }
     /// **Memory view** — record how compiled decode read one shared-buffer K/V prefix:
     /// `Some(created)` through a persistent whole-buffer wrap (`created` when this call wrapped
     /// it), `None` through a per-token prefix wrap. Emits an `ep.kv_wrap` instant (JSON only).

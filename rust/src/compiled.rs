@@ -1011,7 +1011,7 @@ const KV_PAGE: usize = 16384;
 /// `[B,kv,cap,hd]` KV buffer. A GPU kernel that binds a no-copy wrap maps the whole buffer, so
 /// importing the full fixed-capacity cache costs O(capacity) per token even when attention reads
 /// only the prefix. Each slab wrap is rounded up to whole Metal pages within its slab. A buffer that
-/// stays in place reuses a persistent whole-buffer wrap instead (see [`crate::kv_wrap`]).
+/// stays in place reuses a persistent whole-buffer wrap instead (see [`crate::input_wrap`]).
 fn kv_prefix_input(
     data: *const std::os::raw::c_void,
     shape: &[i32],
@@ -1433,7 +1433,7 @@ pub fn try_compiled(
             // shared-buffer mode this is the per-token past K/V full [B,kv,cap,hd] buffer whose
             // memcpy dominated decode. (ORT KV buffers are 16 KB page-aligned, so Metal takes the
             // true no-copy path; small unaligned inputs fall back to MLX's internal copy.)
-            if let Some(imported) = resources.try_import_input(
+            if let Some(imported) = resources.try_import_immutable_input(
                 di.ctx_index,
                 &ishape,
                 mlx_dtype_from_onnx(dtype),
@@ -1442,9 +1442,35 @@ pub fn try_compiled(
                 input.append(imported);
                 continue;
             }
+            // Mutable owner retention grants lifetime, not permission to return
+            // before GPU reads complete. This flag covers both cold and warm wraps.
             borrowed_inputs = true;
+            let narrow_input = unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index);
+            let wrap = if resources.has_input_backing_api() {
+                unsafe { &mut *plan_ptr }.input_wraps.registered(
+                    di.ctx_index,
+                    data,
+                    &ishape,
+                    mlx_dtype_from_onnx(dtype),
+                    resources,
+                )?
+            } else if narrow_past.is_some() && narrow_input {
+                // Only the existing stock-ORT shared-K/V path uses VM pinning.
+                unsafe { &mut *plan_ptr }.input_wraps.unmanaged_kv(
+                    di.ctx_index,
+                    data,
+                    &ishape,
+                    mlx_dtype_from_onnx(dtype),
+                )
+            } else {
+                None
+            };
+            if resources.has_input_backing_api() {
+                crate::trace::tracer()
+                    .record_input_wrap(di.ctx_index, wrap.as_ref().map(|&(_, created)| created));
+            }
             if let Some(vp) = narrow_past
-                && unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index)
+                && narrow_input
             {
                 // A shared buffer always has capacity beyond the valid past; equality is a growing
                 // cache, whose present must not be returned as new rows only.
@@ -1458,14 +1484,6 @@ pub fn try_compiled(
                         * ishape[3] as usize
                         * unsafe { mlxsys::mlx_dtype_size(mlx_dtype_from_onnx(dtype)) },
                 );
-                let plan = unsafe { &mut *plan_ptr };
-                let wrap = plan.kv_wraps.get(
-                    di.ctx_index,
-                    data,
-                    &ishape,
-                    mlx_dtype_from_onnx(dtype),
-                    resources,
-                )?;
                 crate::trace::tracer().record_kv_wrap(wrap.as_ref().map(|&(_, created)| created));
                 let view = match wrap {
                     Some((full, _)) => mk_slice(
@@ -1480,7 +1498,11 @@ pub fn try_compiled(
                 arena.push(view);
                 continue;
             }
-            if ishape.len() == 4 && unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index) {
+            if let Some((array, _)) = wrap {
+                input.append(array.as_raw());
+                continue;
+            }
+            if ishape.len() == 4 && narrow_input {
                 kv_row_bytes = kv_row_bytes.max(
                     ishape[0] as usize
                         * ishape[1] as usize

@@ -302,7 +302,7 @@ impl OperationResources {
     }
     /// Import only an input certified by the host's actual original source.
     /// Unsupported page ranges keep the existing scoped-copy path.
-    pub(crate) fn try_import_input(
+    pub(crate) fn try_import_immutable_input(
         &self,
         index: usize,
         shape: &[i32],

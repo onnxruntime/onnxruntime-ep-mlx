@@ -407,7 +407,8 @@ it cannot silently become unmanaged. Stock ORT, which has no nxrt namespace,
 retains its existing unmanaged execution path. Compute only checks the current
 optional envelope and borrows its already negotiated tables.
 
-Persistent mutable input wrapping uses `nxrt.input_backing`, independently of
+The generic `InputWraps` cache serves registered mutable inputs in compiled and
+eager execution. Persistent mutable input wrapping uses `nxrt.input_backing`, independently of
 immutable weight-source certification and workspace funding. The cache matches
 its exact pointer/range/shape/dtype and asks the host to compare the complete
 original allocation identity. Queries and hits do not retain an owner or request
@@ -422,3 +423,10 @@ writes. The existing synchronous borrowed-input completion barrier remains
 required. Native allocation-release contexts must not own the compiled plan
 whose cache retains those allocations. Shared immutable initializer namespaces
 remain tied to actual host API instance and financing scope.
+
+Unsupported native wrapping is memoized against that same original owner and
+exact descriptor. This metadata entry still retains and charges the original
+allocation until invalidation or Plan drop; it never fabricates quota. Repeated
+unsupported hits do not retain/import again. Registered subviews can start inside
+a page: the native bridge rounds only within the owner's certified full extent.
+The mutable-input completion flag remains set on every successful cached wrap.

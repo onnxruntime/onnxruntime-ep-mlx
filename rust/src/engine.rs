@@ -495,7 +495,7 @@ pub struct Plan {
     /// Size bucket of the last valid-prefix decode transients (see `compiled::apply`).
     pub narrow_kv_bucket: usize,
     /// Persistent whole-buffer wraps of the `narrow_kv_inputs` reused across decode tokens.
-    pub kv_wraps: crate::kv_wrap::KvWraps,
+    pub input_wraps: crate::input_wrap::InputWraps,
     /// Compiled-decode fast-path state (shapeless + decode features; see [`CompiledConfig::decode`]).
     pub compiled: CompiledSubgraph,
     /// Compiled-prefill fast-path state (shape-keyed + decode features; see [`CompiledConfig::prefill`]).
@@ -731,7 +731,7 @@ impl Plan {
             narrow_shared_kv: !narrow_kv_inputs.is_empty(),
             narrow_kv_inputs,
             narrow_kv_bucket: 0,
-            kv_wraps: Default::default(),
+            input_wraps: Default::default(),
             compiled: CompiledSubgraph::new(CompiledConfig::decode()),
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
@@ -1557,7 +1557,7 @@ impl<'a> TranslationContext<'a> {
                     .iter()
                     .map(|&d| dim_i32(d))
                     .collect::<Result<_, _>>()?;
-                if let Some(imported) = self.resources.try_import_input(
+                if let Some(imported) = self.resources.try_import_immutable_input(
                     r.ctx_index,
                     &ishape,
                     mlx_dtype_from_onnx(dtype),
@@ -1573,6 +1573,25 @@ impl<'a> TranslationContext<'a> {
                         Ok(Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype)))
                     })
                 } else {
+                    let wrap = self.plan.input_wraps.registered(
+                        r.ctx_index,
+                        data,
+                        &ishape,
+                        mlx_dtype_from_onnx(dtype),
+                        self.resources,
+                    )?;
+                    if self.resources.has_input_backing_api() {
+                        crate::trace::tracer().record_input_wrap(
+                            r.ctx_index,
+                            wrap.as_ref().map(|&(_, created)| created),
+                        );
+                    }
+                    if let Some((array, _)) = wrap {
+                        self.borrowed_runtime_inputs = true;
+                        let raw = array.as_raw();
+                        self.env.insert(r.name.clone(), raw);
+                        return Ok(raw);
+                    }
                     // Owned small inputs can outlive Compute; borrowed large inputs still require
                     // synchronous evaluation before ORT may reuse their zero-copy buffers.
                     let arr = self.runtime_input_array(data, &ishape, dtype);

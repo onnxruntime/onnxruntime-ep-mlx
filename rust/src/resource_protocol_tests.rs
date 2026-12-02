@@ -284,12 +284,14 @@ unsafe extern "C" fn same_input(
     let input = unsafe { &*context.cast::<LiveInput>() };
     input.mapping.comparisons.fetch_add(1, Ordering::SeqCst);
     unsafe {
-        *out = u32::from(Arc::ptr_eq(&input.mapping, &*owned.cast::<Arc<Mapping>>()));
+        *out = u32::from(
+            input.info.present != 0 && Arc::ptr_eq(&input.mapping, &*owned.cast::<Arc<Mapping>>()),
+        );
     }
     ptr::null_mut()
 }
 #[test]
-fn owned_kv_cache_hits_do_not_retain_again_and_escaped_array_owns_the_mapping() {
+fn owned_input_cache_hits_do_not_retain_again_and_escaped_array_owns_the_mapping() {
     let api = api();
     let mut table = backing_table();
     table.context_input_info = Some(input_info);
@@ -312,16 +314,16 @@ fn owned_kv_cache_hits_do_not_retain_again_and_escaped_array_owns_the_mapping() 
     drop(owner);
     let shape = [i32::try_from(bytes / 4).unwrap()];
     let data = live.info.base;
-    let mut wraps = crate::kv_wrap::KvWraps::default();
+    let mut wraps = crate::input_wrap::InputWraps::default();
     assert!(
         wraps
-            .get(0, data, &shape, mlx::mlx_dtype__MLX_FLOAT32, &resources)
+            .registered(0, data, &shape, mlx::mlx_dtype__MLX_FLOAT32, &resources)
             .unwrap()
             .is_none()
     );
     let mut escaped = crate::mlx::VectorArray::new();
     let (array, created) = wraps
-        .get(0, data, &shape, mlx::mlx_dtype__MLX_FLOAT32, &resources)
+        .registered(0, data, &shape, mlx::mlx_dtype__MLX_FLOAT32, &resources)
         .unwrap()
         .unwrap();
     assert!(created);
@@ -330,7 +332,7 @@ fn owned_kv_cache_hits_do_not_retain_again_and_escaped_array_owns_the_mapping() 
         wraps.prune();
         assert!(
             !wraps
-                .get(0, data, &shape, mlx::mlx_dtype__MLX_FLOAT32, &resources)
+                .registered(0, data, &shape, mlx::mlx_dtype__MLX_FLOAT32, &resources)
                 .unwrap()
                 .unwrap()
                 .1
@@ -344,5 +346,173 @@ fn owned_kv_cache_hits_do_not_retain_again_and_escaped_array_owns_the_mapping() 
     assert_eq!(unsafe { *escaped.get(0).data_bytes().cast::<f32>() }, 3.0);
     drop(escaped);
     assert_eq!(unsafe { mlx::mlx_synchronize_default() }, 0);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+}
+
+fn live_fixture(
+    api: &ort::OrtApi,
+    table: &ort::NxrtInputBackingApi,
+) -> (LiveInput, Arc<AtomicUsize>, usize) {
+    let (owner, released, bytes) = fixture(api, table);
+    let mapping = unsafe { (&*owner.raw.cast::<Arc<Mapping>>()).clone() };
+    let live = LiveInput {
+        mapping,
+        info: owner.info,
+    };
+    drop(owner);
+    (live, released, bytes)
+}
+fn live_resources(
+    api: &ort::OrtApi,
+    table: &ort::NxrtInputBackingApi,
+    live: &LiveInput,
+) -> OperationResources {
+    OperationResources {
+        native: None,
+        inputs: Some(InputContext {
+            ort: api,
+            api: table,
+            context: (live as *const LiveInput).cast_mut().cast(),
+        }),
+    }
+}
+fn live_table() -> ort::NxrtInputBackingApi {
+    let mut table = backing_table();
+    table.context_input_info = Some(input_info);
+    table.retain_context_input = Some(retain_input);
+    table.same_context_input = Some(same_input);
+    table
+}
+#[test]
+fn registered_offset_view_rebuilds_exact_layout_without_requiring_page_aligned_origin() {
+    let api = api();
+    let table = live_table();
+    let (mut live, released, bytes) = live_fixture(&api, &table);
+    let mut wraps = crate::input_wrap::InputWraps::default();
+    let dtype = mlx::mlx_dtype__MLX_FLOAT32;
+    let shape = [i32::try_from(bytes / 4).unwrap()];
+    let resources = live_resources(&api, &table, &live);
+    assert!(
+        wraps
+            .registered(0, live.info.base, &shape, dtype, &resources)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        wraps
+            .registered(0, live.info.base, &shape, dtype, &resources)
+            .unwrap()
+            .unwrap()
+            .1
+    );
+    let shape = [shape[0] - 1];
+    live.info.origin_offset = 4;
+    live.info.range_offset = 4;
+    live.info.range_bytes = (bytes - 4) as u64;
+    let data = (live.info.base as *const u8).wrapping_add(4).cast();
+    let resources = live_resources(&api, &table, &live);
+    assert!(
+        wraps
+            .registered(0, data, &shape, dtype, &resources)
+            .unwrap()
+            .is_none()
+    );
+    let (view, created) = wraps
+        .registered(0, data, &shape, dtype, &resources)
+        .unwrap()
+        .unwrap();
+    assert!(created);
+    assert_eq!(view.data_bytes() as *const c_void, data);
+    assert_eq!(view.shape(), vec![i64::from(shape[0])]);
+    assert_eq!(unsafe { *view.data_bytes().cast::<f32>() }, 3.0);
+    assert!(
+        !wraps
+            .registered(0, data, &shape, dtype, &resources)
+            .unwrap()
+            .unwrap()
+            .1
+    );
+    assert_eq!(live.mapping.retains.load(Ordering::SeqCst), 2);
+    drop(wraps);
+    drop(live);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+}
+#[test]
+fn removing_owner_at_the_same_address_evicts_the_native_cache_and_never_uses_vm_pinning() {
+    let api = api();
+    let table = live_table();
+    let (mut live, released, bytes) = live_fixture(&api, &table);
+    let mut wraps = crate::input_wrap::InputWraps::default();
+    let dtype = mlx::mlx_dtype__MLX_FLOAT32;
+    let shape = [i32::try_from(bytes / 4).unwrap()];
+    let resources = live_resources(&api, &table, &live);
+    assert!(
+        wraps
+            .registered(0, live.info.base, &shape, dtype, &resources)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        wraps
+            .registered(0, live.info.base, &shape, dtype, &resources)
+            .unwrap()
+            .is_some()
+    );
+    live.info.present = 0;
+    let resources = live_resources(&api, &table, &live);
+    for _ in 0..4 {
+        assert!(
+            wraps
+                .registered(0, live.info.base, &shape, dtype, &resources)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(live.mapping.retains.load(Ordering::SeqCst), 1);
+    drop(live);
+    assert_eq!(
+        released.load(Ordering::SeqCst),
+        1,
+        "cache cannot retain an unregistered input or fall back to a Mach owner"
+    );
+    drop(wraps);
+}
+#[test]
+fn unsupported_registered_extent_is_memoized_without_repeated_owner_retains() {
+    let api = api();
+    let table = live_table();
+    let (mut live, released, _) = live_fixture(&api, &table);
+    // Logical original allocation extent is smaller than a Metal page. The
+    // fixture allocator owns the enclosing mmap, but export authorizes 4 bytes.
+    live.info.backing_bytes = 4;
+    live.info.range_bytes = 4;
+    let resources = live_resources(&api, &table, &live);
+    let mut wraps = crate::input_wrap::InputWraps::default();
+    for _ in 0..64 {
+        assert!(
+            wraps
+                .registered(
+                    0,
+                    live.info.base,
+                    &[1],
+                    mlx::mlx_dtype__MLX_FLOAT32,
+                    &resources
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        live.mapping.retains.load(Ordering::SeqCst),
+        1,
+        "an unsupported stable descriptor must not retain and import every token"
+    );
+    drop(live);
+    assert_eq!(
+        released.load(Ordering::SeqCst),
+        0,
+        "the memoized eligibility entry owns the real allocation, never a quota-only token"
+    );
+    drop(wraps);
     assert_eq!(released.load(Ordering::SeqCst), 1);
 }
