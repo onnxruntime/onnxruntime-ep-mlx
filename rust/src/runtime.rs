@@ -3,7 +3,8 @@
 //! A [`SubgraphComputeInfo`] owns exactly one [`Plan`]. Its run gate serializes
 //! mutable plan/cache access and prevents MLX's thread-affine evaluator from being
 //! called by a foreign thread. The plan contains no raw ORT pointer; ABI pointers
-//! are used only for the duration of one Compute call.
+//! for individual graph/context views are used only during their callback;
+//! negotiated immutable host API tables belong to the compiled callback owner.
 
 use std::ffi::{CString, c_void};
 use std::ptr;
@@ -36,6 +37,10 @@ pub(crate) unsafe fn compile(
 ) -> *mut ort::OrtStatus {
     unsafe {
         let api = &*ort_api;
+        let host = match crate::resources::HostApis::negotiate(ort_api) {
+            Ok(host) => host,
+            Err(message) => return ep_fail_status(api, message),
+        };
         for index in 0..count {
             let graph = *graphs.add(index);
             let fused_node = *fused_nodes.add(index);
@@ -46,8 +51,8 @@ pub(crate) unsafe fn compile(
                         plan.prefill.enabled = false;
                         plan.general.enabled = false;
                     }
-                    *node_compute_infos.add(index) =
-                        SubgraphComputeInfo::new(ort_api, plan) as *mut ort::OrtNodeComputeInfo;
+                    *node_compute_infos.add(index) = SubgraphComputeInfo::new(ort_api, host, plan)
+                        as *mut ort::OrtNodeComputeInfo;
                 }
                 Err(message) => {
                     let message = CString::new(message)
@@ -85,6 +90,7 @@ pub(crate) unsafe fn release_node_compute_infos(
 struct SubgraphComputeInfo {
     base: ort::OrtNodeComputeInfo,
     ort_api: *const ort::OrtApi,
+    host: crate::resources::HostApis,
     // MLX default streams are thread-local, so the run-owner thread resolves its own on first
     // Compute; a stream from the EP-construction thread fails to evaluate on any other thread.
     run_stream: Mutex<Option<Stream>>,
@@ -96,7 +102,11 @@ struct SubgraphComputeInfo {
 }
 
 impl SubgraphComputeInfo {
-    fn new(ort_api: *const ort::OrtApi, plan: Plan) -> *mut SubgraphComputeInfo {
+    fn new(
+        ort_api: *const ort::OrtApi,
+        host: crate::resources::HostApis,
+        plan: Plan,
+    ) -> *mut SubgraphComputeInfo {
         let mut base: ort::OrtNodeComputeInfo = unsafe { std::mem::zeroed() };
         base.ort_version_supported = ORT_API_VERSION;
         base.CreateState = Some(create_state);
@@ -105,6 +115,7 @@ impl SubgraphComputeInfo {
         Box::into_raw(Box::new(Self {
             base,
             ort_api,
+            host,
             run_stream: Mutex::new(None),
             decode_stream: Mutex::new(None),
             run_gate: RunGate::new(),
@@ -187,7 +198,10 @@ unsafe fn compute_impl(
 ) -> *mut ort::OrtStatus {
     unsafe {
         let api = (*(state as *const SubgraphComputeInfo)).ort_api;
-        let resources = match crate::resources::OperationResources::from_context(api, kctx) {
+        let resources = match crate::resources::OperationResources::from_context(
+            &(*(state as *const SubgraphComputeInfo)).host,
+            kctx,
+        ) {
             Ok(resources) => resources,
             Err(error) => return ep_fail_status(&*api, error),
         };

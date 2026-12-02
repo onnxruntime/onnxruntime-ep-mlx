@@ -1459,9 +1459,13 @@ pub fn try_compiled(
                         * unsafe { mlxsys::mlx_dtype_size(mlx_dtype_from_onnx(dtype)) },
                 );
                 let plan = unsafe { &mut *plan_ptr };
-                let wrap =
-                    plan.kv_wraps
-                        .get(di.ctx_index, data, &ishape, mlx_dtype_from_onnx(dtype));
+                let wrap = plan.kv_wraps.get(
+                    di.ctx_index,
+                    data,
+                    &ishape,
+                    mlx_dtype_from_onnx(dtype),
+                    resources,
+                )?;
                 crate::trace::tracer().record_kv_wrap(wrap.as_ref().map(|&(_, created)| created));
                 let view = match wrap {
                     Some((full, _)) => mk_slice(

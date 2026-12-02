@@ -185,91 +185,113 @@ extern "C" __attribute__((visibility("default"))) int32_t nxrt_mlx_get_native_ar
  *out=&factory;return NXRT_ARENA_OK;
 }
 
-// Explicit immutable import. The caller transfers an actual certified source
-// owner on entry, including refusal. No workspace Loan is captured by Data.
+// Borrowed Data and Metal buffers independently keep the actual original owner.
+// This allocator cannot allocate workspace and never implies immutable contents.
+#include "nxrt_input_backing.h"
 using mlx::core::allocator::Buffer;
-class ImmutableSource final : public mlx::core::allocator::Allocator {
+class BorrowedSource final : public mlx::core::allocator::Allocator {
  public:
-  ImmutableSource(NXRTNativeFundingOwner* owner, void* buffer)
+  BorrowedSource(NXRTNativeFundingOwner* owner, void* buffer)
       : owner_(owner), buffer_(buffer) {}
   Buffer malloc(size_t) override {
-    throw std::runtime_error("immutable source cannot allocate workspace; use the operation's explicit Step scope");
+    throw std::runtime_error("borrowed source cannot allocate workspace; use the operation's explicit Step scope");
   }
   void free(Buffer) override { std::terminate(); }
   size_t size(Buffer buffer) const override {
-    if (buffer.ptr()!=buffer_) throw std::runtime_error("immutable source buffer does not belong to its certified origin");
+    if (buffer.ptr()!=buffer_) throw std::runtime_error("borrowed buffer does not belong to its retained origin");
     return ((__bridge id<MTLBuffer>)buffer.ptr()).length;
   }
  private:
-  [[maybe_unused]] NXRTNativeFundingOwner* owner_; // Pins the source independent of its MTLBuffer.
+  [[maybe_unused]] NXRTNativeFundingOwner* owner_;
   void* buffer_;
 };
-extern "C" int32_t nxrt_mlx_import_immutable(
-    void* descriptor, const NxrtSourceInfo* source, void* owned,
-    NxrtReleaseOwner release, char* error, size_t n) noexcept {
+static int32_t import_borrowed(void* descriptor, const void* base,
+    uint64_t backing_bytes, uint64_t offset, uint64_t bytes,
+    Owner transferred, void* owned, NxrtReleaseOwner release,
+    char* error, size_t n) noexcept {
  @autoreleasepool {
-  if (!owned || !release) {
-    message(error,n,"immutable import requires a transferred source owner/release pair");
-    return NXRT_ARENA_INVALID;
-  }
-  Owner transferred(owned,release);
   try {
-    if (!descriptor || !source || source->struct_size<sizeof(NxrtSourceInfo) ||
-        source->present!=1 || !source->base || !source->identity ||
-        source->funding_tier!=NXRT_FUNDING_HOST ||
-        source->funded_bytes!=source->backing_bytes ||
-        source->view_offset>source->backing_bytes ||
-        source->view_bytes>source->backing_bytes-source->view_offset) {
-      message(error,n,"immutable import requires an actual complete funded Host source and an in-bounds view");
+    if (!descriptor || !base || offset>backing_bytes || bytes>backing_bytes-offset) {
+      message(error,n,"borrowed import requires an in-bounds original backing and live descriptor");
       return NXRT_ARENA_INVALID;
     }
     auto& prototype=*static_cast<mlx::core::array*>(descriptor);
-    if (prototype.nbytes()!=source->view_bytes) {
-      message(error,n,"immutable import shape/dtype byte size differs from its certified input view");
+    if (prototype.nbytes()!=bytes) {
+      message(error,n,"borrowed import shape/dtype byte size differs from its checked input view");
       return NXRT_ARENA_INVALID;
     }
     auto device=MTLCreateSystemDefaultDevice();
     const long queried_page=sysconf(_SC_PAGESIZE);
-    if (!device || !device.hasUnifiedMemory || queried_page<=0 || !source->view_bytes) {
-      message(error,n,"immutable import requires a nonempty view on a unified-memory Metal device");
+    if (!device || !device.hasUnifiedMemory || queried_page<=0 || !bytes) {
+      message(error,n,"borrowed import requires a nonempty view on a unified-memory Metal device");
       return NXRT_ARENA_UNSUPPORTED;
     }
     const uint64_t page=static_cast<uint64_t>(queried_page);
-    const uint64_t start=source->view_offset/page*page;
-    const uint64_t end=source->view_offset+source->view_bytes;
+    const uint64_t start=offset/page*page;
+    const uint64_t end=offset+bytes;
     if (end>UINT64_MAX-(page-1)) {
-      message(error,n,"immutable import page rounding overflows");return NXRT_ARENA_INVALID;
+      message(error,n,"borrowed import page rounding overflows");return NXRT_ARENA_INVALID;
     }
     const uint64_t rounded_end=(end+page-1)/page*page;
-    if (reinterpret_cast<uintptr_t>(source->base)%page ||
-        rounded_end>source->backing_bytes || rounded_end-start>device.maxBufferLength ||
-        (source->view_offset-start)%prototype.itemsize()) {
-      message(error,n,"immutable import page/alignment extent is not supported inside the certified backing; copy under the explicit operation scope");
+    if (reinterpret_cast<uintptr_t>(base)%page ||
+        rounded_end>backing_bytes || rounded_end-start>device.maxBufferLength ||
+        (offset-start)%prototype.itemsize()) {
+      message(error,n,"borrowed import page/alignment extent is not supported inside the original backing; use an invocation-scoped copy");
       return NXRT_ARENA_UNSUPPORTED;
     }
     NXRTNativeFundingOwner* owner=[[NXRTNativeFundingOwner alloc] initWithGrant:owned release:release];
     if (!owner) throw std::bad_alloc();
     transferred.disarm();
-    void* bytes=static_cast<char*>(const_cast<void*>(source->base))+start;
-    id<MTLBuffer> buffer=[device newBufferWithBytesNoCopy:bytes length:rounded_end-start
+    void* data=static_cast<char*>(const_cast<void*>(base))+start;
+    id<MTLBuffer> buffer=[device newBufferWithBytesNoCopy:data length:rounded_end-start
         options:MTLResourceStorageModeShared deallocator:nil];
     if (!buffer) {
-      message(error,n,"Metal refused the certified immutable range; copy under the explicit operation scope");
+      message(error,n,"Metal refused the retained input range; use an invocation-scoped copy");
       return NXRT_ARENA_UNSUPPORTED;
     }
     objc_setAssociatedObject(buffer,&nxrt::mlx_native::funding_key,owner,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    // Data and the Metal buffer independently retain the original owner. A
-    // custom-deleter Data is non-owning in MLX and therefore cannot be donated.
+    // Data and its buffer each pin the original allocation through escaped views
+    // and actual command-buffer completion. Custom-deleter Data cannot donate.
     void* raw=(__bridge void*)buffer;
-    auto origin=std::make_shared<ImmutableSource>(owner,raw);
+    auto origin=std::make_shared<BorrowedSource>(owner,raw);
     auto deleter=[buffer](Buffer) mutable { @autoreleasepool { buffer=nil; } };
     mlx::core::array imported(mlx::core::allocator::Data(Buffer(raw),std::move(deleter),origin),
                               prototype.shape(),prototype.dtype());
     imported.copy_shared_buffer(imported,imported.strides(),imported.flags(),imported.size(),
-                                (source->view_offset-start)/prototype.itemsize());
+                                (offset-start)/prototype.itemsize());
     prototype=std::move(imported);
     return NXRT_ARENA_OK;
   } catch(const std::exception& e) {message(error,n,e.what());return NXRT_ARENA_EXECUTION_FAILED;}
-  catch(...) {message(error,n,"immutable Metal source import failed; source owner was consumed");return NXRT_ARENA_EXECUTION_FAILED;}
+  catch(...) {message(error,n,"borrowed Metal source import failed; original owner was consumed");return NXRT_ARENA_EXECUTION_FAILED;}
  }
+}
+extern "C" int32_t nxrt_mlx_import_immutable(
+    void* descriptor, const NxrtSourceInfo* source, void* owned,
+    NxrtReleaseOwner release, char* error, size_t n) noexcept {
+ if (!owned || !release) {
+   message(error,n,"immutable import requires a transferred source owner/release pair");return NXRT_ARENA_INVALID;
+ }
+ Owner transferred(owned,release);
+ if (!source || source->struct_size<sizeof(NxrtSourceInfo) ||
+     source->present!=1 || !source->identity || source->funding_tier!=NXRT_FUNDING_HOST ||
+     source->funded_bytes!=source->backing_bytes) {
+   message(error,n,"immutable import requires an actual complete funded Host source");return NXRT_ARENA_INVALID;
+ }
+ return import_borrowed(descriptor,source->base,source->backing_bytes,
+     source->view_offset,source->view_bytes,std::move(transferred),owned,release,error,n);
+}
+extern "C" int32_t nxrt_mlx_import_input(
+    void* descriptor, const NxrtInputBackingInfo* input, void* owned,
+    NxrtReleaseOwner release, char* error, size_t n) noexcept {
+ if (!owned || !release) {
+   message(error,n,"input import requires a transferred original owner/release pair");return NXRT_ARENA_INVALID;
+ }
+ Owner transferred(owned,release);
+ if (!input || input->struct_size<sizeof(NxrtInputBackingInfo) || input->present!=1 ||
+     (input->device_kind!=NXRT_DEVICE_CPU && input->device_kind!=NXRT_DEVICE_COREML && input->device_kind!=NXRT_DEVICE_MLX) ||
+     input->range_offset!=input->origin_offset) {
+   message(error,n,"input import requires checked contiguous host-accessible original backing");return NXRT_ARENA_INVALID;
+ }
+ return import_borrowed(descriptor,input->base,input->backing_bytes,
+     input->origin_offset,input->range_bytes,std::move(transferred),owned,release,error,n);
 }

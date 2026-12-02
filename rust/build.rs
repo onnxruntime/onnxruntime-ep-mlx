@@ -69,18 +69,19 @@ fn main() {
         .wrap_unsafe_ops(true);
     if let Some(include) = env::var_os("NXRT_RESOURCE_INCLUDE_DIR") {
         let include = PathBuf::from(include);
-        assert!(
-            include.join("nxrt_native_arena.h").is_file(),
-            "NXRT_RESOURCE_INCLUDE_DIR must contain nxrt_native_arena.h from the selected nxrt SDK"
-        );
-        println!(
-            "cargo:rerun-if-changed={}",
-            include.join("nxrt_native_arena.h").display()
-        );
-        println!(
-            "cargo:rerun-if-changed={}",
-            include.join("nxrt_resources.h").display()
-        );
+        for header in [
+            "nxrt_native_arena.h",
+            "nxrt_resources.h",
+            "nxrt_input_backing.h",
+        ] {
+            let path = include.join(header);
+            assert!(
+                path.is_file(),
+                "NXRT_RESOURCE_INCLUDE_DIR is missing {}; select the complete current nxrt EP SDK",
+                path.display()
+            );
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
         let allocator_header = PathBuf::from(&mlx).join("include/mlx/allocator.h");
         let allocator_api = std::fs::read_to_string(&allocator_header).unwrap_or_else(|error| {
             panic!("cannot read scoped MLX allocator header {}: {error}; run scripts/setup_mlx.sh and select its complete prefix", allocator_header.display())
