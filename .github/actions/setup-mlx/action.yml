@@ -47,13 +47,15 @@ runs:
         echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
         echo "cc=$cc" >> "$GITHUB_OUTPUT"
         echo "cxx=$cxx" >> "$GITHUB_OUTPUT"
-        echo "prefix=$RUNNER_TEMP/mlx-${MLX_COMMIT}-${MLXC_COMMIT}/install" >> "$GITHUB_OUTPUT"
+        patch="$GITHUB_ACTION_PATH/../../../rust/patches/mlx-scoped-allocator.patch"
+        patch_hash="$(shasum -a 256 "$patch" | cut -d ' ' -f 1)"
+        echo "prefix=$RUNNER_TEMP/mlx-${MLX_COMMIT}-${MLXC_COMMIT}-${patch_hash:0:16}/install" >> "$GITHUB_OUTPUT"
 
     - name: Cache installed MLX and mlx-c
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
       with:
         path: ${{ steps.install.outputs.prefix }}
-        key: mlx-install-${{ runner.os }}-${{ runner.arch }}-${{ inputs.mlx-version }}-${{ inputs.mlx-commit }}-${{ inputs.mlxc-commit }}-${{ steps.install.outputs.toolchain }}-${{ hashFiles('rust/scripts/setup_mlx.sh', '.github/actions/setup-mlx/action.yml') }}
+        key: mlx-install-${{ runner.os }}-${{ runner.arch }}-${{ inputs.mlx-version }}-${{ inputs.mlx-commit }}-${{ inputs.mlxc-commit }}-${{ steps.install.outputs.toolchain }}-${{ hashFiles('rust/scripts/setup_mlx.sh', 'rust/patches/mlx-scoped-allocator.patch', '.github/actions/setup-mlx/action.yml') }}
 
     - name: Build or verify MLX and mlx-c
       shell: bash

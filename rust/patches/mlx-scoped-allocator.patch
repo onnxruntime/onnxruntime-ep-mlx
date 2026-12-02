@@ -1,0 +1,448 @@
+diff --git a/mlx/CMakeLists.txt b/mlx/CMakeLists.txt
+index f6d1a4a..2d480ab 100644
+--- a/mlx/CMakeLists.txt
++++ b/mlx/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ target_sources(
+   mlx
+-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/array.cpp
++  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/allocator_scope.cpp
++          ${CMAKE_CURRENT_SOURCE_DIR}/array.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/compile.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/device.cpp
+           ${CMAKE_CURRENT_SOURCE_DIR}/dtype.cpp
+diff --git a/mlx/allocator.h b/mlx/allocator.h
+index 6ef8599..115ba66 100644
+--- a/mlx/allocator.h
++++ b/mlx/allocator.h
+@@ -4,6 +4,7 @@
+ 
+ #include <cstdlib>
+ #include <functional>
++#include <memory>
+ #include <utility>
+ 
+ #include "mlx/api.h"
+@@ -62,21 +63,46 @@ class MLX_API Allocator {
+ 
+ MLX_API Allocator& allocator();
+ 
++using AllocatorOwner = std::shared_ptr<Allocator>;
++
++MLX_API const AllocatorOwner& current_scope();
++
++class MLX_API ScopedAllocator {
++ public:
++  explicit ScopedAllocator(AllocatorOwner owner);
++  ~ScopedAllocator();
++  ScopedAllocator(const ScopedAllocator&) = delete;
++  ScopedAllocator& operator=(const ScopedAllocator&) = delete;
++  ScopedAllocator(ScopedAllocator&&) = delete;
++  ScopedAllocator& operator=(ScopedAllocator&&) = delete;
++
++ private:
++  AllocatorOwner previous_;
++};
++
++inline Allocator& selected_allocator(const AllocatorOwner& scope) {
++  return scope ? *scope : allocator();
++}
++
+ using Deleter = std::function<void(Buffer)>;
+ 
+ // The allocator owns data from malloc
+ class Data {
+  public:
+-  Data(Buffer buffer, Deleter d) : buffer_(buffer), deleter_(std::move(d)) {}
++  Data(Buffer buffer, Deleter d, AllocatorOwner scope = current_scope())
++      : buffer_(buffer), deleter_(std::move(d)), scope_(std::move(scope)),
++        origin_(&selected_allocator(scope_)) {}
+   Data(const Data& other) = delete;
+   Data& operator=(const Data& other) = delete;
+   Data(Data&& other) noexcept
+       : buffer_(std::exchange(other.buffer_, Buffer(nullptr))),
+         deleter_(std::exchange(other.deleter_, nullptr)),
++        scope_(std::move(other.scope_)),
++        origin_(std::exchange(other.origin_, nullptr)),
+         owned_(std::exchange(other.owned_, false)) {}
+   ~Data() {
+     if (owned_) {
+-      allocator().free(buffer_);
++      origin_->free(buffer_);
+     } else if (deleter_) {
+       deleter_(buffer_);
+     }
+@@ -87,6 +113,14 @@ class Data {
+   }
+   Buffer buffer() const&& = delete;
+ 
++  size_t allocation_size() const {
++    return origin_->size(buffer_);
++  }
++
++  const AllocatorOwner& allocation_scope() const {
++    return scope_;
++  }
++
+   bool is_owned() const {
+     return owned_;
+   }
+@@ -94,15 +128,21 @@ class Data {
+  private:
+   Buffer buffer_;
+   Deleter deleter_;
++  AllocatorOwner scope_;
++  Allocator* origin_;
+   bool owned_{false};
+ 
+-  explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
++  explicit Data(Buffer buffer, AllocatorOwner scope = current_scope())
++      : buffer_(buffer), scope_(std::move(scope)),
++        origin_(&selected_allocator(scope_)), owned_(true) {}
+   friend Data malloc(size_t size);
+   friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder);
+ };
+ 
+ inline Data malloc(size_t size) {
+-  return Data(allocator().malloc(size));
++  auto scope = current_scope();
++  auto buffer = selected_allocator(scope).malloc(size);
++  return Data(buffer, std::move(scope));
+ }
+ 
+ // Make a Buffer from a raw pointer of the given size without a copy.  If a
+diff --git a/mlx/array.cpp b/mlx/array.cpp
+index cf49a0f..f32212d 100644
+--- a/mlx/array.cpp
++++ b/mlx/array.cpp
+@@ -60,7 +60,7 @@ std::vector<array> array::make_arrays(
+ array array::unsafe_weak_copy(const array& other) {
+   auto cpy = array(other.shape(), other.dtype(), nullptr, {});
+   cpy.set_data(
+-      Data(other.buffer(), nullptr),
++      Data(other.buffer(), nullptr, other.data_shared_ptr()->allocation_scope()),
+       other.data_size(),
+       other.strides(),
+       other.flags(),
+@@ -90,19 +90,21 @@ array::array(
+     Dtype dtype,
+     const std::function<void(void*)>& deleter)
+     : array_desc_(std::make_shared<ArrayDesc>(std::move(shape), dtype)) {
+-  auto buffer = allocator::make_buffer(data, nbytes());
++  auto scope = allocator::current_scope();
++  auto& origin = allocator::selected_allocator(scope);
++  auto buffer = origin.make_buffer(data, nbytes());
+   if (buffer.ptr() == nullptr) {
+     set_data(allocator::malloc(nbytes()));
+     auto ptr = static_cast<char*>(data);
+     std::copy(ptr, ptr + nbytes(), this->data<char>());
+     deleter(data);
+   } else {
+-    auto wrapped_deleter = [deleter](allocator::Buffer buffer) {
++    auto wrapped_deleter = [deleter, scope, &origin](allocator::Buffer buffer) {
+       auto ptr = buffer.raw_ptr();
+-      allocator::release(buffer);
++      origin.release(buffer);
+       return deleter(ptr);
+     };
+-    set_data(Data(buffer, std::move(wrapped_deleter)));
++    set_data(Data(buffer, std::move(wrapped_deleter), std::move(scope)));
+   }
+ }
+ 
+diff --git a/mlx/array.h b/mlx/array.h
+index fd71104..eb361fb 100644
+--- a/mlx/array.h
++++ b/mlx/array.h
+@@ -345,7 +345,7 @@ class MLX_API array {
+   }
+ 
+   size_t buffer_size() const {
+-    return allocator::allocator().size(buffer());
++    return data_shared_ptr()->allocation_size();
+   }
+ 
+   // Return the shared pointer to the array::Data struct
+diff --git a/mlx/backend/cuda/allocator.cpp b/mlx/backend/cuda/allocator.cpp
+index bb262d0..4561234 100644
+--- a/mlx/backend/cuda/allocator.cpp
++++ b/mlx/backend/cuda/allocator.cpp
+@@ -397,6 +397,9 @@ CudaAllocator& allocator() {
+ }
+ 
+ allocator::Data malloc_async(size_t size, CommandEncoder& encoder) {
++  if (allocator::current_scope()) {
++    throw std::runtime_error("Scoped allocation is not supported by CUDA async allocation.");
++  }
+   return allocator::Data(
+       allocator().malloc_async(
+           size, encoder.device().cuda_device(), encoder.stream()));
+diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
+index 43a6fb9..190fadd 100644
+--- a/mlx/backend/metal/eval.cpp
++++ b/mlx/backend/metal/eval.cpp
+@@ -1,5 +1,7 @@
+ // Copyright © 2023-2024 Apple Inc.
+ #include <memory>
++#include <optional>
++#include "mlx/allocator_epoch.h"
+ 
+ #include "mlx/backend/gpu/eval.h"
+ #include "mlx/backend/metal/device.h"
+@@ -32,7 +34,24 @@ void eval(array& arr) {
+   auto& encoder = metal::get_command_encoder(s);
+   auto* command_buffer = encoder.get_command_buffer();
+ 
++  auto scope = allocator::current_scope();
+   auto outputs = arr.outputs();
++  using CapturedData = std::vector<std::shared_ptr<array::Data>>;
++  std::shared_ptr<CapturedData> captured;
++  std::optional<allocator::ScopedAllocator> epoch_scope;
++  if (scope) {
++    captured = std::make_shared<CapturedData>();
++    // Reserve before encoding; populate later so donation remains available.
++    captured->reserve(arr.inputs().size() + outputs.size());
++    auto epoch = std::make_shared<allocator::AllocationEpoch>(scope);
++    command_buffer->addCompletedHandler([epoch, captured](MTL::CommandBuffer*) { epoch->complete(); });
++    epoch_scope.emplace(std::move(epoch));
++  }
++  auto capture_scoped_data = [&] {
++    if (!captured) return;
++    for (auto& input : arr.inputs()) captured->push_back(input.data_shared_ptr());
++    for (auto& output : outputs) captured->push_back(output.data_shared_ptr());
++  };
+   {
+     // If the array is a tracer hold a reference
+     // to its inputs so they don't get donated
+@@ -42,18 +61,26 @@ void eval(array& arr) {
+     }
+ 
+     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
+-    arr.primitive().eval_gpu(arr.inputs(), outputs);
++    // Primitives leave this command buffer uncommitted until they return.
++    try {
++      arr.primitive().eval_gpu(arr.inputs(), outputs);
++    } catch (...) {
++      capture_scoped_data();
++      throw;
++    }
+   }
++  capture_scoped_data();
+   std::unordered_set<std::shared_ptr<array::Data>> buffers;
+-  for (auto& in : arr.inputs()) {
+-    buffers.insert(in.data_shared_ptr());
+-  }
+-  for (auto& s : arr.siblings()) {
+-    buffers.insert(s.data_shared_ptr());
+-  }
+-  // Remove the output if it was donated to by an input
+-  if (auto it = buffers.find(arr.data_shared_ptr()); it != buffers.end()) {
+-    buffers.erase(it);
++  if (!scope) {
++    for (auto& in : arr.inputs()) {
++      buffers.insert(in.data_shared_ptr());
++    }
++    for (auto& s : arr.siblings()) {
++      buffers.insert(s.data_shared_ptr());
++    }
++    if (auto it = buffers.find(arr.data_shared_ptr()); it != buffers.end()) {
++      buffers.erase(it);
++    }
+   }
+ 
+   if (encoder.needs_commit()) {
+@@ -62,7 +89,7 @@ void eval(array& arr) {
+     encoder.commit([s, buffers = std::move(buffers)]() {
+       scheduler::notify_task_completion(s);
+     });
+-  } else {
++  } else if (!scope) {
+     command_buffer->addCompletedHandler(
+         [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
+   }
+diff --git a/mlx/compile.cpp b/mlx/compile.cpp
+index e6bb295..f12f626 100644
+--- a/mlx/compile.cpp
++++ b/mlx/compile.cpp
+@@ -316,7 +316,7 @@ class CompileCache {
+ 
+   CompileCache() {
+     // Make sure the allocator is fully initialized before the compiler cache.
+-    allocator::allocator();
++    allocator::selected_allocator(allocator::current_scope());
+   }
+ 
+   // Returns a reference to a CacheEntry which can be updated by the caller to
+diff --git a/mlx/scheduler.cpp b/mlx/scheduler.cpp
+index 572e236..21673db 100644
+--- a/mlx/scheduler.cpp
++++ b/mlx/scheduler.cpp
+@@ -3,6 +3,7 @@
+ #include <future>
+ #include <thread>
+ 
++#include "mlx/allocator.h"
+ #include "mlx/backend/cpu/eval.h"
+ #include "mlx/backend/gpu/eval.h"
+ #include "mlx/compile_impl.h"
+@@ -76,6 +77,11 @@ struct StreamThread {
+   }
+ 
+   void enqueue(std::function<void()> f) {
++    auto scope = allocator::current_scope();
++    f = [scope = std::move(scope), task = std::move(f)]() mutable {
++      allocator::ScopedAllocator guard(std::move(scope));
++      task();
++    };
+     if (is_main_thread()) {
+       error.check();
+     }
+diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index cad704b..7948f0f 100644
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -79,6 +79,9 @@ thread_local int detail::RetainGraph::tracing_counter{0};
+ 
+ array eval_impl(std::vector<array> outputs, bool async) {
+   std::deque<array> tape;
++  auto over_default_memory_limit = [] {
++    return !allocator::current_scope() && get_active_memory() > get_memory_limit();
++  };
+ 
+   // Make an effort to choose a good output stream, and only create the default
+   // stream when there is no other choice.
+@@ -276,7 +279,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
+       }
+ 
+       if (scheduler::n_active_tasks() > MAX_ACTIVE_TASKS ||
+-          (get_active_memory() > get_memory_limit() &&
++          (over_default_memory_limit() &&
+            scheduler::n_active_tasks() > 0)) {
+         // Commit any open streams
+         for (auto& s : open_streams) {
+@@ -285,7 +288,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
+           }
+         }
+         scheduler::wait_for_one();
+-        while (get_active_memory() > get_memory_limit() &&
++        while (over_default_memory_limit() &&
+                scheduler::n_active_tasks() > 0) {
+           scheduler::wait_for_one();
+         }
+diff --git a/mlx/allocator_epoch.h b/mlx/allocator_epoch.h
+new file mode 100644
+index 0000000..b65ce6c
+--- /dev/null
++++ b/mlx/allocator_epoch.h
+@@ -0,0 +1,20 @@
++#pragma once
++#include "mlx/allocator.h"
++namespace mlx::core::allocator {
++class MLX_API AllocationEpoch final : public Allocator {
++ public:
++  explicit AllocationEpoch(AllocatorOwner origin);
++  ~AllocationEpoch() override;
++  Buffer malloc(size_t size) override;
++  void free(Buffer buffer) override;
++  size_t size(Buffer buffer) const override;
++  Buffer make_buffer(void* ptr, size_t size) override;
++  void release(Buffer buffer) override;
++  void complete() noexcept;
++
++ private:
++  struct State;
++  std::unique_ptr<State> state_;
++};
++
++} // namespace mlx::core::allocator
+diff --git a/mlx/allocator_scope.cpp b/mlx/allocator_scope.cpp
+new file mode 100644
+index 0000000..6df3bc9
+--- /dev/null
++++ b/mlx/allocator_scope.cpp
+@@ -0,0 +1,85 @@
++#include "mlx/allocator_epoch.h"
++#include <atomic>
++#include <cstdio>
++#include <mutex>
++#include <stdexcept>
++#include <vector>
++
++namespace mlx::core::allocator {
++namespace {
++thread_local AllocatorOwner scope;
++}
++
++const AllocatorOwner& current_scope() {
++  return scope;
++}
++
++ScopedAllocator::ScopedAllocator(AllocatorOwner owner)
++    : previous_(std::exchange(scope, std::move(owner))) {}
++
++ScopedAllocator::~ScopedAllocator() {
++  scope = std::move(previous_);
++}
++struct AllocationEpoch::State {
++  enum class Action { Free, Release };
++  struct Pending { Buffer buffer; Action action; };
++  explicit State(AllocatorOwner origin) : origin(std::move(origin)) {}
++  AllocatorOwner origin;
++  std::mutex mutex;
++  std::vector<Pending> pending;
++  bool completed{false};
++  std::atomic<bool> retained_unknown{false};
++
++  void dispose(Pending item) noexcept {
++    try {
++      if (item.action == Action::Free) origin->free(item.buffer);
++      else origin->release(item.buffer);
++    } catch (...) {
++      retained_unknown.store(true);
++      std::fputs("MLX scoped release failed; retain the original allocator and funding.\n", stderr);
++    }
++  }
++  void defer(Pending item) noexcept {
++    try {
++      std::unique_lock lock(mutex);
++      if (!completed) { pending.push_back(item); return; }
++      lock.unlock();
++      dispose(item);
++    } catch (...) {
++      retained_unknown.store(true);
++      std::fputs("MLX cannot record pending storage; retain allocator funding.\n", stderr);
++    }
++  }
++};
++
++AllocationEpoch::AllocationEpoch(AllocatorOwner origin) {
++  if (!origin) throw std::invalid_argument("Allocation epoch requires an explicit origin allocator.");
++  state_ = std::make_unique<State>(std::move(origin));
++}
++AllocationEpoch::~AllocationEpoch() {
++  if ((!state_->completed && !state_->pending.empty()) || state_->retained_unknown.load()) {
++    std::fputs("MLX allocation epoch has unresolved storage; retain its origin and funding.\n", stderr);
++    (void)state_.release();
++  }
++}
++Buffer AllocationEpoch::malloc(size_t size) { return state_->origin->malloc(size); }
++void AllocationEpoch::free(Buffer buffer) { state_->defer({buffer, State::Action::Free}); }
++size_t AllocationEpoch::size(Buffer buffer) const { return state_->origin->size(buffer); }
++Buffer AllocationEpoch::make_buffer(void* ptr, size_t size) { return state_->origin->make_buffer(ptr, size); }
++void AllocationEpoch::release(Buffer buffer) { state_->defer({buffer, State::Action::Release}); }
++void AllocationEpoch::complete() noexcept {
++  try {
++    std::vector<State::Pending> pending;
++    {
++      std::lock_guard lock(state_->mutex);
++      if (state_->completed) return;
++      state_->completed = true;
++      pending.swap(state_->pending);
++    }
++    for (auto item : pending) state_->dispose(item);
++  } catch (...) {
++    state_->retained_unknown.store(true);
++    std::fputs("MLX allocation epoch completion is unproven; retain funding.\n", stderr);
++  }
++}
++} // namespace mlx::core::allocator

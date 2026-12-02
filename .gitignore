@@ -79,3 +79,8 @@ env/
 .python-version
 scratch/
 .DS_Store
+
+# Bootstrap regression sources, not generated build output.
+!tests/build/
+!tests/build/test_*.py
+python/src/onnxruntime_ep_mlx/LICENSE.MLX
