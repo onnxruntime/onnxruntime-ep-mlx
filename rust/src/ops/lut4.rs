@@ -571,10 +571,9 @@ fn decoded_gemm(
     let book = if let Some(value) = ctx.cache_get(&key) {
         value
     } else {
-        ctx.cache_put(
-            key,
-            Array::from_data(pattern.book.as_ptr().cast(), &[16], F32),
-        )
+        ctx.build_cached(key, crate::resources::Class::Weights, |_| {
+            Ok(Array::from_data(pattern.book.as_ptr().cast(), &[16], F32))
+        })?
     };
     let names = super::selective_scan::VecString::new(&["packed", "scales", "book"])?;
     let outputs = super::selective_scan::VecString::new(&["weight"])?;
@@ -744,9 +743,13 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
                 };
                 values.push(pattern.book[code as usize] * scale);
             }
-            let owned =
-                Array::from_data(values.as_ptr().cast(), &[pattern.rows, pattern.cols], F32);
-            ctx.cache_put(key, owned)
+            ctx.build_cached(key, crate::resources::Class::Weights, |_| {
+                Ok(Array::from_data(
+                    values.as_ptr().cast(),
+                    &[pattern.rows, pattern.cols],
+                    F32,
+                ))
+            })?
         };
         let weight = rounded_weight(ctx, pattern, weight)?;
         let weight = if pattern.transpose {
@@ -766,10 +769,9 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         let book = if let Some(cached) = ctx.cache_get(&book_key) {
             cached
         } else {
-            ctx.cache_put(
-                book_key,
-                Array::from_data(pattern.book.as_ptr().cast(), &[16], F32),
-            )
+            ctx.build_cached(book_key, crate::resources::Class::Weights, |_| {
+                Ok(Array::from_data(pattern.book.as_ptr().cast(), &[16], F32))
+            })?
         };
         let mut inputs = VectorArray::new();
         for value in [x, packed, scales, book] {
@@ -901,6 +903,7 @@ mod tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
         let output = |name: &str| OutRef {
             name: name.into(),

@@ -82,10 +82,17 @@ pub(super) fn execute(
     } else {
         if !finite_parameters(ctx, node, format)? {
             let marker = [0i32];
-            ctx.cache_put(
+            ctx.build_cached(
                 format!("{prefix}:nonfinite"),
-                Array::from_data(marker.as_ptr().cast(), &[1], mlx::mlx_dtype__MLX_INT32),
-            );
+                crate::resources::Class::Session,
+                |_| {
+                    Ok(Array::from_data(
+                        marker.as_ptr().cast(),
+                        &[1],
+                        mlx::mlx_dtype__MLX_INT32,
+                    ))
+                },
+            )?;
             return Ok(None);
         }
         let (block, bytes) = format.geometry();

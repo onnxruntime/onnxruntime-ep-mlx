@@ -260,19 +260,6 @@ index 43a6fb9..190fadd 100644
      command_buffer->addCompletedHandler(
          [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
    }
-diff --git a/mlx/compile.cpp b/mlx/compile.cpp
-index e6bb295..f12f626 100644
---- a/mlx/compile.cpp
-+++ b/mlx/compile.cpp
-@@ -316,7 +316,7 @@ class CompileCache {
- 
-   CompileCache() {
-     // Make sure the allocator is fully initialized before the compiler cache.
--    allocator::allocator();
-+    allocator::selected_allocator(allocator::current_scope());
-   }
- 
-   // Returns a reference to a CacheEntry which can be updated by the caller to
 diff --git a/mlx/scheduler.cpp b/mlx/scheduler.cpp
 index 572e236..21673db 100644
 --- a/mlx/scheduler.cpp

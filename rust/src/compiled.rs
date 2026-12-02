@@ -1120,6 +1120,36 @@ fn shape_of(a: mlxsys::mlx_array) -> Vec<i32> {
     (0..nd).map(|i| unsafe { *sh.add(i) }).collect()
 }
 
+struct LiveTraceContext<'a> {
+    payload: *mut TracePayload,
+    _resources: std::marker::PhantomData<&'a crate::resources::OperationResources>,
+}
+impl<'a> LiveTraceContext<'a> {
+    // The caller keeps this stable payload Box alive until the guard drops.
+    unsafe fn new(
+        payload: *mut TracePayload,
+        kctx: *mut ort::OrtKernelContext,
+        resources: &'a crate::resources::OperationResources,
+    ) -> Self {
+        unsafe {
+            (*payload).kctx = kctx;
+            (*payload).resources = resources;
+        }
+        Self {
+            payload,
+            _resources: std::marker::PhantomData,
+        }
+    }
+}
+impl Drop for LiveTraceContext<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.payload).resources = std::ptr::null();
+            (*self.payload).kctx = std::ptr::null_mut();
+        }
+    }
+}
+
 /// The compiled fast path for the given `slot`. Returns:
 ///   * `Ok(true)`  — the call was handled by the compiled closure (outputs already copied out).
 ///   * `Ok(false)` — the plan is not compile-eligible (caller must fall back to the eager path).
@@ -1135,6 +1165,7 @@ pub fn try_compiled(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
     stream: mlxsys::mlx_stream,
+    resources: &crate::resources::OperationResources,
 ) -> Result<bool, MlxError> {
     let mut cfg = slot.get(unsafe { &*plan_ptr }).config;
     if !slot.get(unsafe { &*plan_ptr }).enabled {
@@ -1148,7 +1179,8 @@ pub fn try_compiled(
             .cloned()
             .collect();
         if !nodes.is_empty() {
-            let mut ctx = TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream);
+            let mut ctx =
+                TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources);
             if !crate::ops::vision::validate_compiled_rois(&mut ctx, &nodes)? {
                 return Ok(false);
             }
@@ -1177,7 +1209,8 @@ pub fn try_compiled(
                 })
                 .cloned()
                 .collect();
-            let mut ctx = TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream);
+            let mut ctx =
+                TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources);
             if !crate::ops::attention::validate_compiled_rotary_positions(
                 &mut ctx, &nodes, &producers,
             )? {
@@ -1193,7 +1226,8 @@ pub fn try_compiled(
             .cloned()
             .collect();
         if !nodes.is_empty() {
-            let mut ctx = TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream);
+            let mut ctx =
+                TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources);
             if !crate::ops::quant::validate_compiled_matmul_integer(&mut ctx, &nodes)? {
                 return Ok(false);
             }
@@ -1382,7 +1416,11 @@ pub fn try_compiled(
             if stable_cross_indices.contains(&di.ctx_index)
                 && kv_sequence_length(&shape).is_some_and(|length| length > 1)
             {
-                let arr = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
+                let arr = resources.with_scope(crate::resources::Class::Kv, || {
+                    let array = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
+                    if unsafe { mlxsys::mlx_array_eval(array.as_raw()) } != 0 { return Err("MLX: generation-bound KV cache copy failed; check KvCache arena capacity".into()); }
+                    Ok(array)
+                })?;
                 input.append(arr.as_raw());
                 slot.get_mut(unsafe { &mut *plan_ptr })
                     .stable_cross_inputs
@@ -1395,6 +1433,15 @@ pub fn try_compiled(
             // shared-buffer mode this is the per-token past K/V full [B,kv,cap,hd] buffer whose
             // memcpy dominated decode. (ORT KV buffers are 16 KB page-aligned, so Metal takes the
             // true no-copy path; small unaligned inputs fall back to MLX's internal copy.)
+            if let Some(imported) = resources.try_import_input(
+                di.ctx_index,
+                &ishape,
+                mlx_dtype_from_onnx(dtype),
+                &mut unsafe { &mut *plan_ptr }.immutable_inputs,
+            )? {
+                input.append(imported);
+                continue;
+            }
             borrowed_inputs = true;
             if let Some(vp) = narrow_past
                 && unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index)
@@ -1544,20 +1591,23 @@ pub fn try_compiled(
         }
     }
 
-    // Refresh the live kernel context on the trace payload (only read during a (re)trace).
-    unsafe {
-        if let Some(p) = slot.get_mut(&mut *plan_ptr).payload.as_mut() {
-            p.kctx = kctx;
-        }
-    }
-
     // Take the compiled closure OUT of the plan so no `&mut Plan` field is borrowed across apply
     // (the trace thunk mutates the plan through `plan_ptr`).
     let closure = match slot.get_mut(unsafe { &mut *plan_ptr }).closure.take() {
         Some(c) => c,
         None => return Ok(false),
     };
+    let payload = slot
+        .get_mut(unsafe { &mut *plan_ptr })
+        .payload
+        .as_deref_mut()
+        .ok_or("MLX: compiled closure has no trace payload; rebuild its plan")?
+        as *mut TracePayload;
+    // The Box stays stable through apply; retraces mutate caches, not payload ownership.
+    // RAII clears borrowed callback state on success, error and Rust unwinding.
+    let live = unsafe { LiveTraceContext::new(payload, kctx, resources) };
     let apply_res = closure.apply(&input);
+    drop(live);
     slot.get_mut(unsafe { &mut *plan_ptr }).closure = Some(closure);
 
     let outs = match apply_res {
@@ -1902,6 +1952,7 @@ fn build_closure(
         c.rope_past_axis = 2;
         c.payload = Some(Box::new(TracePayload {
             plan: plan_ptr,
+            resources: std::ptr::null(),
             ort_api: api,
             kctx,
             stream,
@@ -1946,7 +1997,14 @@ extern "C" fn trace_thunk(
     input: mlxsys::mlx_vector_array,
     payload: *mut c_void,
 ) -> std::os::raw::c_int {
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| trace_body(out, input, payload)));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let pl = unsafe { &*(payload as *const TracePayload) };
+        let resources = unsafe { pl.resources.as_ref() }
+            .ok_or("MLX: compiled trace has no live operation resource view")?;
+        resources.with_scope(crate::resources::Class::Session, || {
+            trace_body(out, input, payload)
+        })
+    }));
     match result {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => {
@@ -2010,10 +2068,10 @@ fn trace_body(
         }
     }
 
-    let (res_raw, arena, kv_present, workspace_guards) = {
+    let (res_raw, kv_present, workspace_guards) = {
         let plan = unsafe { &mut *plan_ptr };
         let native_attention_decode = plan.native_attention_decode;
-        let mut tc = TranslationContext::new(plan, api, kctx, stream);
+        let mut tc = TranslationContext::new(plan, api, kctx, stream, unsafe { &*pl.resources });
         // Independent of the branch below: record ShapeKeyed-ness alone (general/prefill vs decode),
         // for opt-in fast kernels that must never run during (Shapeless) decode.
         tc.set_shape_keyed_compile(matches!(cfg.shape_mode, ShapeMode::ShapeKeyed));
@@ -2058,17 +2116,15 @@ fn trace_body(
         let res = tc.run_trace(&ext_outputs, cfg.contiguous_outputs)?;
         let kv_present = tc.take_compiled_kv_present();
         let workspace_guards = tc.compiled_workspace_guard_count();
-        let arena = tc.take_arena();
-        (res.into_raw(), arena, kv_present, workspace_guards)
-        // `tc` dropped here (its arena already taken) — releases the plan borrow.
+        (res.into_raw(), kv_present, workspace_guards)
+        // Owning outputs and MLX specialization tape retain reachable arrays.
+        // Drop transient C wrappers with this translation, including failed retraces.
     };
 
-    // Hand the trace's transient handles + discovered KV-present set to the slot so the compiled
-    // graph (walked after this thunk returns) keeps its inputs alive; they are freed once with the
-    // plan.
+    // Publish only output ownership and discovered KV metadata; the compiler
+    // receives owning arrays, not borrowed handles into TranslationContext.
     unsafe {
         let c = slot.get_mut(&mut *plan_ptr);
-        c.trace_transient.extend(arena);
         c.workspace_guards = workspace_guards;
         if cfg.delta_copyout {
             c.kv_present_names = kv_present;

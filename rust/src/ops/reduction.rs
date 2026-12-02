@@ -1180,6 +1180,7 @@ mod schema_contract_tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             let mut n = NodeDesc::new(
                 "LogCumSumExp".into(),
@@ -1270,6 +1271,7 @@ mod schema_contract_tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             let mut scan = node("LogCumSumExp", &["x"], 29);
             scan.ints.insert("axis".into(), 0);

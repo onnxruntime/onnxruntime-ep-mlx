@@ -57,16 +57,64 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MLX_PREFIX");
 
     // --- ORT plugin-EP C ABI bindings (pure C header; pulls in onnxruntime_ep_c_api.h) ---
-    bindgen::Builder::default()
+    println!("cargo:rerun-if-env-changed=NXRT_RESOURCE_INCLUDE_DIR");
+    println!("cargo:rustc-check-cfg=cfg(nxrt_resources)");
+    let mut ort_bindings = bindgen::Builder::default()
         .header("wrapper_ort.h")
         .clang_arg(format!("-I{ort_inc}"))
         .allowlist_type("Ort.*")
         .allowlist_type("ONNX.*")
         .allowlist_function("Ort.*")
         .allowlist_var("ORT_API_VERSION")
-        .wrap_unsafe_ops(true)
+        .wrap_unsafe_ops(true);
+    if let Some(include) = env::var_os("NXRT_RESOURCE_INCLUDE_DIR") {
+        let include = PathBuf::from(include);
+        assert!(
+            include.join("nxrt_native_arena.h").is_file(),
+            "NXRT_RESOURCE_INCLUDE_DIR must contain nxrt_native_arena.h from the selected nxrt SDK"
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            include.join("nxrt_native_arena.h").display()
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            include.join("nxrt_resources.h").display()
+        );
+        let allocator_header = PathBuf::from(&mlx).join("include/mlx/allocator.h");
+        let allocator_api = std::fs::read_to_string(&allocator_header).unwrap_or_else(|error| {
+            panic!("cannot read scoped MLX allocator header {}: {error}; run scripts/setup_mlx.sh and select its complete prefix", allocator_header.display())
+        });
+        assert!(
+            allocator_api.contains("class MLX_API ScopedAllocator"),
+            "NXRT_RESOURCE_INCLUDE_DIR requires the patched MLX scoped allocator; run scripts/setup_mlx.sh and use its MLX_PREFIX rather than an unpatched system MLX"
+        );
+        println!("cargo:rerun-if-changed={}", allocator_header.display());
+        println!("cargo:rerun-if-changed=native/arena.mm");
+        println!("cargo:rustc-cfg=nxrt_resources");
+        ort_bindings = ort_bindings
+            .clang_arg(format!("-I{}", include.display()))
+            .clang_arg("-DNXRT_RESOURCE_ABI=1")
+            .allowlist_type("Nxrt.*")
+            .allowlist_function("Nxrt.*")
+            .allowlist_function("nxrt_.*")
+            .allowlist_var("NXRT_.*");
+        cc::Build::new()
+            .cpp(true)
+            .file("native/arena.mm")
+            .include(&include)
+            .include(&ort_inc)
+            .include(format!("{mlx}/include"))
+            .flag("-std=c++20")
+            .flag("-fobjc-arc")
+            .flag("-fobjc-arc-exceptions")
+            .compile("nxrt_mlx_native_arena");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=Metal");
+    }
+    ort_bindings
         .generate()
-        .expect("ORT bindgen failed")
+        .expect("ORT/resource bindgen failed")
         .write_to_file(out.join("ort.rs"))
         .unwrap();
 
