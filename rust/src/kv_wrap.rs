@@ -196,9 +196,23 @@ impl Drop for Pins {
     }
 }
 
-struct Entry {
+/// The exact contiguous layout represented by a native wrap. Equal byte extents
+/// do not imply equal Array metadata.
+struct WrapDescriptor {
     ptr: usize,
     bytes: usize,
+    shape: Vec<i32>,
+    dtype: mlxsys::mlx_dtype,
+}
+
+impl WrapDescriptor {
+    fn matches(&self, ptr: usize, bytes: usize, shape: &[i32], dtype: mlxsys::mlx_dtype) -> bool {
+        self.ptr == ptr && self.bytes == bytes && self.shape == shape && self.dtype == dtype
+    }
+}
+
+struct Entry {
+    descriptor: WrapDescriptor,
     identity: Vec<Segment>,
     array: Array,
     /// Declared after `array` so the wrap is released before the objects it reads.
@@ -209,17 +223,18 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct KvWraps {
     entries: HashMap<usize, Entry>,
-    /// Buffer each input carried on its previous decode. A wrap is created only when a buffer is
-    /// seen twice in a row, so interleaved generators sharing a plan keep the per-token prefix wrap
+    /// Buffer and layout each input carried on its previous decode. A wrap is created only when
+    /// the same buffer and layout are seen twice in a row, so interleaved generators sharing a plan keep the per-token prefix wrap
     /// instead of re-wrapping whole buffers every token.
-    last_seen: HashMap<usize, usize>,
+    last_seen: HashMap<usize, WrapDescriptor>,
 }
 
 impl KvWraps {
     /// Drop wraps whose pages may no longer back their address. Call before reading any wrap.
     pub(crate) fn prune(&mut self) {
-        self.entries
-            .retain(|_, e| identity(e.ptr, e.bytes).as_ref() == Some(&e.identity));
+        self.entries.retain(|_, e| {
+            identity(e.descriptor.ptr, e.descriptor.bytes).as_ref() == Some(&e.identity)
+        });
     }
 
     /// The whole-buffer no-copy wrap of ctx input `index` at `data`, if it is (or now becomes)
@@ -241,10 +256,24 @@ impl KvWraps {
         let hit = self
             .entries
             .get(&index)
-            .is_some_and(|e| e.ptr == ptr && e.bytes == bytes);
+            .is_some_and(|e| e.descriptor.matches(ptr, bytes, shape, dtype));
         if !hit {
             self.entries.remove(&index);
-            let repeat = self.last_seen.insert(index, ptr) == Some(ptr);
+            let repeat = self
+                .last_seen
+                .get(&index)
+                .is_some_and(|previous| previous.matches(ptr, bytes, shape, dtype));
+            if !repeat {
+                self.last_seen.insert(
+                    index,
+                    WrapDescriptor {
+                        ptr,
+                        bytes,
+                        shape: shape.to_vec(),
+                        dtype,
+                    },
+                );
+            }
             if !repeat || bytes == 0 || !ptr.is_multiple_of(PAGE) {
                 return None;
             }
@@ -259,8 +288,12 @@ impl KvWraps {
             self.entries.insert(
                 index,
                 Entry {
-                    ptr,
-                    bytes,
+                    descriptor: WrapDescriptor {
+                        ptr,
+                        bytes,
+                        shape: shape.to_vec(),
+                        dtype,
+                    },
                     identity,
                     array,
                     _pins: pins,
@@ -341,6 +374,46 @@ mod tests {
             "a replaced interior page drops the wrap"
         );
         unsafe { libc::munmap(p, bytes) };
+    }
+
+    #[test]
+    fn equal_bytes_with_a_new_shape_do_not_reuse_old_metadata() {
+        let bytes = 4 * PAGE;
+        let p = map(bytes, std::ptr::null_mut(), false);
+        unsafe { std::ptr::write_bytes(p.cast::<u8>(), 1, bytes) };
+        let dtype = mlxsys::mlx_dtype__MLX_FLOAT16;
+        let first_shape = [1, 1, i32::try_from(bytes / 2).unwrap(), 1];
+        let next_shape = [1, 2, i32::try_from(bytes / 4).unwrap(), 1];
+        let mut wraps = KvWraps::default();
+        assert!(wraps.get(0, p, &first_shape, dtype).is_none());
+        assert!(wraps.get(0, p, &first_shape, dtype).is_some());
+        assert!(wraps.get(0, p, &next_shape, dtype).is_none());
+        let (array, created) = wraps.get(0, p, &next_shape, dtype).unwrap();
+        assert!(created);
+        assert_eq!(array.shape(), next_shape.map(i64::from));
+        assert!(!wraps.get(0, p, &next_shape, dtype).unwrap().1);
+        drop(wraps);
+        assert_eq!(unsafe { libc::munmap(p, bytes) }, 0);
+    }
+
+    #[test]
+    fn equal_bytes_with_a_new_dtype_do_not_reuse_old_metadata() {
+        let bytes = 4 * PAGE;
+        let p = map(bytes, std::ptr::null_mut(), false);
+        unsafe { std::ptr::write_bytes(p.cast::<u8>(), 1, bytes) };
+        let first_dtype = mlxsys::mlx_dtype__MLX_FLOAT16;
+        let next_dtype = mlxsys::mlx_dtype__MLX_BFLOAT16;
+        let shape = [i32::try_from(bytes / 2).unwrap()];
+        let mut wraps = KvWraps::default();
+        assert!(wraps.get(0, p, &shape, first_dtype).is_none());
+        assert!(wraps.get(0, p, &shape, first_dtype).is_some());
+        assert!(wraps.get(0, p, &shape, next_dtype).is_none());
+        let (array, created) = wraps.get(0, p, &shape, next_dtype).unwrap();
+        assert!(created);
+        assert_eq!(array.dtype(), next_dtype);
+        assert!(!wraps.get(0, p, &shape, next_dtype).unwrap().1);
+        drop(wraps);
+        assert_eq!(unsafe { libc::munmap(p, bytes) }, 0);
     }
 
     #[test]
