@@ -31,6 +31,9 @@ jobs:
           rustup default stable
           cargo fmt --version
 
+      - name: Check dependency bootstrap contracts
+        run: python3 -m unittest discover -s tests/build -p 'test_*.py'
+
       - name: Check formatting
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 

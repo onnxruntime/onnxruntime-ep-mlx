@@ -68,3 +68,10 @@ Use `session.get_inputs()` to inspect the required input names, shapes, and type
 
 See [shared immutable initializers](docs/SHARED_INITIALIZERS.md) for cross-session
 weight ownership, lifecycle tests and the diagnostic switch.
+
+### Scoped allocator dependency
+
+The pinned setup script applies the packaged [MLX allocator patch](rust/patches/README.md)
+before building MLX. Cache identity includes its SHA-256, including in CI; a prefix
+with a different patch identity is rejected. Use the setup script from this
+checkout or source distribution to produce the selected MLX prefix.
