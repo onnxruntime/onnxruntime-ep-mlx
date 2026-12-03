@@ -3,7 +3,8 @@
 //! A [`SubgraphComputeInfo`] owns exactly one [`Plan`]. Its run gate serializes
 //! mutable plan/cache access and prevents MLX's thread-affine evaluator from being
 //! called by a foreign thread. The plan contains no raw ORT pointer; ABI pointers
-//! are used only for the duration of one Compute call.
+//! for individual graph/context views are used only during their callback;
+//! negotiated immutable host API tables belong to the compiled callback owner.
 
 use std::ffi::{CString, c_void};
 use std::ptr;
@@ -36,6 +37,10 @@ pub(crate) unsafe fn compile(
 ) -> *mut ort::OrtStatus {
     unsafe {
         let api = &*ort_api;
+        let host = match crate::resources::HostApis::negotiate(ort_api) {
+            Ok(host) => host,
+            Err(message) => return ep_fail_status(api, message),
+        };
         for index in 0..count {
             let graph = *graphs.add(index);
             let fused_node = *fused_nodes.add(index);
@@ -46,8 +51,8 @@ pub(crate) unsafe fn compile(
                         plan.prefill.enabled = false;
                         plan.general.enabled = false;
                     }
-                    *node_compute_infos.add(index) =
-                        SubgraphComputeInfo::new(ort_api, plan) as *mut ort::OrtNodeComputeInfo;
+                    *node_compute_infos.add(index) = SubgraphComputeInfo::new(ort_api, host, plan)
+                        as *mut ort::OrtNodeComputeInfo;
                 }
                 Err(message) => {
                     let message = CString::new(message)
@@ -85,6 +90,7 @@ pub(crate) unsafe fn release_node_compute_infos(
 struct SubgraphComputeInfo {
     base: ort::OrtNodeComputeInfo,
     ort_api: *const ort::OrtApi,
+    host: crate::resources::HostApis,
     // MLX default streams are thread-local, so the run-owner thread resolves its own on first
     // Compute; a stream from the EP-construction thread fails to evaluate on any other thread.
     run_stream: Mutex<Option<Stream>>,
@@ -96,7 +102,11 @@ struct SubgraphComputeInfo {
 }
 
 impl SubgraphComputeInfo {
-    fn new(ort_api: *const ort::OrtApi, plan: Plan) -> *mut SubgraphComputeInfo {
+    fn new(
+        ort_api: *const ort::OrtApi,
+        host: crate::resources::HostApis,
+        plan: Plan,
+    ) -> *mut SubgraphComputeInfo {
         let mut base: ort::OrtNodeComputeInfo = unsafe { std::mem::zeroed() };
         base.ort_version_supported = ORT_API_VERSION;
         base.CreateState = Some(create_state);
@@ -105,6 +115,7 @@ impl SubgraphComputeInfo {
         Box::into_raw(Box::new(Self {
             base,
             ort_api,
+            host,
             run_stream: Mutex::new(None),
             decode_stream: Mutex::new(None),
             run_gate: RunGate::new(),
@@ -119,14 +130,20 @@ impl SubgraphComputeInfo {
 /// calls, but a fused subgraph's cache and eager arena are mutable, so each call
 /// first enters this gate and only then borrows the plan.
 struct RunGate {
-    owner_thread: Mutex<Option<ThreadId>>,
+    owner_thread: Mutex<RunOwner>,
     serial: Mutex<()>,
+}
+
+enum RunOwner {
+    Unbound,
+    Bound(ThreadId),
+    CompletionFailed,
 }
 
 impl RunGate {
     fn new() -> Self {
         Self {
-            owner_thread: Mutex::new(None),
+            owner_thread: Mutex::new(RunOwner::Unbound),
             serial: Mutex::new(()),
         }
     }
@@ -138,9 +155,10 @@ impl RunGate {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         match *owner {
-            None => *owner = Some(current),
-            Some(thread) if thread == current => {}
-            Some(thread) => {
+            RunOwner::CompletionFailed => return Err("onnxruntime-mlx: this compiled state is quarantined because device completion failed; recreate the InferenceSession before submitting more work".into()),
+            RunOwner::Unbound => *owner = RunOwner::Bound(current),
+            RunOwner::Bound(thread) if thread == current => {}
+            RunOwner::Bound(thread) => {
                 return Err(format!(
                     "onnxruntime-mlx: this InferenceSession first ran on thread {thread:?} but Run() \
                      was called from {current:?}. MLX eval is thread-affine — use one \
@@ -150,6 +168,13 @@ impl RunGate {
         }
         drop(owner);
         Ok(self.acquire_serial())
+    }
+
+    fn invalidate_completion(&self) {
+        *self
+            .owner_thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = RunOwner::CompletionFailed;
     }
 
     fn acquire_serial(&self) -> MutexGuard<'_, ()> {
@@ -187,13 +212,115 @@ unsafe fn compute_impl(
 ) -> *mut ort::OrtStatus {
     unsafe {
         let info = &*(state as *const SubgraphComputeInfo);
-        let api = &*info.ort_api;
+        let api = info.ort_api;
+        // Keep serialization and thread affinity through exception completion,
+        // not merely until the evaluator returns its first error.
         let _run = match info.run_gate.enter() {
             Ok(guard) => guard,
-            Err(message) => return ep_fail_status(api, message),
+            Err(message) => return ep_fail_status(&*api, message),
         };
+        let resources = match crate::resources::OperationResources::from_context(&info.host, kctx) {
+            Ok(resources) => resources,
+            Err(error) => return ep_fail_status(&*api, error),
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resources.with_scope(crate::resources::Class::Step, || {
+                let status = compute_body(state, kctx, &resources);
+                if status.is_null() {
+                    return Ok(());
+                }
+                // Consume the body status before scope finalization can fail.
+                let text = ((*api).GetErrorMessage.unwrap())(status);
+                let message = if text.is_null() {
+                    "MLX Compute returned an error without a diagnostic".into()
+                } else {
+                    std::ffi::CStr::from_ptr(text)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                ((*api).ReleaseStatus.unwrap())(status);
+                Err(message)
+            })
+        }));
+        let error = match outcome {
+            Ok(Ok(())) => return ptr::null_mut(),
+            Ok(Err(error)) => error,
+            Err(payload) => format!(
+                "MLX Compute panicked: {}",
+                crate::panic_payload_message(&payload)
+            ),
+        };
+        match complete_failed_compute(info) {
+            Ok(()) => ep_fail_status(&*api, error),
+            Err(completion) => {
+                info.run_gate.invalidate_completion();
+                let quarantine = resources
+                    .invalidate_input_completion()
+                    .err()
+                    .map(|error| format!("; {error}"))
+                    .unwrap_or_default();
+                ep_fail_status(
+                    &*api,
+                    format!(
+                        "{error}; {completion}; invalidation requested for every registered original input{quarantine}; unregistered storage has no host quarantine guarantee; recreate the provider and do not reuse storage with unproven completion"
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// Failure-only barrier for the streams this EP can submit to. Never hold the
+/// plan lock while waiting, and attempt every stream even after a failed join.
+fn complete_failed_compute(info: &SubgraphComputeInfo) -> Result<(), String> {
+    #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+    if crate::completion_probe::fail_join() {
+        return Err("injected completion join failure after async encode".into());
+    }
+    let mut failures = Vec::new();
+    for (name, stream) in [("run", &info.run_stream), ("decode", &info.decode_stream)] {
+        let stream = stream.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(stream) = stream.as_ref()
+            && unsafe { crate::sys::mlx::mlx_synchronize(stream.as_raw()) } != 0
+        {
+            failures.push(name);
+        }
+    }
+    // CPU import/fallback work and default GPU operations may precede work on
+    // the dedicated decode stream. These defaults belong to this run thread.
+    let cpu = Stream::new_default_cpu();
+    if unsafe { crate::sys::mlx::mlx_synchronize(cpu.as_raw()) } != 0 {
+        failures.push("default CPU");
+    }
+    let mut gpu_available = false;
+    if unsafe { crate::sys::mlx::mlx_metal_is_available(&mut gpu_available) } != 0 {
+        failures.push("Metal availability query");
+    } else if gpu_available {
+        let gpu = Stream::new_default_gpu();
+        if unsafe { crate::sys::mlx::mlx_synchronize(gpu.as_raw()) } != 0 {
+            failures.push("default GPU");
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "MLX could not prove completion on {} streams",
+            failures.join(", ")
+        ))
+    }
+}
+
+unsafe fn compute_body(
+    state: *mut c_void,
+    kctx: *mut ort::OrtKernelContext,
+    resources: &crate::resources::OperationResources,
+) -> *mut ort::OrtStatus {
+    unsafe {
+        let info = &*(state as *const SubgraphComputeInfo);
+        let api = &*info.ort_api;
         let mut plan = info.plan.lock().unwrap_or_else(|error| error.into_inner());
-        plan.kv_wraps.prune();
+        plan.input_wraps.prune();
         let seq_len = crate::compiled::detect_seq_len(info.ort_api, kctx, &plan);
         let generation_key =
             crate::compiled::detect_attention_generation_key(info.ort_api, kctx, &plan);
@@ -225,6 +352,16 @@ unsafe fn compute_impl(
                 .as_raw()
         };
 
+        #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+        {
+            let probe_stream = Stream::retained(stream);
+            let outcome = probe_stream.and_then(|stream| {
+                crate::completion_probe::inject(resources, info.ort_api, kctx, &stream)
+            });
+            if let Err(error) = outcome {
+                return ep_fail_status(api, error);
+            }
+        }
         let tr = crate::trace::tracer();
         tr.note_thread("mlx.ep.compute");
         let _region = tr.subgraph_region(plan.nodes.len());
@@ -239,6 +376,7 @@ unsafe fn compute_impl(
                 info.ort_api,
                 kctx,
                 stream,
+                resources,
             ) {
                 Ok(true) => {
                     tr.record_compute_path(
@@ -261,6 +399,7 @@ unsafe fn compute_impl(
                 info.ort_api,
                 kctx,
                 stream,
+                resources,
             ) {
                 Ok(true) => {
                     let key = seq_len
@@ -286,6 +425,7 @@ unsafe fn compute_impl(
                 info.ort_api,
                 kctx,
                 stream,
+                resources,
             ) {
                 Ok(true) => {
                     let key = if tr.active() {
@@ -314,7 +454,7 @@ unsafe fn compute_impl(
             }
         }
 
-        let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream);
+        let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream, resources);
         match context.execute() {
             Ok(()) => {
                 tr.record_compute_path(
@@ -410,6 +550,18 @@ mod tests {
             otype,
         });
         node
+    }
+
+    #[test]
+    fn completion_failure_permanently_rejects_compiled_state_reentry() {
+        let gate = RunGate::new();
+        let run = gate.enter().unwrap();
+        gate.invalidate_completion();
+        drop(run);
+        let error = gate.enter().unwrap_err();
+        assert!(error.contains("quarantined"));
+        assert!(error.contains("recreate the InferenceSession"));
+        assert!(gate.enter().is_err());
     }
 
     #[test]

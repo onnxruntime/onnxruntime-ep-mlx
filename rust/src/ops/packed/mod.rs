@@ -1811,6 +1811,7 @@ mod tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
 
         let input = [1u8, 2, 3, 31, 0, 16];
@@ -1965,6 +1966,7 @@ mod tests {
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     stream.as_raw(),
+                    &crate::resources::OperationResources::UNMANAGED,
                 );
                 let x = ctx.keep(Array::from_data(
                     input.as_ptr().cast(),
@@ -2058,6 +2060,7 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             let x = ctx.keep(Array::from_data(
                 payload.as_ptr().cast(),

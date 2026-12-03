@@ -19,13 +19,15 @@
 
 mod capability;
 mod compiled;
+#[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+mod completion_probe;
 mod config;
 mod device;
 mod engine;
 mod ep;
 mod factory;
 mod host_bytes;
-mod kv_wrap;
+mod input_wrap;
 mod logging;
 mod memory;
 mod mlx;
@@ -34,6 +36,7 @@ mod ort_graph;
 mod partition;
 mod plan_builder;
 mod registry;
+mod resources;
 mod runtime;
 mod shared_initializers;
 mod sys;
@@ -177,6 +180,21 @@ pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *m
         factory::release_factory(factory);
     }
     ptr::null_mut()
+}
+
+/// Native arena factory export for nxrt's explicitly financed resource path.
+///
+/// # Safety
+/// Outputs/error buffers must be writable for their declared sizes.
+#[cfg(nxrt_resources)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_get_native_arena_factory(
+    version: u32,
+    out: *mut *const ort::NxrtNativeArenaFactory,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> i32 {
+    unsafe { ort::nxrt_mlx_get_native_arena_factory(version, out, error, error_capacity) }
 }
 
 #[cfg(test)]

@@ -1023,6 +1023,7 @@ mod tests {
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     stream.as_raw(),
+                    &crate::resources::OperationResources::UNMANAGED,
                 );
                 let mut node = NodeDesc::new(
                     "GroupedMatMul".into(),
@@ -1123,6 +1124,7 @@ mod tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
         let mut node = NodeDesc::new(
             "GroupedMatMul".into(),
@@ -1291,6 +1293,7 @@ mod schema_contract_tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             let encode = |values: &[i128]| -> Vec<u8> {
                 values
@@ -1415,6 +1418,7 @@ mod schema_contract_tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             bind_float(
                 &mut ctx,
@@ -1457,6 +1461,7 @@ mod schema_contract_tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             bind_float(&mut ctx, "x", &[2, 3], &[1., 2., 3., 4., 5., 6.]);
             bind_float(

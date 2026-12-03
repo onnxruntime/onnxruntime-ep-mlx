@@ -1159,6 +1159,7 @@ mod schema_contract_tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             let values = [
                 0.0f32,
@@ -1234,6 +1235,7 @@ mod schema_contract_tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             let values = [-0.0f64, 1e-4, -1e-4, 1e-20];
             let x = if cpu {

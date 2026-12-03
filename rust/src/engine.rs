@@ -260,6 +260,7 @@ pub const GQA_VALID_PAST_KEY: &str = "__gqa_valid_past";
 /// It lives in a stable `Box` on the plan (`CompiledSubgraph::payload`) so its address — captured by
 /// the base closure at build time — stays valid for the plan's lifetime.
 pub struct TracePayload {
+    pub resources: *const crate::resources::OperationResources,
     pub plan: *mut Plan,
     pub ort_api: *const ort::OrtApi,
     pub kctx: *mut ort::OrtKernelContext,
@@ -414,9 +415,6 @@ pub struct CompiledSubgraph {
     pub ext_outputs: Vec<OutRef>,
     /// Extra partial outputs checked for workspace size before compiled evaluation.
     pub workspace_guards: usize,
-    /// Transient MLX handles created during the trace; the compiled graph references them after the
-    /// thunk returns, so they must outlive it (freed once with the plan).
-    pub trace_transient: Vec<Array>,
     /// Stable payload for the trace thunk (self-referential to the enclosing plan).
     pub payload: Option<Box<TracePayload>>,
     // ---- rope_as_data / kv_alias state (empty/default when those features are off) ----
@@ -457,7 +455,6 @@ impl CompiledSubgraph {
             dyn_inputs: Vec::new(),
             ext_outputs: Vec::new(),
             workspace_guards: 0,
-            trace_transient: Vec::new(),
             payload: None,
             synth_ropes: Vec::new(),
             rope_past_ctx_index: -1,
@@ -475,6 +472,8 @@ impl CompiledSubgraph {
 /// Persistent per-subgraph MLX state: the topo-ordered nodes plus the persistent cache of
 /// wrapped/repacked constant arrays (keyed by name, reused across runs — freed with the plan).
 pub struct Plan {
+    pub(crate) immutable_inputs:
+        HashMap<crate::resources::ImmutableInputKey, Vec<crate::resources::ImmutableInput>>,
     pub nodes: Vec<NodeDesc>,
     pub cache: HashMap<String, Array>,
     /// Keeps shared immutable storage alive while per-plan handles may be used or traced.
@@ -496,7 +495,7 @@ pub struct Plan {
     /// Size bucket of the last valid-prefix decode transients (see `compiled::apply`).
     pub narrow_kv_bucket: usize,
     /// Persistent whole-buffer wraps of the `narrow_kv_inputs` reused across decode tokens.
-    pub kv_wraps: crate::kv_wrap::KvWraps,
+    pub input_wraps: crate::input_wrap::InputWraps,
     /// Compiled-decode fast-path state (shapeless + decode features; see [`CompiledConfig::decode`]).
     pub compiled: CompiledSubgraph,
     /// Compiled-prefill fast-path state (shape-keyed + decode features; see [`CompiledConfig::prefill`]).
@@ -723,6 +722,7 @@ impl Plan {
             nodes,
             cache: HashMap::new(),
             shared_initializers: Vec::new(),
+            immutable_inputs: HashMap::new(),
             native_attention_decode,
             dedicated_decode_stream: dedicated_decode_stream && !requires_cpu_stream,
             requires_cpu_stream,
@@ -731,7 +731,7 @@ impl Plan {
             narrow_shared_kv: !narrow_kv_inputs.is_empty(),
             narrow_kv_inputs,
             narrow_kv_bucket: 0,
-            kv_wraps: Default::default(),
+            input_wraps: Default::default(),
             compiled: CompiledSubgraph::new(CompiledConfig::decode()),
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
@@ -850,6 +850,7 @@ pub struct HostBytes {
 /// Per-Compute execution context: builds the MLX graph for one forward pass, evals once, copies out.
 /// Handlers receive `&mut TranslationContext` and use Resolve/Bind + the MLX op helpers.
 pub struct TranslationContext<'a> {
+    resources: &'a crate::resources::OperationResources,
     plan: &'a mut Plan,
     ort_api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
@@ -935,8 +936,10 @@ impl<'a> TranslationContext<'a> {
         ort_api: *const ort::OrtApi,
         kctx: *mut ort::OrtKernelContext,
         stream: mlxsys::mlx_stream,
+        resources: &'a crate::resources::OperationResources,
     ) -> Self {
         TranslationContext {
+            resources,
             plan,
             ort_api,
             kctx,
@@ -1118,12 +1121,25 @@ impl<'a> TranslationContext<'a> {
         self.plan.cache.get(key).map(|a| a.as_raw())
     }
 
-    /// Insert an owning array into the persistent plan cache under `key` (freed with the plan) and
-    /// return its borrowed raw handle. Use only for genuinely constant (initializer) data.
-    pub fn cache_put(&mut self, key: String, a: Array) -> mlxsys::mlx_array {
-        let raw = a.as_raw();
-        self.plan.cache.insert(key, a);
-        raw
+    pub fn build_cached(
+        &mut self,
+        key: String,
+        class: crate::resources::Class,
+        build: impl FnOnce(&mut Self) -> Result<Array, MlxError>,
+    ) -> Result<mlxsys::mlx_array, MlxError> {
+        if let Some(array) = self.plan.cache.get(&key) {
+            return Ok(array.as_raw());
+        }
+        let resources = self.resources;
+        let array = resources.with_scope(class, || {
+            let array = build(self)?;
+            let status = unsafe { mlxsys::mlx_array_eval(array.as_raw()) };
+            if status != 0 { return Err(format!("MLX: evaluation of persistent cache {key:?} in {class:?} scope failed; check arena capacity and the source tensor")); }
+            Ok(array)
+        })?;
+        let raw = array.as_raw();
+        self.plan.cache.insert(key, array);
+        Ok(raw)
     }
 
     fn runtime_input_array(&mut self, data: *const c_void, shape: &[i32], dtype: u32) -> Array {
@@ -1153,13 +1169,17 @@ impl<'a> TranslationContext<'a> {
     ) -> Result<Array, MlxError> {
         if input.source == Src::Initializer
             && let Some(init) = &input.init
-            && let Some(shared) = crate::shared_initializers::get_view(init, shape, dtype)?
+            && let Some(shared) =
+                crate::shared_initializers::get_view(init, shape, dtype, self.resources)?
         {
             let handle = shared.array.retained()?;
             self.plan.shared_initializers.push(shared);
             return Ok(handle);
         }
-        Ok(initializer_array(input, data, shape, dtype))
+        self.resources
+            .with_scope(crate::resources::Class::Weights, || {
+                Ok(initializer_array(input, data, shape, dtype))
+            })
     }
 
     pub(crate) fn derived_initializer_array(
@@ -1170,17 +1190,21 @@ impl<'a> TranslationContext<'a> {
         dtype: u32,
     ) -> Result<Array, MlxError> {
         if input.source == Src::Initializer
-            && let Some(shared) = crate::shared_initializers::get_derived(data, shape, dtype)?
+            && let Some(shared) =
+                crate::shared_initializers::get_derived(data, shape, dtype, self.resources)?
         {
             let handle = shared.array.retained()?;
             self.plan.shared_initializers.push(shared);
             return Ok(handle);
         }
-        Ok(Array::from_data(
-            data.as_ptr().cast(),
-            shape,
-            mlx_dtype_from_onnx(dtype),
-        ))
+        self.resources
+            .with_scope(crate::resources::Class::Weights, || {
+                Ok(Array::from_data(
+                    data.as_ptr().cast(),
+                    shape,
+                    mlx_dtype_from_onnx(dtype),
+                ))
+            })
     }
 
     /// Borrow an arena-owned intermediate from this graph translation.
@@ -1267,14 +1291,15 @@ impl<'a> TranslationContext<'a> {
         if let Some(cached) = self.cache_get(&key) {
             return Ok(cached);
         }
-        let mut raw = unsafe { mlxsys::mlx_array_new() };
-        let rc = unsafe { mlxsys::mlx_contiguous(&mut raw, a, false, self.stream) };
-        let packed = Array::from_raw(raw);
-        if rc != 0 {
-            return Err("MLX frozen layout packing failed".into());
-        }
-        packed.eval();
-        Ok(self.cache_put(key, packed))
+        self.build_cached(key, crate::resources::Class::Weights, |ctx| {
+            let mut raw = unsafe { mlxsys::mlx_array_new() };
+            let rc = unsafe { mlxsys::mlx_contiguous(&mut raw, a, false, ctx.stream) };
+            let packed = Array::from_raw(raw);
+            if rc != 0 {
+                return Err("MLX frozen layout packing failed".into());
+            }
+            Ok(packed)
+        })
     }
 
     pub fn write_back_input_rows(
@@ -1532,14 +1557,41 @@ impl<'a> TranslationContext<'a> {
                     .iter()
                     .map(|&d| dim_i32(d))
                     .collect::<Result<_, _>>()?;
+                if let Some(imported) = self.resources.try_import_immutable_input(
+                    r.ctx_index,
+                    &ishape,
+                    mlx_dtype_from_onnx(dtype),
+                    &mut self.plan.immutable_inputs,
+                )? {
+                    self.env.insert(r.name.clone(), imported);
+                    return Ok(imported);
+                }
                 if r.constant {
                     // Runtime ctx-input buffers are valid only for this Compute call. Keep the
                     // defensive copy for compatibility with plans built by older ORT behavior.
-                    let arr = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
-                    let raw = arr.as_raw();
-                    self.plan.cache.insert(r.name.clone(), arr);
-                    Ok(raw)
+                    self.build_cached(r.name.clone(), crate::resources::Class::Weights, |_| {
+                        Ok(Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype)))
+                    })
                 } else {
+                    let wrap = self.plan.input_wraps.registered(
+                        r.ctx_index,
+                        data,
+                        &ishape,
+                        mlx_dtype_from_onnx(dtype),
+                        self.resources,
+                    )?;
+                    if self.resources.has_input_backing_api() {
+                        crate::trace::tracer().record_input_wrap(
+                            r.ctx_index,
+                            wrap.as_ref().map(|&(_, created)| created),
+                        );
+                    }
+                    if let Some((array, _)) = wrap {
+                        self.borrowed_runtime_inputs = true;
+                        let raw = array.as_raw();
+                        self.env.insert(r.name.clone(), raw);
+                        return Ok(raw);
+                    }
                     // Owned small inputs can outlive Compute; borrowed large inputs still require
                     // synchronous evaluation before ORT may reuse their zero-copy buffers.
                     let arr = self.runtime_input_array(data, &ishape, dtype);
@@ -1571,17 +1623,23 @@ impl<'a> TranslationContext<'a> {
                     .iter()
                     .map(|&d| dim_i32(d))
                     .collect::<Result<_, _>>()?;
-                if let Some(shared) = crate::shared_initializers::get(init, &ishape)? {
+                if let Some(shared) =
+                    crate::shared_initializers::get(init, &ishape, self.resources)?
+                {
                     let handle = shared.array.retained()?;
                     let raw = handle.as_raw();
                     self.plan.shared_initializers.push(shared);
                     self.plan.cache.insert(cache_key, handle);
                     return Ok(raw);
                 }
-                let arr = initializer_array(r, init.data, &ishape, mlx_dtype_from_onnx(init.dtype));
-                let raw = arr.as_raw();
-                self.plan.cache.insert(cache_key, arr);
-                Ok(raw)
+                self.build_cached(cache_key, crate::resources::Class::Weights, |_| {
+                    Ok(initializer_array(
+                        r,
+                        init.data,
+                        &ishape,
+                        mlx_dtype_from_onnx(init.dtype),
+                    ))
+                })
             }
             Src::Absent => Err("MLX: absent input".to_string()),
         }
@@ -1663,10 +1721,13 @@ impl<'a> TranslationContext<'a> {
         } else if bytes == 0 {
             self.zeros(&storage_shape, mlxsys::mlx_dtype__MLX_UINT8)?
         } else if r.source == Src::Initializer || r.constant {
-            let array = Array::from_data(host.data, &storage_shape, mlxsys::mlx_dtype__MLX_UINT8);
-            let raw = array.as_raw();
-            self.plan.cache.insert(cache_key, array);
-            raw
+            self.build_cached(cache_key, crate::resources::Class::Weights, |_| {
+                Ok(Array::from_data(
+                    host.data,
+                    &storage_shape,
+                    mlxsys::mlx_dtype__MLX_UINT8,
+                ))
+            })?
         } else {
             let array = self.runtime_input_array(
                 host.data,
@@ -1742,19 +1803,17 @@ impl<'a> TranslationContext<'a> {
             array.as_raw()
         } else if count == 0 {
             self.zeros(&shape, mlxsys::mlx_dtype__MLX_UINT8)?
-        } else if r.source == Src::Initializer || r.constant || misaligned {
-            let array = if r.source == Src::Initializer && !misaligned {
-                initializer_array(r, host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8)
-            } else {
-                Array::from_data(host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8)
-            };
-            let raw = array.as_raw();
-            if r.source == Src::Initializer || r.constant {
-                self.plan.cache.insert(cache_key, array);
-                raw
-            } else {
-                self.keep_input(array)
-            }
+        } else if r.source == Src::Initializer || r.constant {
+            self.build_cached(cache_key, crate::resources::Class::Weights, |_| {
+                Ok(if r.source == Src::Initializer && !misaligned {
+                    initializer_array(r, host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8)
+                } else {
+                    Array::from_data(host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8)
+                })
+            })?
+        } else if misaligned {
+            let array = Array::from_data(host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8);
+            self.keep_input(array)
         } else {
             let array = self.runtime_input_array(host.data, &shape, uint8);
             self.keep_input(array)
@@ -2067,15 +2126,15 @@ impl<'a> TranslationContext<'a> {
         if let Some(casted) = self.cache_get(&key) {
             return Ok(casted);
         }
-        let mut raw = unsafe { mlxsys::mlx_array_new() };
-        let rc = unsafe { mlxsys::mlx_astype(&mut raw, a, t, self.stream) };
-        if rc != 0 {
-            unsafe { mlxsys::mlx_array_free(raw) };
-            return Err("mlx_astype failed".to_string());
-        }
-        let casted = Array::from_raw(raw);
-        casted.eval();
-        Ok(self.cache_put(key, casted))
+        self.build_cached(key, crate::resources::Class::Weights, |ctx| {
+            let mut raw = unsafe { mlxsys::mlx_array_new() };
+            let rc = unsafe { mlxsys::mlx_astype(&mut raw, a, t, ctx.stream) };
+            let array = Array::from_raw(raw);
+            if rc != 0 {
+                return Err("MLX: persistent constant cast failed".into());
+            }
+            Ok(array)
+        })
     }
 
     /// `zeros_like(a)`.
@@ -2824,12 +2883,6 @@ impl<'a> TranslationContext<'a> {
         self.env.get(name).copied()
     }
 
-    /// Take ownership of this run's transient arena (handing it to the plan so the compiled graph's
-    /// handles outlive the trace). Leaves the context arena empty.
-    pub(crate) fn take_arena(&mut self) -> Vec<Array> {
-        std::mem::take(&mut self.arena)
-    }
-
     /// Translate every node into MLX ops (no eval) and return the cast external boundary outputs as
     /// a fresh vector — the body of a compiled closure trace (decode, prefill, or general). Unlike
     /// [`Self::execute`] this does NOT eval or copy out; the compiled closure defers evaluation to the
@@ -2894,26 +2947,29 @@ impl<'a> TranslationContext<'a> {
     /// i.e. `rotate_half([x1,x2]) = [-x2, x1]` with `half = hd/2`. Built once (fp32) and cached on the
     /// plan. Lets the compiled decode graph do rotate-half with a matmul instead of a Slice (which
     /// shapeless `mlx_compile` cannot shape-infer). The caller casts it to the operand dtype.
-    pub fn rotate_half_matrix(&mut self, hd: i32, half: i32) -> mlxsys::mlx_array {
+    pub fn rotate_half_matrix(
+        &mut self,
+        hd: i32,
+        half: i32,
+    ) -> Result<mlxsys::mlx_array, MlxError> {
         let key = format!("__rope_rotate_half_{hd}");
-        if let Some(a) = self.plan.cache.get(&key) {
-            return a.as_raw();
-        }
-        let n = (hd as usize) * (hd as usize);
-        let mut m = vec![0.0f32; n];
-        for i in 0..(half as usize) {
-            let hd_u = hd as usize;
-            let half_u = half as usize;
-            m[(i + half_u) * hd_u + i] = -1.0; // col i (<half) picks -x[i+half]
-            m[i * hd_u + (i + half_u)] = 1.0; // col i+half picks  x[i]
-        }
-        let shp = [hd, hd];
-        let arr = Array::from_data(
-            m.as_ptr() as *const c_void,
-            &shp,
-            mlxsys::mlx_dtype__MLX_FLOAT32,
-        );
-        self.cache_put(key, arr)
+        self.build_cached(key, crate::resources::Class::Session, |_| {
+            let n = (hd as usize) * (hd as usize);
+            let mut m = vec![0.0f32; n];
+            for i in 0..(half as usize) {
+                let hd_u = hd as usize;
+                let half_u = half as usize;
+                m[(i + half_u) * hd_u + i] = -1.0; // col i (<half) picks -x[i+half]
+                m[i * hd_u + (i + half_u)] = 1.0; // col i+half picks  x[i]
+            }
+            let shp = [hd, hd];
+            let arr = Array::from_data(
+                m.as_ptr() as *const c_void,
+                &shp,
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            );
+            Ok(arr)
+        })
     }
 
     /// Translate every node, cast+collect boundary outputs, one `mlx_eval`, copy each output back
@@ -3491,6 +3547,7 @@ mod tests {
             mlxsys::mlx_stream {
                 ctx: std::ptr::null_mut(),
             },
+            &crate::resources::OperationResources::UNMANAGED,
         )
     }
 
@@ -3690,6 +3747,7 @@ mod frozen_view_tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
         let mut cast = NodeDesc::new("Cast".into(), "".into(), 25, CompileShapeSafety::Shapeless);
         cast.inputs.push(TensorRef {

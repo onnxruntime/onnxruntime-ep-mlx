@@ -19,6 +19,10 @@ exclude = ["*.py"]
 name = "onnxruntime_mlx_ep"
 crate-type = ["cdylib"]
 
+[features]
+# Fault injection is available only in explicitly built integration fixtures.
+completion-test-probe = []
+
 [dependencies]
 # Structured logging facade — zero-cost when the log level is disabled at
 # compile time (via `max_level_*` features) or when no logger is installed.

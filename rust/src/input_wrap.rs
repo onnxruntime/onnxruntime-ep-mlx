@@ -1,4 +1,5 @@
-//! Persistent no-copy wraps of borrowed shared-buffer K/V caches.
+//! Persistent no-copy wraps of explicitly registered input backings.
+//! Stock ORT shared-K/V buffers retain their separate VM identity mechanism.
 //!
 //! Compiled decode reads the valid prefix of every fixed-capacity GQA K/V buffer that the caller
 //! owns. Registering host memory with Metal (`newBufferWithBytesNoCopy`) costs time proportional to
@@ -9,7 +10,7 @@
 //! part of the range (`munmap` plus a new mapping at the same address, or `MAP_FIXED` over interior
 //! pages), the old wrap silently reads the old pages. Each wrap therefore records the VM object
 //! identity (object id and offset) of every map entry covering its whole range. Replacing any
-//! pages splits the entry and introduces a different object. [`KvWraps::prune`] runs at the start
+//! pages splits the entry and introduces a different object. [`InputWraps::prune`] runs at the start
 //! of every compute and drops wraps whose identity changed, so a stale wrap is never read and freed
 //! pages stay pinned only until the plan next runs. A Metal wrap does not keep the VM object alive,
 //! and a freed object's id is reused, so each wrap also holds a Mach memory entry over its range:
@@ -213,34 +214,178 @@ impl WrapDescriptor {
 
 struct Entry {
     descriptor: WrapDescriptor,
-    identity: Vec<Segment>,
-    array: Array,
-    /// Declared after `array` so the wrap is released before the objects it reads.
-    _pins: Pins,
+    backing: WrapBacking,
+}
+enum WrapBacking {
+    Vm {
+        array: Array,
+        identity: Vec<Segment>,
+        _pins: Pins,
+    },
+    #[cfg(nxrt_resources)]
+    Owned {
+        // Release Data before this cache's owner. Escaped Data and the native
+        // buffer independently hold the same real owner through completion.
+        // None remembers native UNSUPPORTED for this exact owner/layout, so
+        // retrying an ineligible input never clones/imports on every token.
+        array: Option<Array>,
+        owner: std::sync::Arc<crate::resources::InputOwner>,
+    },
+}
+impl Entry {
+    fn array(&self) -> Option<&Array> {
+        match &self.backing {
+            WrapBacking::Vm { array, .. } => Some(array),
+            #[cfg(nxrt_resources)]
+            WrapBacking::Owned { array, .. } => array.as_ref(),
+        }
+    }
 }
 
-/// Per-plan persistent wraps keyed by ctx input index.
+/// Per-plan mutable input wraps keyed by positional context input index.
+/// Registered ownership is never inferred from an address or model/op identity.
 #[derive(Default)]
-pub(crate) struct KvWraps {
+pub(crate) struct InputWraps {
     entries: HashMap<usize, Entry>,
-    /// Buffer and layout each input carried on its previous decode. A wrap is created only when
-    /// the same buffer and layout are seen twice in a row, so interleaved generators sharing a plan keep the per-token prefix wrap
-    /// instead of re-wrapping whole buffers every token.
+    /// Repetition controls admission timing only, never ownership identity.
+    /// Interleaved callers avoid rebuilding whole native wraps every invocation.
     last_seen: HashMap<usize, WrapDescriptor>,
 }
 
-impl KvWraps {
+impl InputWraps {
+    /// Reuse geometry storage when callers alternate backing addresses. This
+    /// admission heuristic reuses the existing per-input shape capacity.
+    fn repeated(
+        &mut self,
+        index: usize,
+        ptr: usize,
+        bytes: usize,
+        shape: &[i32],
+        dtype: mlxsys::mlx_dtype,
+    ) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.last_seen.entry(index) {
+            Entry::Occupied(mut entry) => {
+                if entry.get().matches(ptr, bytes, shape, dtype) {
+                    return true;
+                }
+                let previous = entry.get_mut();
+                previous.ptr = ptr;
+                previous.bytes = bytes;
+                previous.dtype = dtype;
+                previous.shape.clear();
+                previous.shape.extend_from_slice(shape);
+                false
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(WrapDescriptor {
+                    ptr,
+                    bytes,
+                    shape: shape.to_vec(),
+                    dtype,
+                });
+                false
+            }
+        }
+    }
     /// Drop wraps whose pages may no longer back their address. Call before reading any wrap.
     pub(crate) fn prune(&mut self) {
-        self.entries.retain(|_, e| {
-            identity(e.descriptor.ptr, e.descriptor.bytes).as_ref() == Some(&e.identity)
+        self.entries.retain(|_, e| match &e.backing {
+            WrapBacking::Vm {
+                identity: original, ..
+            } => identity(e.descriptor.ptr, e.descriptor.bytes).as_ref() == Some(original),
+            #[cfg(nxrt_resources)]
+            WrapBacking::Owned { .. } => true, // Certified physical stability, not Mach polling.
         });
     }
 
     /// The whole-buffer no-copy wrap of ctx input `index` at `data`, if it is (or now becomes)
     /// persistent, and whether this call created it. `None` leaves the caller on its per-token
     /// wrap.
-    pub(crate) fn get(
+    pub(crate) fn registered(
+        &mut self,
+        index: usize,
+        data: *const c_void,
+        shape: &[i32],
+        dtype: mlxsys::mlx_dtype,
+        resources: &crate::resources::OperationResources,
+    ) -> Result<Option<(&Array, bool)>, String> {
+        if !resources.has_input_backing_api() {
+            return Ok(None);
+        }
+        #[cfg(not(nxrt_resources))]
+        {
+            let _ = (index, data, shape, dtype);
+            Ok(None)
+        }
+        #[cfg(nxrt_resources)]
+        {
+            let ptr = data as usize;
+            let Some(bytes) = shape
+                .iter()
+                .try_fold(unsafe { mlxsys::mlx_dtype_size(dtype) }, |n, &d| {
+                    n.checked_mul(usize::try_from(d).ok()?)
+                })
+            else {
+                return Err(format!(
+                    "MLX input {index}: shape {shape:?} cannot represent a persistent wrap byte extent"
+                ));
+            };
+            let hit = if let Some(entry) = self.entries.get(&index) {
+                if entry.descriptor.matches(ptr, bytes, shape, dtype) {
+                    match &entry.backing {
+                        WrapBacking::Owned { owner, .. } => {
+                            resources.same_input_backing(index, owner)?
+                        }
+                        WrapBacking::Vm { .. } => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !hit {
+                self.entries.remove(&index);
+                let repeat = self.repeated(index, ptr, bytes, shape, dtype);
+                if !repeat || bytes == 0 {
+                    return Ok(None);
+                }
+                // Pointer/layout repetition controls only admission timing. The
+                // current checked owner is the sole lifetime/identity authority.
+                let Some(owner) = resources.retain_input_backing(index)? else {
+                    return Ok(None);
+                };
+                let array = owner.import(shape, dtype)?;
+                if array
+                    .as_ref()
+                    .is_some_and(|array| array.data_bytes() as usize != ptr)
+                {
+                    return Err(format!(
+                        "MLX input {index}: retained native import changed the checked origin pointer; reject caching a copied mutable input"
+                    ));
+                }
+                self.entries.insert(
+                    index,
+                    Entry {
+                        descriptor: WrapDescriptor {
+                            ptr,
+                            bytes,
+                            shape: shape.to_vec(),
+                            dtype,
+                        },
+                        backing: WrapBacking::Owned { array, owner },
+                    },
+                );
+            }
+            Ok(self
+                .entries
+                .get(&index)
+                .and_then(|entry| entry.array().map(|array| (array, !hit))))
+        }
+    }
+
+    pub(crate) fn unmanaged_kv(
         &mut self,
         index: usize,
         data: *const c_void,
@@ -253,27 +398,13 @@ impl KvWraps {
             .try_fold(unsafe { mlxsys::mlx_dtype_size(dtype) }, |n, &d| {
                 n.checked_mul(usize::try_from(d).ok()?)
             })?;
-        let hit = self
-            .entries
-            .get(&index)
-            .is_some_and(|e| e.descriptor.matches(ptr, bytes, shape, dtype));
+        let hit = self.entries.get(&index).is_some_and(|e| {
+            matches!(&e.backing, WrapBacking::Vm { .. })
+                && e.descriptor.matches(ptr, bytes, shape, dtype)
+        });
         if !hit {
             self.entries.remove(&index);
-            let repeat = self
-                .last_seen
-                .get(&index)
-                .is_some_and(|previous| previous.matches(ptr, bytes, shape, dtype));
-            if !repeat {
-                self.last_seen.insert(
-                    index,
-                    WrapDescriptor {
-                        ptr,
-                        bytes,
-                        shape: shape.to_vec(),
-                        dtype,
-                    },
-                );
-            }
+            let repeat = self.repeated(index, ptr, bytes, shape, dtype);
             if !repeat || bytes == 0 || !ptr.is_multiple_of(PAGE) {
                 return None;
             }
@@ -294,13 +425,17 @@ impl KvWraps {
                         shape: shape.to_vec(),
                         dtype,
                     },
-                    identity,
-                    array,
-                    _pins: pins,
+                    backing: WrapBacking::Vm {
+                        array,
+                        identity,
+                        _pins: pins,
+                    },
                 },
             );
         }
-        self.entries.get(&index).map(|e| (&e.array, !hit))
+        self.entries
+            .get(&index)
+            .and_then(|entry| entry.array().map(|array| (array, !hit)))
     }
 }
 
@@ -322,10 +457,13 @@ mod tests {
         unsafe { std::ptr::write_bytes(p.cast::<u8>(), 1, bytes) };
         let shape = [i32::try_from(bytes / 2).unwrap()];
         let dtype = mlxsys::mlx_dtype__MLX_FLOAT16;
-        let mut wraps = KvWraps::default();
-        assert!(wraps.get(0, p, &shape, dtype).is_none(), "first sighting");
+        let mut wraps = InputWraps::default();
+        assert!(
+            wraps.unmanaged_kv(0, p, &shape, dtype).is_none(),
+            "first sighting"
+        );
         let (first, created) = wraps
-            .get(0, p, &shape, dtype)
+            .unmanaged_kv(0, p, &shape, dtype)
             .expect("second sighting wraps");
         assert!(created);
         assert_eq!(first.data_bytes() as usize, p as usize, "no-copy");
@@ -351,16 +489,16 @@ mod tests {
         unsafe { std::ptr::write_bytes(p.cast::<u8>(), 1, bytes) };
         let shape = [i32::try_from(bytes / 2).unwrap()];
         let dtype = mlxsys::mlx_dtype__MLX_FLOAT16;
-        let mut wraps = KvWraps::default();
-        assert!(wraps.get(0, p, &shape, dtype).is_none());
+        let mut wraps = InputWraps::default();
+        assert!(wraps.unmanaged_kv(0, p, &shape, dtype).is_none());
         assert!(
             wraps
-                .get(0, p, &shape, dtype)
+                .unmanaged_kv(0, p, &shape, dtype)
                 .is_some_and(|(_, created)| created)
         );
         assert!(
             wraps
-                .get(0, p, &shape, dtype)
+                .unmanaged_kv(0, p, &shape, dtype)
                 .is_some_and(|(_, created)| !created)
         );
 
@@ -384,14 +522,14 @@ mod tests {
         let dtype = mlxsys::mlx_dtype__MLX_FLOAT16;
         let first_shape = [1, 1, i32::try_from(bytes / 2).unwrap(), 1];
         let next_shape = [1, 2, i32::try_from(bytes / 4).unwrap(), 1];
-        let mut wraps = KvWraps::default();
-        assert!(wraps.get(0, p, &first_shape, dtype).is_none());
-        assert!(wraps.get(0, p, &first_shape, dtype).is_some());
-        assert!(wraps.get(0, p, &next_shape, dtype).is_none());
-        let (array, created) = wraps.get(0, p, &next_shape, dtype).unwrap();
+        let mut wraps = InputWraps::default();
+        assert!(wraps.unmanaged_kv(0, p, &first_shape, dtype).is_none());
+        assert!(wraps.unmanaged_kv(0, p, &first_shape, dtype).is_some());
+        assert!(wraps.unmanaged_kv(0, p, &next_shape, dtype).is_none());
+        let (array, created) = wraps.unmanaged_kv(0, p, &next_shape, dtype).unwrap();
         assert!(created);
         assert_eq!(array.shape(), next_shape.map(i64::from));
-        assert!(!wraps.get(0, p, &next_shape, dtype).unwrap().1);
+        assert!(!wraps.unmanaged_kv(0, p, &next_shape, dtype).unwrap().1);
         drop(wraps);
         assert_eq!(unsafe { libc::munmap(p, bytes) }, 0);
     }
@@ -404,14 +542,14 @@ mod tests {
         let first_dtype = mlxsys::mlx_dtype__MLX_FLOAT16;
         let next_dtype = mlxsys::mlx_dtype__MLX_BFLOAT16;
         let shape = [i32::try_from(bytes / 2).unwrap()];
-        let mut wraps = KvWraps::default();
-        assert!(wraps.get(0, p, &shape, first_dtype).is_none());
-        assert!(wraps.get(0, p, &shape, first_dtype).is_some());
-        assert!(wraps.get(0, p, &shape, next_dtype).is_none());
-        let (array, created) = wraps.get(0, p, &shape, next_dtype).unwrap();
+        let mut wraps = InputWraps::default();
+        assert!(wraps.unmanaged_kv(0, p, &shape, first_dtype).is_none());
+        assert!(wraps.unmanaged_kv(0, p, &shape, first_dtype).is_some());
+        assert!(wraps.unmanaged_kv(0, p, &shape, next_dtype).is_none());
+        let (array, created) = wraps.unmanaged_kv(0, p, &shape, next_dtype).unwrap();
         assert!(created);
         assert_eq!(array.dtype(), next_dtype);
-        assert!(!wraps.get(0, p, &shape, next_dtype).unwrap().1);
+        assert!(!wraps.unmanaged_kv(0, p, &shape, next_dtype).unwrap().1);
         drop(wraps);
         assert_eq!(unsafe { libc::munmap(p, bytes) }, 0);
     }
@@ -426,9 +564,9 @@ mod tests {
         }
         let shape = [i32::try_from(bytes / 2).unwrap()];
         let dtype = mlxsys::mlx_dtype__MLX_FLOAT16;
-        let mut wraps = KvWraps::default();
+        let mut wraps = InputWraps::default();
         for p in [a, b, a, b] {
-            assert!(wraps.get(0, p, &shape, dtype).is_none());
+            assert!(wraps.unmanaged_kv(0, p, &shape, dtype).is_none());
         }
         for p in [a, b] {
             unsafe { libc::munmap(p, bytes) };

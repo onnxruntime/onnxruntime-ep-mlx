@@ -396,3 +396,37 @@ Historical docs and comments should point readers to this section and to [`docs/
 - `rust/src/mlx.rs` — RAII wrappers for MLX handles.
 - ORT plugin-EP C ABI: `onnxruntime_ep_c_api.h`, `RegisterExecutionProviderLibrary`, `SessionOptionsAppendExecutionProvider_V2`, `CreateEpFactories`, `ReleaseEpFactory`.
 - MLX / `mlx-c`: <https://github.com/ml-explore/mlx>.
+
+
+### Original input backing and resource negotiation
+
+Resource-enabled builds negotiate the actual host API once per compiled callback
+owner. Namespace discovery (version 0) reads only the stable size/version prefix
+until the table version is supported. A known incompatible nxrt host fails cold;
+it cannot silently become unmanaged. Stock ORT, which has no nxrt namespace,
+retains its existing unmanaged execution path. Compute only checks the current
+optional envelope and borrows its already negotiated tables.
+
+The generic `InputWraps` cache serves registered mutable inputs in compiled and
+eager execution. Persistent mutable input wrapping uses `nxrt.input_backing`, independently of
+immutable weight-source certification and workspace funding. The cache matches
+its exact pointer/range/shape/dtype and asks the host to compare the complete
+original allocation identity. Queries and hits do not retain an owner or request
+quota. A cold install retains the original allocation, then attaches that same
+owner to both MLX Data and its Metal buffer. Escaped views and submitted device
+work keep it alive independently of cache eviction. Inputs without a registered
+stable owner stay invocation-bounded under nxrt; a Mach pin cannot replace their
+original allocator or charge. Stock ORT keeps its existing VM identity/pin path.
+
+Physical lifetime is not immutable content or permission for overlapping host
+writes. The existing synchronous borrowed-input completion barrier remains
+required. Native allocation-release contexts must not own the compiled plan
+whose cache retains those allocations. Shared immutable initializer namespaces
+remain tied to actual host API instance and financing scope.
+
+Unsupported native wrapping is memoized against that same original owner and
+exact descriptor. This metadata entry still retains and charges the original
+allocation until invalidation or Plan drop; it never fabricates quota. Repeated
+unsupported hits do not retain/import again. Registered subviews can start inside
+a page: the native bridge rounds only within the owner's certified full extent.
+The mutable-input completion flag remains set on every successful cached wrap.
