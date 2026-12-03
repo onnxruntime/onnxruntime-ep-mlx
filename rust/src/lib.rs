@@ -19,6 +19,8 @@
 
 mod capability;
 mod compiled;
+#[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+mod completion_probe;
 mod config;
 mod device;
 mod engine;

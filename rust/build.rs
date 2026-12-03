@@ -132,6 +132,25 @@ fn main() {
         .write_to_file(out.join("mlx.rs"))
         .unwrap();
 
+    if env::var_os("CARGO_FEATURE_COMPLETION_TEST_PROBE").is_some() {
+        assert!(
+            env::var_os("NXRT_RESOURCE_INCLUDE_DIR").is_some(),
+            "completion-test-probe requires the nxrt input backing SDK"
+        );
+        println!("cargo:rerun-if-changed=native/completion_probe.mm");
+        println!("cargo:rerun-if-changed=native/storage_contract.cpp");
+        cc::Build::new()
+            .cpp(true)
+            .file("native/completion_probe.mm")
+            .file("native/storage_contract.cpp")
+            .include(format!("{mlx}/include"))
+            .include(format!("{mlx}/include/metal_cpp"))
+            .flag("-std=c++20")
+            .flag("-fobjc-arc")
+            .flag("-fobjc-arc-exceptions")
+            .compile("nxrt_mlx_completion_probe");
+    }
+
     // EP-local MLX C++ primitives (src/*.cpp). They link against the same libmlx.
     println!("cargo:rerun-if-changed=src/exact_qgemv.cpp");
     println!("cargo:rerun-if-changed=src/decode_attention.cpp");

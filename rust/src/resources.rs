@@ -113,6 +113,7 @@ impl HostApis {
                 || input_api.retain_context_input.is_none()
                 || input_api.owned_info.is_none()
                 || input_api.same_context_input.is_none()
+                || input_api.invalidate_context_input.is_none()
                 || input_api.release.is_none()
             {
                 return Err("MLX: original input backing API is missing required callbacks; rebuild the host before retaining mutable input storage".into());
@@ -231,6 +232,44 @@ impl OperationResources {
         #[cfg(not(nxrt_resources))]
         {
             false
+        }
+    }
+    /// Failure-only revocation. Visit every positional input even if one
+    /// callback fails; malformed view geometry must not hide another owner.
+    pub(crate) fn invalidate_input_completion(&self) -> Result<(), String> {
+        #[cfg(not(nxrt_resources))]
+        {
+            Ok(())
+        }
+        #[cfg(nxrt_resources)]
+        unsafe {
+            let Some(input) = &self.inputs else {
+                return Ok(());
+            };
+            let mut count = 0;
+            check(
+                input.ort,
+                ((*input.ort).KernelContext_GetInputCount.unwrap())(input.context, &mut count),
+                "count original inputs for failed completion quarantine",
+            )?;
+            let mut failures = Vec::new();
+            for index in 0..count {
+                if let Err(error) = check(
+                    input.ort,
+                    ((*input.api).invalidate_context_input.unwrap())(input.context, index),
+                    "quarantine original input after failed completion",
+                ) {
+                    failures.push(format!("input {index}: {error}"));
+                }
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "MLX could not quarantine all original inputs: {}; stop using this provider and its input storage",
+                    failures.join("; ")
+                ))
+            }
         }
     }
     #[cfg(nxrt_resources)]

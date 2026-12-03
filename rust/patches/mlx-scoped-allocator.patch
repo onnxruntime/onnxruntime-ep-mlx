@@ -12,7 +12,7 @@ index f6d1a4a..2d480ab 100644
            ${CMAKE_CURRENT_SOURCE_DIR}/device.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/dtype.cpp
 diff --git a/mlx/allocator.h b/mlx/allocator.h
-index 6ef8599..115ba66 100644
+index 6ef8599..26dcce2 100644
 --- a/mlx/allocator.h
 +++ b/mlx/allocator.h
 @@ -4,6 +4,7 @@
@@ -23,7 +23,7 @@ index 6ef8599..115ba66 100644
  #include <utility>
  
  #include "mlx/api.h"
-@@ -62,21 +63,46 @@ class MLX_API Allocator {
+@@ -62,47 +63,116 @@ class MLX_API Allocator {
  
  MLX_API Allocator& allocator();
  
@@ -50,55 +50,106 @@ index 6ef8599..115ba66 100644
 +
  using Deleter = std::function<void(Buffer)>;
  
- // The allocator owns data from malloc
+-// The allocator owns data from malloc
++// Data alias ownership and physical storage completion are independent.
++// Array donation observes shared_ptr<Data> uniqueness. GPU completion retains
++// only StorageOwner, so it cannot create a semantic array alias or suppress
++// donation. The final storage reference releases through the ORIGINAL allocator.
  class Data {
   public:
 -  Data(Buffer buffer, Deleter d) : buffer_(buffer), deleter_(std::move(d)) {}
++  using StorageLease = std::shared_ptr<const void>;
++
 +  Data(Buffer buffer, Deleter d, AllocatorOwner scope = current_scope())
-+      : buffer_(buffer), deleter_(std::move(d)), scope_(std::move(scope)),
-+        origin_(&selected_allocator(scope_)) {}
++      : storage_(make_storage(buffer, std::move(d), std::move(scope), false)) {}
    Data(const Data& other) = delete;
    Data& operator=(const Data& other) = delete;
-   Data(Data&& other) noexcept
-       : buffer_(std::exchange(other.buffer_, Buffer(nullptr))),
-         deleter_(std::exchange(other.deleter_, nullptr)),
-+        scope_(std::move(other.scope_)),
-+        origin_(std::exchange(other.origin_, nullptr)),
-         owned_(std::exchange(other.owned_, false)) {}
-   ~Data() {
-     if (owned_) {
+-  Data(Data&& other) noexcept
+-      : buffer_(std::exchange(other.buffer_, Buffer(nullptr))),
+-        deleter_(std::exchange(other.deleter_, nullptr)),
+-        owned_(std::exchange(other.owned_, false)) {}
+-  ~Data() {
+-    if (owned_) {
 -      allocator().free(buffer_);
-+      origin_->free(buffer_);
-     } else if (deleter_) {
-       deleter_(buffer_);
-     }
-@@ -87,6 +113,14 @@ class Data {
+-    } else if (deleter_) {
+-      deleter_(buffer_);
+-    }
+-  }
++  Data(Data&& other) noexcept = default;
++  ~Data() = default;
+-
++
+   Buffer buffer() const& {
+-    return buffer_;
++    return storage_ ? storage_->buffer : Buffer(nullptr);
    }
    Buffer buffer() const&& = delete;
  
 +  size_t allocation_size() const {
-+    return origin_->size(buffer_);
++    return storage_->origin->size(storage_->buffer);
 +  }
 +
 +  const AllocatorOwner& allocation_scope() const {
-+    return scope_;
++    static const AllocatorOwner empty;
++    return storage_ ? storage_->scope : empty;
 +  }
 +
    bool is_owned() const {
-     return owned_;
+-    return owned_;
++    return storage_ && storage_->owned;
++  }
++
++  // A completion lease extends physical lifetime, not Data/array aliasing.
++  // It never changes the origin, creates a new allocation or issues quota.
++  StorageLease retain_storage() const {
++    return storage_;
    }
-@@ -94,15 +128,21 @@ class Data {
+-
++
   private:
-   Buffer buffer_;
-   Deleter deleter_;
-+  AllocatorOwner scope_;
-+  Allocator* origin_;
-   bool owned_{false};
+-  Buffer buffer_;
+-  Deleter deleter_;
+-  bool owned_{false};
++  struct StorageOwner {
++    Buffer buffer;
++    Deleter deleter;
++    AllocatorOwner scope;
++    Allocator* origin;
++    bool owned;
++
++    StorageOwner(Buffer buffer, Deleter deleter, AllocatorOwner scope, bool owned)
++        : buffer(buffer), deleter(std::move(deleter)), scope(std::move(scope)),
++          origin(&selected_allocator(this->scope)), owned(owned) {}
++    StorageOwner(const StorageOwner&) = delete;
++    StorageOwner& operator=(const StorageOwner&) = delete;
++    StorageOwner(StorageOwner&& other) noexcept
++        : buffer(std::exchange(other.buffer, Buffer(nullptr))),
++          deleter(std::exchange(other.deleter, nullptr)),
++          scope(std::move(other.scope)),
++          origin(std::exchange(other.origin, nullptr)),
++          owned(std::exchange(other.owned, false)) {}
++    ~StorageOwner() {
++      if (owned) {
++        origin->free(buffer);
++      } else if (deleter) {
++        deleter(buffer);
++      }
++    }
++  };
++
++  static std::shared_ptr<StorageOwner> make_storage(
++      Buffer buffer, Deleter deleter, AllocatorOwner scope, bool owned) {
++    // Buffer ownership already transferred on entry. A failed metadata
++    // allocation must release it through that exact origin/deleter, too.
++    StorageOwner provisional(buffer, std::move(deleter), std::move(scope), owned);
++    return std::make_shared<StorageOwner>(std::move(provisional));
++  }
++
++  std::shared_ptr<StorageOwner> storage_;
  
 -  explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
 +  explicit Data(Buffer buffer, AllocatorOwner scope = current_scope())
-+      : buffer_(buffer), scope_(std::move(scope)),
-+        origin_(&selected_allocator(scope_)), owned_(true) {}
++      : storage_(make_storage(buffer, nullptr, std::move(scope), true)) {}
    friend Data malloc(size_t size);
    friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder);
  };
@@ -178,7 +229,7 @@ index bb262d0..4561234 100644
        allocator().malloc_async(
            size, encoder.device().cuda_device(), encoder.stream()));
 diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
-index 43a6fb9..190fadd 100644
+index 43a6fb9..390b931 100644
 --- a/mlx/backend/metal/eval.cpp
 +++ b/mlx/backend/metal/eval.cpp
 @@ -1,5 +1,7 @@
@@ -189,46 +240,49 @@ index 43a6fb9..190fadd 100644
  
  #include "mlx/backend/gpu/eval.h"
  #include "mlx/backend/metal/device.h"
-@@ -32,7 +34,24 @@ void eval(array& arr) {
+@@ -32,7 +34,35 @@ void eval(array& arr) {
    auto& encoder = metal::get_command_encoder(s);
    auto* command_buffer = encoder.get_command_buffer();
  
 +  auto scope = allocator::current_scope();
    auto outputs = arr.outputs();
-+  using CapturedData = std::vector<std::shared_ptr<array::Data>>;
-+  std::shared_ptr<CapturedData> captured;
++  using CapturedStorage = std::vector<allocator::Data::StorageLease>;
++  auto captured = std::make_shared<CapturedStorage>();
++  captured->reserve(arr.inputs().size() + outputs.size());
++  // Retain original physical storage before encoding, without retaining Data.
++  // Array donation still sees its true Data alias count, including across
++  // command buffers whose original allocation epoch has already completed.
++  for (auto& input : arr.inputs()) {
++    if (auto& data = input.data_shared_ptr(); data) {
++      captured->push_back(data->retain_storage());
++    }
++  }
 +  std::optional<allocator::ScopedAllocator> epoch_scope;
 +  if (scope) {
-+    captured = std::make_shared<CapturedData>();
-+    // Reserve before encoding; populate later so donation remains available.
-+    captured->reserve(arr.inputs().size() + outputs.size());
 +    auto epoch = std::make_shared<allocator::AllocationEpoch>(scope);
 +    command_buffer->addCompletedHandler([epoch, captured](MTL::CommandBuffer*) { epoch->complete(); });
 +    epoch_scope.emplace(std::move(epoch));
++  } else {
++    command_buffer->addCompletedHandler([captured](MTL::CommandBuffer*) {});
 +  }
-+  auto capture_scoped_data = [&] {
-+    if (!captured) return;
-+    for (auto& input : arr.inputs()) captured->push_back(input.data_shared_ptr());
-+    for (auto& output : outputs) captured->push_back(output.data_shared_ptr());
++  auto capture_outputs = [&] {
++    for (auto& output : outputs) {
++      // Allocation may have failed before this output acquired storage.
++      if (auto& data = output.data_shared_ptr(); data) {
++        captured->push_back(data->retain_storage());
++      }
++    }
 +  };
    {
      // If the array is a tracer hold a reference
      // to its inputs so they don't get donated
-@@ -42,18 +61,26 @@ void eval(array& arr) {
+@@ -42,28 +72,21 @@ void eval(array& arr) {
      }
  
      debug_set_primitive_buffer_label(command_buffer, arr.primitive());
 -    arr.primitive().eval_gpu(arr.inputs(), outputs);
-+    // Primitives leave this command buffer uncommitted until they return.
-+    try {
-+      arr.primitive().eval_gpu(arr.inputs(), outputs);
-+    } catch (...) {
-+      capture_scoped_data();
-+      throw;
-+    }
-   }
-+  capture_scoped_data();
-   std::unordered_set<std::shared_ptr<array::Data>> buffers;
+-  }
+-  std::unordered_set<std::shared_ptr<array::Data>> buffers;
 -  for (auto& in : arr.inputs()) {
 -    buffers.insert(in.data_shared_ptr());
 -  }
@@ -238,28 +292,28 @@ index 43a6fb9..190fadd 100644
 -  // Remove the output if it was donated to by an input
 -  if (auto it = buffers.find(arr.data_shared_ptr()); it != buffers.end()) {
 -    buffers.erase(it);
-+  if (!scope) {
-+    for (auto& in : arr.inputs()) {
-+      buffers.insert(in.data_shared_ptr());
-+    }
-+    for (auto& s : arr.siblings()) {
-+      buffers.insert(s.data_shared_ptr());
-+    }
-+    if (auto it = buffers.find(arr.data_shared_ptr()); it != buffers.end()) {
-+      buffers.erase(it);
++    // Primitives leave this command buffer uncommitted until they return.
++    try {
++      arr.primitive().eval_gpu(arr.inputs(), outputs);
++    } catch (...) {
++      capture_outputs();
++      throw;
 +    }
    }
++  capture_outputs();
  
    if (encoder.needs_commit()) {
-@@ -62,7 +89,7 @@ void eval(array& arr) {
-     encoder.commit([s, buffers = std::move(buffers)]() {
+     encoder.end_encoding();
+     scheduler::notify_new_task(s);
+-    encoder.commit([s, buffers = std::move(buffers)]() {
++    encoder.commit([s]() {
        scheduler::notify_task_completion(s);
      });
 -  } else {
-+  } else if (!scope) {
-     command_buffer->addCompletedHandler(
-         [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
+-    command_buffer->addCompletedHandler(
+-        [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
    }
+ }
 diff --git a/mlx/scheduler.cpp b/mlx/scheduler.cpp
 index 572e236..21673db 100644
 --- a/mlx/scheduler.cpp
