@@ -51,9 +51,35 @@ impl HostApis {
     /// The selected OrtApi remains live for the entire compiled callback owner.
     pub(crate) unsafe fn negotiate(api: *const ort::OrtApi) -> Result<Self, String> {
         #[cfg(not(nxrt_resources))]
-        {
-            let _ = api;
-            Ok(Self {})
+        unsafe {
+            let api = api.as_ref().ok_or_else(|| {
+                "MLX: host OrtApi is null during Compile; supply a live standard ORT plugin API"
+                    .to_string()
+            })?;
+            let get_api = api.GetExecutionProviderApi.ok_or_else(|| {
+                "MLX: host OrtApi omits GetExecutionProviderApi; use an ORT host with the standard plugin namespace discovery callback"
+                    .to_string()
+            })?;
+            let release_status = api.ReleaseStatus.ok_or_else(|| {
+                "MLX: host OrtApi omits ReleaseStatus; supply the standard status release callback before discovering provider namespaces"
+                    .to_string()
+            })?;
+            // Cold detection only. A stock build cannot consume the nxrt
+            // contract, even when this invocation has no resource envelope.
+            // Version 1 detects older nxrt hosts; it is never consumed here.
+            for version in [0, 1] {
+                let mut table = std::ptr::null();
+                let status = get_api(c"nxrt".as_ptr(), version, &mut table);
+                if status.is_null() {
+                    // Success identifies the namespace even if its opaque table
+                    // is null or unknown. Do not inspect any nxrt table fields.
+                    return Err(format!(
+                        "MLX: this EP was built without the nxrt resource SDK but the host exposes the nxrt namespace (version request {version}); rebuild the EP with NXRT_RESOURCE_INCLUDE_DIR pointing to the matching nxrt SDK include directory and its required MLX SDK before compiling this graph"
+                    ));
+                }
+                release_status(status);
+            }
+            Ok(Self {}) // Truly stock ORT exposes neither namespace request.
         }
         #[cfg(nxrt_resources)]
         unsafe {
@@ -753,3 +779,7 @@ impl InputOwner {
 #[cfg(all(test, nxrt_resources))]
 #[path = "resource_protocol_tests.rs"]
 mod protocol_tests;
+
+#[cfg(all(test, not(nxrt_resources)))]
+#[path = "stock_namespace_tests.rs"]
+mod stock_namespace_tests;
