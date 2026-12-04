@@ -457,7 +457,13 @@ impl OperationResources {
             );
             match status {
                 0 => {
-                    crate::trace::tracer().record_immutable_import(info.view_bytes);
+                    crate::trace::tracer().record_immutable_import(
+                        info.identity,
+                        info.view_offset,
+                        info.view_bytes,
+                        dtype,
+                        shape,
+                    );
                     let raw = array.as_raw();
                     cache.entry(key).or_default().push(ImmutableInput {
                         shape: shape.to_vec(),
