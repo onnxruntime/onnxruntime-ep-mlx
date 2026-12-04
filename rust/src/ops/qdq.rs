@@ -369,41 +369,80 @@ fn operand(
     }))
 }
 
-fn binary_scales(dq: &NodeDesc) -> bool {
+fn binary_scale_payload(bytes: &[u8], dtype: ort::ONNXTensorElementDataType, count: usize) -> bool {
+    dtype == FLOAT
+        && count != 0
+        && count.checked_mul(4) == Some(bytes.len())
+        && bytes.as_chunks::<4>().0.iter().all(|b| {
+            let bits = u32::from_ne_bytes(*b);
+            bits & 0x807fffff == 0 && (87..=167).contains(&((bits >> 23) & 0xff))
+        })
+}
+
+fn owned_binary_scales(dq: &NodeDesc) -> bool {
     let scale = &dq.inputs[1];
-    if scale.source != Src::Initializer {
-        return false;
+    scale.is_constant_initializer()
+        && scale.init.as_ref().is_some_and(|init| {
+            init.owned
+                .as_ref()
+                .is_some_and(|bytes| binary_scale_payload(bytes, init.dtype, init.count))
+        })
+}
+
+fn binary_scales(ctx: &mut TranslationContext, dq: &NodeDesc) -> Result<bool, MlxError> {
+    let scale = &dq.inputs[1];
+    if !scale.is_constant_initializer() {
+        return Ok(false);
     }
-    let Some(init) = &scale.init else {
-        return false;
-    };
-    let Some(bytes) = &init.owned else {
-        return false;
-    };
-    if init.dtype != FLOAT || init.count == 0 || init.count.checked_mul(4) != Some(bytes.len()) {
-        return false;
+    if let Some(fact) = ctx.binary_scale_fact(scale) {
+        return Ok(fact);
     }
-    bytes.as_chunks::<4>().0.iter().all(|b| {
-        let bits = u32::from_ne_bytes(*b);
-        bits & 0x807fffff == 0 && (87..=167).contains(&((bits >> 23) & 0xff))
-    })
+    let fact = if scale.source == Src::Initializer {
+        owned_binary_scales(dq)
+    } else {
+        // Exact immutable boundary input, read while Compute owns its context.
+        let host = ctx.raw_host(scale)?;
+        if host.dtype != FLOAT || host.count == 0 {
+            false
+        } else {
+            let bytes = host
+                .count
+                .checked_mul(4)
+                .ok_or("QDQ MatMul: scale byte count overflows")?;
+            if host.data.is_null() {
+                return Err("QDQ MatMul: nonempty immutable scale input has null storage".into());
+            }
+            ctx.validate_host_input_extent(scale, bytes, "QDQ immutable scale storage")?;
+            binary_scale_payload(
+                unsafe { std::slice::from_raw_parts(host.data.cast(), bytes) },
+                host.dtype,
+                host.count,
+            )
+        }
+    };
+    ctx.remember_binary_scale_fact(scale, fact);
+    Ok(fact)
 }
 
 fn integer_exact(
+    ctx: &mut TranslationContext,
     pattern: &QuantizedMatMul,
     x: &Operand,
     w: &Operand,
     trans_a: bool,
     trans_b: bool,
-) -> bool {
+) -> Result<bool, MlxError> {
     // Each centered int8/uint8 value is in [-255,255]. For K<=256 every partial sum's
     // absolute value is <=16,646,400<2^24, hence exact in int32 AND float32. Binary
     // scales in [2^-40,2^40] keep every scaled product/partial normal and finite.
-    (0..=256).contains(&x.shape[usize::from(!trans_a)])
+    Ok((0..=256).contains(&x.shape[usize::from(!trans_a)])
         && x.parameters.strides[usize::from(!trans_a)] == 0
         && w.parameters.strides[1 + usize::from(trans_b)] == 0
-        && pattern.x.as_ref().is_some_and(binary_scales)
-        && binary_scales(&pattern.w)
+        && match &pattern.x {
+            Some(dq) => binary_scales(ctx, dq)?,
+            None => false,
+        }
+        && binary_scales(ctx, &pattern.w)?)
 }
 
 const HEADER: &str = r#"
@@ -812,7 +851,14 @@ inline float mlx_weight_w(W w, S scale, Z zero, uint expert, uint k, uint col) {
                 return Ok(Some((y, Some("mlx_fp8_dequant_matmul"))));
             }
         }
-        let exact = integer_exact(self.pattern, self.x, self.w, self.trans_a, self.trans_b);
+        let exact = integer_exact(
+            ctx,
+            self.pattern,
+            self.x,
+            self.w,
+            self.trans_a,
+            self.trans_b,
+        )?;
         // Retain the proven-integer/compensated paths for doubly quantized and packed4 inputs.
         if self.pattern.x.is_none() && self.w.packed == 0 {
             let header = self.weight_only_header();
@@ -1581,6 +1627,106 @@ mod tests {
     }
 
     #[test]
+    fn qdq_large_binary_scale_facts_preserve_false_values_and_reject_mutable_aliases() {
+        let stream = Stream::new_default_cpu();
+        // Direct-handler fixtures retain every owned binding until after Plan.
+        let mut retained_bindings = Vec::new();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        for (slot, (name, tail, expected)) in [
+            ("good", 0.5f32, true),
+            ("nonbinary", 0.3, false),
+            ("nan", f32::NAN, false),
+            ("zero", 0.0, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut values = vec![0.5f32; 1024];
+            values[1023] = tail;
+            let owned: Arc<crate::host_bytes::HostBytes> = Arc::new(
+                values
+                    .into_iter()
+                    .flat_map(f32::to_ne_bytes)
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+            let mut node = dq(name);
+            node.inputs[1].source = Src::Initializer;
+            node.inputs[1].init = Some(InitData {
+                data: owned.as_ptr().cast(),
+                shape: vec![1024],
+                dtype: FLOAT,
+                count: 1024,
+                owned: Some(owned),
+            });
+            retained_bindings.push(node.inputs[1].clone());
+            assert_eq!(binary_scales(&mut ctx, &node).unwrap(), expected);
+            assert_eq!(ctx.binary_scale_fact(&node.inputs[1]), Some(expected));
+            assert_eq!(binary_scales(&mut ctx, &node).unwrap(), expected);
+            let mut context = node.clone();
+            context.inputs[1].source = Src::CtxInput;
+            context.inputs[1].constant = true;
+            context.inputs[1].ctx_index = slot;
+            ctx.remember_binary_scale_fact(&context.inputs[1], expected);
+            assert_eq!(binary_scales(&mut ctx, &context).unwrap(), expected);
+            let mut mutable = context.clone();
+            mutable.inputs[1].constant = false;
+            assert_eq!(mutable.inputs[1].ctx_index, context.inputs[1].ctx_index);
+            assert!(mutable.inputs[1].binary_scale_binding_key().is_none());
+            // Even an existing exact-key positive fact cannot certify mutable input.
+            assert!(!binary_scales(&mut ctx, &mutable).unwrap());
+        }
+        assert!(!binary_scale_payload(&[0; 3], FLOAT, 1));
+        assert!(!binary_scale_payload(
+            &1f32.to_ne_bytes(),
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+            1
+        ));
+    }
+
+    #[test]
+    fn qdq_fact_keys_alias_context_slots_and_distinguish_shadowed_owned_banks() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<crate::engine::BinaryScaleBindingKey>();
+        let mut first = dq("same");
+        scalar_scale(&mut first, 0.5);
+        let mut second = dq("same");
+        scalar_scale(&mut second, 0.3);
+        assert_ne!(
+            first.inputs[1].binary_scale_binding_key(),
+            second.inputs[1].binary_scale_binding_key()
+        );
+        let owned_alias = first.inputs[1].clone();
+        assert_eq!(
+            first.inputs[1].binary_scale_binding_key(),
+            owned_alias.binary_scale_binding_key()
+        );
+        first.inputs[1].source = Src::CtxInput;
+        first.inputs[1].constant = true;
+        first.inputs[1].ctx_index = 7;
+        let mut context_alias = first.inputs[1].clone();
+        context_alias.name = "another lexical name for the same root slot".into();
+        assert_eq!(
+            first.inputs[1].binary_scale_binding_key(),
+            context_alias.binary_scale_binding_key()
+        );
+        context_alias.ctx_index = 8;
+        assert_ne!(
+            first.inputs[1].binary_scale_binding_key(),
+            context_alias.binary_scale_binding_key()
+        );
+        context_alias.constant = false;
+        assert!(context_alias.binary_scale_binding_key().is_none());
+    }
+
+    #[test]
     fn qdq_integer_bound_and_scale_guards() {
         for a in [-255_i32, -1, 0, 1, 255] {
             for b in [-255_i32, -1, 0, 1, 255] {
@@ -1604,7 +1750,7 @@ mod tests {
         for exponent in [-40, 0, 40] {
             let mut node = dq("a");
             scalar_scale(&mut node, 2.0f32.powi(exponent));
-            assert!(binary_scales(&node));
+            assert!(owned_binary_scales(&node));
             for centered in [-255, -1, 0, 1, 255] {
                 let value = centered as f32 * 2.0f32.powi(exponent);
                 assert!(value == 0.0 || value.is_normal());
@@ -1621,7 +1767,7 @@ mod tests {
         ] {
             let mut node = dq("a");
             scalar_scale(&mut node, value);
-            assert!(!binary_scales(&node));
+            assert!(!owned_binary_scales(&node));
         }
     }
 
@@ -1983,7 +2129,7 @@ mod tests {
                     .unwrap();
                 let w = operand(&mut ctx, &pattern.w, true).unwrap().unwrap();
                 assert_eq!(
-                    integer_exact(pattern, &x, &w, false, false),
+                    integer_exact(&mut ctx, pattern, &x, &w, false, false).unwrap(),
                     static_scales && k <= 256
                 );
                 assert!(execute(&mut ctx, &node).unwrap());

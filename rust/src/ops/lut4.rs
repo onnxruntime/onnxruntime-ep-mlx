@@ -35,6 +35,17 @@ pub(crate) struct LookupMatMul {
     output_type: ort::ONNXTensorElementDataType,
 }
 
+fn constant_metadata(input: &TensorRef, require_payload: bool) -> Option<&InitData> {
+    if !input.is_constant_initializer() {
+        return None;
+    }
+    let metadata = input.init.as_ref()?;
+    if require_payload && input.source == Src::Initializer && metadata.data.is_null() {
+        return None;
+    }
+    Some(metadata)
+}
+
 struct Producers<'a>(HashMap<&'a str, &'a NodeDesc>, bool);
 
 impl<'a> Producers<'a> {
@@ -216,18 +227,15 @@ impl<'a> Producers<'a> {
             return None;
         }
         let packed = cast.inputs[0].clone();
-        let p = packed.init.as_ref()?;
-        let s = scales.init.as_ref()?;
+        let p = constant_metadata(&packed, self.1)?;
+        let s = constant_metadata(&scales, self.1)?;
         let blocks = (i64::from(size) + i64::from(block) - 1) / i64::from(block);
-        if !(packed.source == Src::Initializer || packed.constant)
-            || !(scales.source == Src::Initializer || scales.constant)
-            || p.dtype != UINT8
+        if p.dtype != UINT8
             || s.dtype != FLOAT
             || p.shape != [blocks * i64::from(block) / 2]
             || s.shape != [blocks]
             || p.count as i64 != p.shape[0]
             || s.count as i64 != blocks
-            || self.1 && (p.data.is_null() || s.data.is_null())
         {
             return None;
         }
@@ -730,8 +738,35 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         let weight = if let Some(cached) = ctx.cache_get(&key) {
             cached
         } else {
-            let p = pattern.packed.init.as_ref().unwrap();
-            let s = pattern.scales.init.as_ref().unwrap();
+            let p = ctx.raw_host(&pattern.packed)?;
+            let s = ctx.raw_host(&pattern.scales)?;
+            let size = i64::from(pattern.rows)
+                .checked_mul(i64::from(pattern.cols))
+                .ok_or("lookup4 MatMul: weight size overflows")?;
+            if pattern.block <= 0 {
+                return Err("lookup4 MatMul: block must be positive".into());
+            }
+            let blocks = (size + i64::from(pattern.block) - 1) / i64::from(pattern.block);
+            if p.dtype != UINT8
+                || s.dtype != FLOAT
+                || p.count as i64 != blocks * i64::from(pattern.block) / 2
+                || s.count as i64 != blocks
+                || p.data.is_null()
+                || s.data.is_null()
+            {
+                return Err("lookup4 MatMul: live immutable packed/scale dtype or extent differs from the recognized weight recipe".into());
+            }
+            for (input, expected) in [
+                (&pattern.packed, p.count),
+                (
+                    &pattern.scales,
+                    s.count
+                        .checked_mul(4)
+                        .ok_or("lookup4 MatMul: scale byte count overflows")?,
+                ),
+            ] {
+                ctx.validate_host_input_extent(input, expected, "lookup4 immutable storage")?;
+            }
             let mut values = Vec::with_capacity((pattern.rows * pattern.cols) as usize);
             for index in 0..pattern.rows * pattern.cols {
                 let byte = unsafe { *p.data.cast::<u8>().add(index as usize / 2) };
@@ -757,8 +792,9 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         } else {
             weight
         };
-        ctx.mark_composed("frozen lookup4 decode + CPU matmul");
-        ctx.binary(mlx::mlx_matmul, x, weight)?
+        let result = ctx.binary(mlx::mlx_matmul, x, weight)?;
+        ctx.mark_composed("lookup4 cpu decode + MLX GEMM");
+        result
     } else if pattern.rounding != 0 || m >= 128 {
         decoded_gemm(ctx, pattern, x)?
     } else {
@@ -880,6 +916,28 @@ mod tests {
             owned: Some(owned),
         });
         value
+    }
+
+    #[test]
+    fn lookup4_constant_metadata_accepts_live_context_but_not_mutable_or_unowned_literals() {
+        let mut input = TensorRef::absent();
+        input.name = "packed".into();
+        input.source = Src::CtxInput;
+        input.constant = true;
+        input.init = Some(InitData {
+            data: std::ptr::null(),
+            shape: vec![4096],
+            dtype: UINT8,
+            count: 4096,
+            owned: None,
+        });
+        assert!(constant_metadata(&input, true).is_some());
+        input.constant = false;
+        assert!(constant_metadata(&input, true).is_none());
+        input.source = Src::Initializer;
+        assert!(constant_metadata(&input, true).is_none());
+        // Claim-time structure-only matching remains permitted before bytes are read.
+        assert!(constant_metadata(&input, false).is_some());
     }
 
     #[test]

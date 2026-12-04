@@ -647,6 +647,91 @@ fn skip_norm_shapes_hold(
 /// leaves those ops or exceeds the element budget.
 type HostInts = Option<(Vec<i64>, Vec<i64>)>;
 
+const MAX_HOST_INTS: usize = 1 << 20;
+
+fn host_integer_layout(
+    shape: &[i64],
+    dtype: ort::ONNXTensorElementDataType,
+    certified: Option<&crate::engine::InitData>,
+    name: &str,
+) -> Result<Option<(usize, usize, usize)>, MlxError> {
+    if shape.iter().any(|&dim| dim < 0) {
+        return Err(format!(
+            "MLX host integer input {name}: negative dimension in {shape:?}; supply a concrete nonnegative shape"
+        ));
+    }
+    let count = if shape.contains(&0) {
+        0
+    } else {
+        shape.iter().try_fold(1usize, |count, &dim| usize::try_from(dim).ok().and_then(|dim| count.checked_mul(dim))).ok_or_else(|| format!("MLX host integer input {name}: element count overflows for {shape:?}; reduce the input shape"))?
+    };
+    if let Some(metadata) = certified
+        && (metadata.dtype != dtype || metadata.shape != shape || metadata.count != count)
+    {
+        return Err(format!(
+            "MLX host integer input {name}: live dtype/shape/count differ from the certified initializer; keep the compiled initializer binding immutable"
+        ));
+    }
+    let width = match dtype {
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => 4,
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => 8,
+        _ => return Ok(None),
+    };
+    if count > MAX_HOST_INTS {
+        return Ok(None);
+    }
+    let bytes = count.checked_mul(width).ok_or_else(|| {
+        format!("MLX host integer input {name}: byte count overflows; reduce the input shape")
+    })?;
+    Ok(Some((count, width, bytes)))
+}
+
+/// Validate all metadata and the actual span before reading even one byte.
+/// # Safety
+/// A nonempty, admitted span must reference `actual_bytes` live readable bytes.
+unsafe fn checked_host_integer_values(
+    data: *const c_void,
+    shape: &[i64],
+    dtype: ort::ONNXTensorElementDataType,
+    actual_bytes: usize,
+    certified: Option<&crate::engine::InitData>,
+    name: &str,
+) -> Result<HostInts, MlxError> {
+    let Some((count, width, bytes)) = host_integer_layout(shape, dtype, certified, name)? else {
+        return Ok(None);
+    };
+    if actual_bytes != bytes {
+        return Err(format!(
+            "MLX host integer input {name}: storage has {actual_bytes} bytes, expected {bytes} for {shape:?}; supply a complete tensor span"
+        ));
+    }
+    if count == 0 {
+        return Ok(Some((Vec::new(), shape.to_vec())));
+    }
+    if data.is_null() {
+        return Err(format!(
+            "MLX host integer input {name}: nonempty tensor has null storage; supply its live bytes"
+        ));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), bytes) };
+    let values = if width == 4 {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i64::from(i32::from_ne_bytes(*b)))
+            .collect()
+    } else {
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| i64::from_ne_bytes(*b))
+            .collect()
+    };
+    Ok(Some((values, shape.to_vec())))
+}
+
 fn host_int_tensor(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
@@ -654,38 +739,87 @@ fn host_int_tensor(
     t: &crate::engine::TensorRef,
     depth: usize,
 ) -> Result<HostInts, MlxError> {
-    const MAX_ELEMENTS: usize = 1 << 20;
-    let read = |data: *const c_void, dtype, count: usize| -> Option<Vec<i64>> {
-        if data.is_null() || count > MAX_ELEMENTS {
-            return None;
-        }
-        Some(match dtype {
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => {
-                unsafe { std::slice::from_raw_parts(data as *const i32, count) }
-                    .iter()
-                    .map(|&v| i64::from(v))
-                    .collect()
-            }
-            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => {
-                unsafe { std::slice::from_raw_parts(data as *const i64, count) }.to_vec()
-            }
-            _ => return None,
-        })
-    };
-    if let Some(init) = &t.init {
-        let count = init.shape.iter().product::<i64>() as usize;
-        return Ok((count == init.count)
-            .then(|| read(init.data, init.dtype, count))
-            .flatten()
-            .map(|values| (values, init.shape.clone())));
-    }
     if t.source == Src::CtxInput {
-        if t.constant {
+        let value = read_ctx_input_value(api, kctx, t.ctx_index)?;
+        let api = unsafe { &*api };
+        let (shape, dtype) = crate::engine::read_ort_tensor_metadata(api, value)?;
+        let certified = t
+            .is_constant_initializer()
+            .then_some(t.init.as_ref())
+            .flatten();
+        let Some((count, _, expected_bytes)) =
+            host_integer_layout(&shape, dtype, certified, &t.name)?
+        else {
             return Ok(None);
+        };
+        let get_size = api.GetTensorSizeInBytes.ok_or("MLX host integer inputs require ORT GetTensorSizeInBytes; rebuild with the matching SDK")?;
+        let mut bytes = 0;
+        crate::engine::ort_status(
+            api,
+            unsafe { get_size(value, &mut bytes) },
+            "GetTensorSizeInBytes for host integer input",
+        )?;
+        if bytes != expected_bytes {
+            return Err(format!(
+                "MLX host integer input {}: storage has {bytes} bytes, expected {expected_bytes}; supply a complete tensor span",
+                t.name
+            ));
         }
-        let (data, shape, dtype) = read_ctx_input_raw(api, kctx, t.ctx_index)?;
-        let count = shape.iter().product::<i64>() as usize;
-        return Ok(read(data, dtype, count).map(|values| (values, shape)));
+        // Zero tensors may legally expose null data; never construct a null slice.
+        let data = if count == 0 {
+            std::ptr::null()
+        } else if let Some(data) = crate::device::host_data(api, value)? {
+            data
+        } else {
+            let get_data = api
+                .GetTensorData
+                .ok_or("MLX host integer inputs require ORT GetTensorData")?;
+            let mut data = std::ptr::null();
+            crate::engine::ort_status(
+                api,
+                unsafe { get_data(value, &mut data) },
+                "GetTensorData for host integer input",
+            )?;
+            data
+        };
+        return unsafe {
+            checked_host_integer_values(data, &shape, dtype, bytes, certified, &t.name)
+        };
+    }
+    if let Some(init) = &t.init {
+        let Some((count, _, _)) =
+            host_integer_layout(&init.shape, init.dtype, Some(init), &t.name)?
+        else {
+            return Ok(None);
+        };
+        let bytes = match &init.owned {
+            Some(storage) => {
+                if count != 0 && init.data != storage.as_ptr().cast() {
+                    return Err(format!(
+                        "MLX host integer initializer {}: data does not reference its retained owner; rebuild the initializer binding",
+                        t.name
+                    ));
+                }
+                storage.len()
+            }
+            None if count == 0 => 0,
+            None => {
+                return Err(format!(
+                    "MLX host integer initializer {} has no retained payload owner; bind live context storage or retain owned bytes",
+                    t.name
+                ));
+            }
+        };
+        return unsafe {
+            checked_host_integer_values(
+                init.data,
+                &init.shape,
+                init.dtype,
+                bytes,
+                Some(init),
+                &t.name,
+            )
+        };
     }
     if t.source != Src::Intermediate || depth > 16 {
         return Ok(None);
@@ -814,7 +948,7 @@ fn host_int_tensor(
             let Some(count) = out_dims
                 .iter()
                 .try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?))
-                .filter(|&n| n <= MAX_ELEMENTS)
+                .filter(|&n| n <= MAX_HOST_INTS)
             else {
                 return Ok(None);
             };
@@ -2208,6 +2342,141 @@ fn trace_body(
 mod shape_inference_tests {
     use super::*;
     use crate::engine::TensorRef;
+
+    #[test]
+    fn host_integer_inputs_reject_bad_geometry_and_short_spans_before_reading() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let unreadable = std::ptr::dangling::<u8>().cast();
+        for shape in [&[-1][..], &[-1, 0][..], &[i64::MAX, 4][..]] {
+            let error =
+                unsafe { checked_host_integer_values(unreadable, shape, int64, 0, None, "axes") }
+                    .unwrap_err();
+            assert!(error.contains("axes"), "{error}");
+            assert!(
+                error.contains("negative") || error.contains("overflows"),
+                "{error}"
+            );
+        }
+        let error =
+            unsafe { checked_host_integer_values(unreadable, &[2], int64, 8, None, "short") }
+                .unwrap_err();
+        assert!(error.contains("expected 16"), "{error}");
+        assert!(
+            unsafe { checked_host_integer_values(std::ptr::null(), &[1], int64, 8, None, "null") }
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn host_integer_inputs_preserve_empty_and_unaligned_values_and_validate_certification() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let int32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+        assert_eq!(
+            unsafe {
+                checked_host_integer_values(
+                    std::ptr::null(),
+                    &[0, i64::MAX, i64::MAX],
+                    int64,
+                    0,
+                    None,
+                    "empty",
+                )
+            }
+            .unwrap(),
+            Some((vec![], vec![0, i64::MAX, i64::MAX]))
+        );
+        #[repr(C, align(8))]
+        struct AlignedBytes([u8; 17]);
+        let mut storage = AlignedBytes([0; 17]);
+        let bytes = &mut storage.0;
+        assert_eq!(bytes.as_ptr() as usize % 8, 0);
+        bytes[1..9].copy_from_slice(&(-7i64).to_ne_bytes());
+        bytes[9..17].copy_from_slice(&i64::MAX.to_ne_bytes());
+        let data = unsafe { bytes.as_ptr().add(1) }.cast();
+        assert_eq!(
+            unsafe { checked_host_integer_values(data, &[2], int64, 16, None, "unaligned") }
+                .unwrap(),
+            Some((vec![-7, i64::MAX], vec![2]))
+        );
+        let metadata = crate::engine::InitData {
+            data: std::ptr::null(),
+            shape: vec![2],
+            dtype: int64,
+            count: 2,
+            owned: None,
+        };
+        for (shape, dtype) in [(&[1, 2][..], int64), (&[2][..], int32)] {
+            assert!(
+                unsafe {
+                    checked_host_integer_values(
+                        std::ptr::dangling::<u8>().cast(),
+                        shape,
+                        dtype,
+                        16,
+                        Some(&metadata),
+                        "certified",
+                    )
+                }
+                .unwrap_err()
+                .contains("certified initializer")
+            );
+        }
+        let bad_count = crate::engine::InitData {
+            count: 3,
+            ..metadata
+        };
+        assert!(
+            unsafe {
+                checked_host_integer_values(
+                    std::ptr::dangling::<u8>().cast(),
+                    &[2],
+                    int64,
+                    16,
+                    Some(&bad_count),
+                    "count",
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(
+            host_integer_layout(&[(MAX_HOST_INTS + 1) as i64], int64, None, "bounded").unwrap(),
+            None
+        );
+        assert_eq!(
+            host_integer_layout(
+                &[2],
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                None,
+                "float"
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn host_integer_owned_initializer_rejects_short_or_unowned_payloads() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let owned = std::sync::Arc::new(crate::host_bytes::HostBytes::from(vec![0u8; 8]));
+        let mut tensor = input("owned", Src::Initializer);
+        tensor.init = Some(crate::engine::InitData {
+            data: owned.as_ptr().cast(),
+            shape: vec![2],
+            dtype: int64,
+            count: 2,
+            owned: Some(owned),
+        });
+        let plan = Plan::new(vec![]);
+        let error =
+            host_int_tensor(std::ptr::null(), std::ptr::null_mut(), &plan, &tensor, 0).unwrap_err();
+        assert!(error.contains("expected 16"), "{error}");
+        tensor.init.as_mut().unwrap().owned = None;
+        assert!(
+            host_int_tensor(std::ptr::null(), std::ptr::null_mut(), &plan, &tensor, 0)
+                .unwrap_err()
+                .contains("payload owner")
+        );
+    }
 
     #[test]
     fn semantic_control_specialization_rejects_bad_metadata_before_reading_bytes() {

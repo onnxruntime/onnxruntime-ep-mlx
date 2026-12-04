@@ -44,7 +44,8 @@ pub(crate) unsafe fn compile(
         for index in 0..count {
             let graph = *graphs.add(index);
             let fused_node = *fused_nodes.add(index);
-            match plan_builder::build_plan(api, graph, fused_node) {
+            match plan_builder::build_plan(api, graph, fused_node, host.has_immutable_source_api())
+            {
                 Ok(mut plan) => {
                     if !options.enable_compile {
                         plan.compiled.enabled = false;

@@ -49,7 +49,21 @@ struct InputContext {
 impl HostApis {
     #[cfg(test)]
     pub(crate) fn unscoped_for_test() -> Self {
-        Self { #[cfg(nxrt_resources)] native: None }
+        Self {
+            #[cfg(nxrt_resources)]
+            native: None,
+        }
+    }
+
+    pub(crate) fn has_immutable_source_api(&self) -> bool {
+        #[cfg(nxrt_resources)]
+        {
+            self.native.is_some()
+        }
+        #[cfg(not(nxrt_resources))]
+        {
+            false
+        }
     }
 
     /// # Safety
@@ -253,6 +267,16 @@ impl OperationResources {
                     context,
                 }),
             })
+        }
+    }
+    pub(crate) fn has_native_scopes(&self) -> bool {
+        #[cfg(nxrt_resources)]
+        {
+            self.native.is_some()
+        }
+        #[cfg(not(nxrt_resources))]
+        {
+            false
         }
     }
     pub(crate) fn has_input_backing_api(&self) -> bool {
