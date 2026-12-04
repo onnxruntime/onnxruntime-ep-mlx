@@ -593,6 +593,52 @@ pub(crate) fn attention_cross_kv(node: &NodeDesc) -> Option<(&TensorRef, &Tensor
 }
 
 impl Plan {
+    /// Cold declaration for this compiled plan. Reconstructible layout/weight
+    /// caches do not change semantics; unaudited value-sensitive cross-Run modes do.
+    #[cfg(any(nxrt_resources, test))]
+    pub(crate) fn semantic_state(&self) -> (crate::registry::SemanticState, String) {
+        use crate::registry::SemanticState;
+        if self.native_attention_decode
+            || self.narrow_shared_kv
+            || !self.narrow_kv_inputs.is_empty()
+            || (self.stable_cross_cache_enabled && !self.stable_cross_ctx_indices.is_empty())
+            || !self.compiled.stable_cross_inputs.is_empty()
+            || !self.prefill.stable_cross_inputs.is_empty()
+            || !self.general.stable_cross_inputs.is_empty()
+            || [&self.compiled, &self.prefill, &self.general]
+                .into_iter()
+                .any(|compiled| {
+                    compiled.shared_kv
+                        || !compiled.kv_present_names.is_empty()
+                        || !compiled.synth_ropes.is_empty()
+                })
+        {
+            return (SemanticState::Unknown, "MLX plan uses unaudited cross-Run attention/KV value caches; select a replay contract that owns their semantic state".into());
+        }
+        fn walk_nodes(nodes: &[NodeDesc]) -> Option<String> {
+            for node in nodes {
+                // Walk children even when the parent is conservatively Unknown,
+                // so a nested RNG never disappears behind a pure outer graph.
+                for body in &node.subgraphs {
+                    if let Some(cause) = walk_nodes(&body.nodes) {
+                        return Some(cause);
+                    }
+                }
+                if crate::registry::semantic_state(node) != SemanticState::Stateless {
+                    return Some(format!(
+                        "MLX lowering {}::{} at opset {} has no stateless semantic audit; keep an explicit semantic-state owner or reject replay",
+                        node.domain, node.op_type, node.since_version
+                    ));
+                }
+            }
+            None
+        }
+        match walk_nodes(&self.nodes) {
+            Some(cause) => (SemanticState::Unknown, cause),
+            None => (SemanticState::Stateless, String::new()),
+        }
+    }
+
     pub fn new(nodes: Vec<NodeDesc>) -> Self {
         let dynamic_ranges: Vec<&NodeDesc> = nodes
             .iter()

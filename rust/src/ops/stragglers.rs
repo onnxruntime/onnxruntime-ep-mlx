@@ -315,6 +315,7 @@ fn dropout_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
 pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "Dropout",
             min_opset: 1,

@@ -4011,6 +4011,7 @@ fn shapeless(
     claim: crate::registry::ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Unknown,
         domain,
         op_type,
         min_opset,
@@ -4033,6 +4034,7 @@ fn shape_keyed(
 ) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain,
             op_type,
             min_opset,
@@ -4984,6 +4986,7 @@ pub fn register_attention(registry: &mut OpRegistry) {
     // attention-bias forms emit Slice and remain eager; unsupported forms are conservative too.
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "com.microsoft",
             op_type: "GroupQueryAttention",
             min_opset: K_ANY_OPSET,
@@ -4998,6 +5001,7 @@ pub fn register_attention(registry: &mut OpRegistry) {
     // deliberately eager so dynamic decode never captures a first-call shape.
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "Attention",
             min_opset: 23,
@@ -5039,6 +5043,7 @@ pub fn register_attention(registry: &mut OpRegistry) {
     // RotaryEmbedding: ai.onnx entered at opset 23; com.microsoft is version-insensitive.
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "RotaryEmbedding",
             min_opset: 23,
@@ -5050,6 +5055,7 @@ pub fn register_attention(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "com.microsoft",
             op_type: "RotaryEmbedding",
             min_opset: K_ANY_OPSET,

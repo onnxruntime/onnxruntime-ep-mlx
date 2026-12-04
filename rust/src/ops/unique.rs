@@ -264,6 +264,7 @@ fn unique_claim(node: &NodeView) -> ClaimResult {
 pub fn register(registry: &mut OpRegistry) {
     registry.register_eager(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "Unique",
             min_opset: 11,

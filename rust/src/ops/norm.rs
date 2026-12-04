@@ -1412,6 +1412,7 @@ fn shape_keyed(
 ) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain,
             op_type,
             min_opset,
@@ -1548,6 +1549,7 @@ fn mean_variance_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
 pub fn register_norm(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "MeanVarianceNormalization",
             min_opset: 9,
@@ -1559,6 +1561,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "InstanceNormalization",
             min_opset: 1,
@@ -1571,6 +1574,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     // RMSNormalization entered ai.onnx at opset 23.
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "RMSNormalization",
             min_opset: 23,
@@ -1583,6 +1587,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     // LayerNormalization entered ai.onnx at opset 17.
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "LayerNormalization",
             min_opset: 17,
@@ -1603,6 +1608,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "LpNormalization",
             min_opset: 1,
@@ -1614,6 +1620,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "BatchNormalization",
             min_opset: 1,
@@ -1636,6 +1643,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     for domain in ["", "com.microsoft"] {
         registry.register_shape_classified(
             OpRegistration {
+                semantic_state: crate::registry::SemanticState::Stateless,
                 domain,
                 op_type: "SimplifiedLayerNormalization",
                 min_opset: 1,
@@ -1648,6 +1656,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     }
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "com.microsoft",
             op_type: "SkipLayerNormalization",
             min_opset: 1,
@@ -1659,6 +1668,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "com.microsoft",
             op_type: "SkipSimplifiedLayerNormalization",
             min_opset: 1,

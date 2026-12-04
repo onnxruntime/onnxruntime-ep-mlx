@@ -118,6 +118,16 @@ macro_rules! require {
 /// Sentinel for an unbounded opset endpoint.
 pub const K_ANY_OPSET: i32 = -1;
 
+/// Semantic execution contract, independent of compilation/shape capability.
+/// Unknown is required until the actual registered lowering has been audited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SemanticState {
+    #[default]
+    Unknown = 0,
+    Stateless = 1,
+}
+
 /// One registry entry: match (domain, op_type) with since_version in [min_opset, max_opset].
 pub struct OpRegistration {
     pub domain: &'static str,
@@ -125,6 +135,9 @@ pub struct OpRegistration {
     pub min_opset: i32,
     pub max_opset: i32,
     pub handler: OpHandler,
+    /// Explicit audit of hidden semantic state, not a compile-shape promise.
+    #[cfg_attr(not(any(nxrt_resources, test)), allow(dead_code))]
+    pub semantic_state: SemanticState,
     pub claim: ClaimPredicate,
 }
 
@@ -278,6 +291,20 @@ pub fn compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
         };
     }
     registry().compile_shape_safety(node)
+}
+
+/// The actual versioned lowering's semantic declaration; absent/custom entries
+/// never inherit a provider-wide guarantee.
+#[cfg(any(nxrt_resources, test))]
+pub(crate) fn semantic_state(node: &NodeDesc) -> SemanticState {
+    let domain = if node.domain == "ai.onnx" {
+        ""
+    } else {
+        &node.domain
+    };
+    registry()
+        .find_entry(domain, &node.op_type, node.since_version)
+        .map_or(SemanticState::Unknown, |entry| entry.semantic_state)
 }
 
 /// Modern live Tile and every containing control-flow parent require eager translation.

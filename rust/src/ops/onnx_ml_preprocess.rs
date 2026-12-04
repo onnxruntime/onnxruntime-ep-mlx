@@ -642,6 +642,7 @@ pub fn register(registry: &mut OpRegistry) {
         ("Scaler", scaler_op, scaler_claim),
     ] {
         registry.register_shapeless(OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "ai.onnx.ml",
             op_type,
             min_opset: K_ANY_OPSET,
@@ -652,6 +653,7 @@ pub fn register(registry: &mut OpRegistry) {
     }
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "ai.onnx.ml",
             op_type: "FeatureVectorizer",
             min_opset: K_ANY_OPSET,
@@ -662,6 +664,7 @@ pub fn register(registry: &mut OpRegistry) {
         crate::registry::MLX_SLICE_SHAPE_REASON,
     );
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "ai.onnx.ml",
         op_type: "LabelEncoder",
         min_opset: 2,

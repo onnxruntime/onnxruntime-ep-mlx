@@ -888,6 +888,7 @@ pub fn register(registry: &mut OpRegistry) {
     ] {
         registry.register_shape_keyed(
             OpRegistration {
+                semantic_state: crate::registry::SemanticState::Unknown,
                 domain: "com.microsoft",
                 op_type,
                 min_opset: 1,

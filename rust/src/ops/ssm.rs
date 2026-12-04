@@ -1855,6 +1855,7 @@ fn gated_rms_norm_claim(node: &NodeView) -> ClaimResult {
 pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "TensorScatter",
             min_opset: 24,
@@ -1866,6 +1867,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "com.microsoft",
             op_type: "CausalConvWithState",
             min_opset: K_ANY_OPSET,
@@ -1877,6 +1879,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "CausalConvWithState",
             min_opset: 27,
@@ -1888,6 +1891,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "com.microsoft",
             op_type: "LinearAttention",
             min_opset: K_ANY_OPSET,
@@ -1899,6 +1903,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "LinearAttention",
             min_opset: 27,
@@ -1910,6 +1915,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "com.microsoft",
             op_type: "LinearAttentionGate",
             min_opset: K_ANY_OPSET,
@@ -1920,6 +1926,7 @@ pub fn register(registry: &mut OpRegistry) {
         "conservatively validates concrete gate/parameter geometry",
     );
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Unknown,
         domain: "com.microsoft",
         op_type: "GatedAdd",
         min_opset: K_ANY_OPSET,
@@ -1929,6 +1936,7 @@ pub fn register(registry: &mut OpRegistry) {
     });
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "com.microsoft",
             op_type: "GatedRMSNorm",
             min_opset: K_ANY_OPSET,

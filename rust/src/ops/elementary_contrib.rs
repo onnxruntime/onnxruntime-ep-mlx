@@ -338,6 +338,7 @@ pub fn register(registry: &mut OpRegistry) {
     for op_type in ["QuickGelu", "BiasAdd", "IsAllFinite", "ScaledSiLU"] {
         registry.register_eager(
             OpRegistration {
+                semantic_state: crate::registry::SemanticState::Stateless,
                 domain: "com.microsoft",
                 op_type,
                 min_opset: 1,

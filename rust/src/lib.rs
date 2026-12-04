@@ -38,6 +38,8 @@ mod plan_builder;
 mod registry;
 mod resources;
 mod runtime;
+#[cfg(any(nxrt_resources, test))]
+mod semantic_state;
 mod shared_initializers;
 mod sys;
 mod trace;
