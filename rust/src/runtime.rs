@@ -124,6 +124,31 @@ impl SubgraphComputeInfo {
     }
 }
 
+/// Inspect this library's actual callback owner after Compile and before Run.
+/// Never acquires the run gate or establishes evaluator thread ownership.
+#[cfg(any(nxrt_resources, test))]
+pub(crate) unsafe fn semantic_state(
+    info: *const ort::OrtNodeComputeInfo,
+) -> Result<(crate::registry::SemanticState, String), String> {
+    let base = unsafe { info.as_ref() }.ok_or_else(|| "MLX semantic query: compute info is null; pass the live result of this plugin's Compile callback".to_string())?;
+    type Compute = unsafe extern "C" fn(
+        *mut ort::OrtNodeComputeInfo,
+        *mut c_void,
+        *mut ort::OrtKernelContext,
+    ) -> *mut ort::OrtStatus;
+    if !base
+        .Compute
+        .is_some_and(|callback| std::ptr::fn_addr_eq(callback, compute as Compute))
+    {
+        return Err("MLX semantic query: compute info belongs to a different callback implementation; query the plugin that compiled this partition".into());
+    }
+    // SAFETY: the host supplies a live Compile result. The callback check rejects
+    // other providers before interpreting our repr(C) owner following its base.
+    let owner = unsafe { &*info.cast::<SubgraphComputeInfo>() };
+    let plan = owner.plan.try_lock().map_err(|_| "MLX semantic query: compiled plan is busy or poisoned; query only after Compile and before execution".to_string())?;
+    Ok(plan.semantic_state())
+}
+
 /// Run ownership and serialization for one fused subgraph.
 ///
 /// MLX 0.6.0 evaluation is thread-affine. A session may issue concurrent Run
@@ -535,6 +560,97 @@ mod tests {
     use super::{Plan, RunGate, reset_stable_cross_caches, use_dedicated_decode_stream};
     use crate::engine::{NodeDesc, OutRef};
     use crate::sys::ort;
+
+    fn semantic_node(op: &str) -> NodeDesc {
+        NodeDesc::new(
+            op.into(),
+            String::new(),
+            18,
+            crate::registry::CompileShapeSafety::Shapeless,
+        )
+    }
+
+    #[test]
+    fn semantic_query_inspects_actual_compiled_callback_owner() {
+        use crate::registry::SemanticState;
+        let pure = Plan::new(vec![semantic_node("Add")]);
+        let info = super::SubgraphComputeInfo::new(
+            std::ptr::null(),
+            crate::resources::HostApis::unscoped_for_test(),
+            pure,
+        );
+        let mut pointer = info.cast::<ort::OrtNodeComputeInfo>();
+        assert_eq!(
+            unsafe { super::semantic_state(pointer) }.unwrap().0,
+            SemanticState::Stateless
+        );
+        {
+            let mut actual = unsafe { &*info }.plan.lock().unwrap();
+            actual.nodes.push(semantic_node("RandomNormalLike"));
+        }
+        let (kind, cause) = unsafe { super::semantic_state(pointer) }.unwrap();
+        assert_eq!(kind, SemanticState::Unknown);
+        assert!(cause.contains("RandomNormalLike"));
+        unsafe { super::release_node_compute_infos(&mut pointer, 1) };
+        let foreign: ort::OrtNodeComputeInfo = unsafe { std::mem::zeroed() };
+        assert!(unsafe { super::semantic_state(&foreign) }.is_err());
+    }
+
+    #[test]
+    fn semantic_declarations_reject_rng_nested_effects_and_unaudited_value_caches() {
+        use crate::registry::SemanticState;
+        for op in [
+            "RandomNormal",
+            "RandomNormalLike",
+            "Bernoulli",
+            "Multinomial",
+            "Dropout",
+            "UnknownCustom",
+        ] {
+            assert_eq!(
+                Plan::new(vec![semantic_node(op)]).semantic_state().0,
+                SemanticState::Unknown,
+                "{op}"
+            );
+        }
+        let mut outer = semantic_node("If");
+        outer.subgraphs.push(crate::engine::SubgraphDesc {
+            attr_name: "then_branch".into(),
+            input_names: vec![],
+            output_names: vec![],
+            nodes: vec![semantic_node("Bernoulli")],
+        });
+        let (kind, cause) = Plan::new(vec![outer]).semantic_state();
+        assert_eq!(kind, SemanticState::Unknown);
+        assert!(cause.contains("Bernoulli"));
+        let mut pure_outer = semantic_node("If");
+        pure_outer.subgraphs.push(crate::engine::SubgraphDesc {
+            attr_name: "then_branch".into(),
+            input_names: vec![],
+            output_names: vec![],
+            nodes: vec![semantic_node("Add")],
+        });
+        assert_eq!(
+            Plan::new(vec![pure_outer]).semantic_state().0,
+            SemanticState::Unknown,
+            "pure children cannot audit an unaudited control-flow parent"
+        );
+        let mut foreign_domain = semantic_node("Add");
+        foreign_domain.domain = "unknown.custom".into();
+        assert_eq!(
+            Plan::new(vec![foreign_domain]).semantic_state().0,
+            SemanticState::Unknown
+        );
+        let mut cached = Plan::new(vec![semantic_node("Add")]);
+        // The default enabled flag alone does not mean a value cache is active.
+        assert_eq!(cached.semantic_state().0, SemanticState::Stateless);
+        cached.stable_cross_cache_enabled = true;
+        cached.stable_cross_ctx_indices.push(0);
+        assert_eq!(cached.semantic_state().0, SemanticState::Unknown);
+        cached.stable_cross_ctx_indices.clear();
+        cached.general.shared_kv = true;
+        assert_eq!(cached.semantic_state().0, SemanticState::Unknown);
+    }
 
     fn node_with_output(otype: ort::ONNXTensorElementDataType) -> NodeDesc {
         let mut node = NodeDesc::new(

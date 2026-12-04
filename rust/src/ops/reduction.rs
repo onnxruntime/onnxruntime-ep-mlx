@@ -1023,6 +1023,7 @@ fn shapeless(
     claim: crate::registry::ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type,
         min_opset,
@@ -1042,6 +1043,7 @@ fn shape_keyed(
 ) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type,
             min_opset,
@@ -1061,6 +1063,7 @@ fn register_reduction(
 ) {
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type,
             min_opset: K_ANY_OPSET,
@@ -1127,6 +1130,7 @@ pub fn register(registry: &mut OpRegistry) {
     shapeless(registry, "Hardmax", K_ANY_OPSET, hardmax_op, hardmax_claim);
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "TopK",
             min_opset: 1,

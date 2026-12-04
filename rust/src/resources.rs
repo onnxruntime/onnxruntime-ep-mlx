@@ -47,6 +47,11 @@ struct InputContext {
     context: *mut ort::OrtKernelContext,
 }
 impl HostApis {
+    #[cfg(test)]
+    pub(crate) fn unscoped_for_test() -> Self {
+        Self { #[cfg(nxrt_resources)] native: None }
+    }
+
     /// # Safety
     /// The selected OrtApi remains live for the entire compiled callback owner.
     pub(crate) unsafe fn negotiate(api: *const ort::OrtApi) -> Result<Self, String> {

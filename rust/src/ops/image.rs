@@ -131,6 +131,7 @@ fn image_decoder_claim(node: &NodeView) -> ClaimResult {
 
 pub fn register(registry: &mut OpRegistry) {
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Unknown,
         domain: "",
         op_type: "ImageDecoder",
         min_opset: 20,

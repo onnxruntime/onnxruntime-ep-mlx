@@ -748,6 +748,7 @@ fn shapeless(
     claim: ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Unknown,
         domain: "",
         op_type,
         min_opset: K_ANY_OPSET,
@@ -766,6 +767,7 @@ fn shape_keyed(
 ) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type,
             min_opset: K_ANY_OPSET,

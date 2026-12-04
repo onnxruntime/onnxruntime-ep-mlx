@@ -866,6 +866,7 @@ pub fn register(registry: &mut OpRegistry) {
         ("SVMRegressor", svm_regressor_op, svm_regressor_claim),
     ] {
         registry.register_shapeless(OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "ai.onnx.ml",
             op_type,
             min_opset: 1,
@@ -876,6 +877,7 @@ pub fn register(registry: &mut OpRegistry) {
     }
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "ai.onnx.ml",
             op_type: "SVMClassifier",
             min_opset: 1,

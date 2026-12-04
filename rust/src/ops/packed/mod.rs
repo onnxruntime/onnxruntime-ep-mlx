@@ -1266,6 +1266,7 @@ pub fn register(registry: &mut OpRegistry) {
     ] {
         registry.register_shape_classified(
             OpRegistration {
+                semantic_state: crate::registry::SemanticState::Stateless,
                 domain: "",
                 op_type,
                 min_opset: 29,

@@ -4145,6 +4145,7 @@ fn shapeless(
     claim: crate::registry::ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type,
         min_opset: K_ANY_OPSET,
@@ -4163,6 +4164,7 @@ fn shape_keyed(
 ) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type,
             min_opset: K_ANY_OPSET,
@@ -4178,6 +4180,7 @@ pub fn register(registry: &mut OpRegistry) {
     shapeless(registry, "Gather", gather_op, gather_like_claim);
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "GatherND",
             min_opset: K_ANY_OPSET,
@@ -4189,6 +4192,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_eager(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "GatherND",
             min_opset: 29,
@@ -4206,6 +4210,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "ScatterElements",
             min_opset: K_ANY_OPSET,
@@ -4217,6 +4222,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "ScatterElements",
             min_opset: 29,
@@ -4249,6 +4255,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "ScatterND",
             min_opset: K_ANY_OPSET,
@@ -4268,6 +4275,7 @@ pub fn register(registry: &mut OpRegistry) {
     shapeless(registry, "Reshape", reshape_op, reshape_claim);
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "Transpose",
             min_opset: 1,
@@ -4280,6 +4288,7 @@ pub fn register(registry: &mut OpRegistry) {
     for op_type in ["Unsqueeze", "Squeeze"] {
         registry.register_shape_classified(
             OpRegistration {
+                semantic_state: crate::registry::SemanticState::Stateless,
                 domain: "",
                 op_type,
                 min_opset: 1,
@@ -4292,6 +4301,7 @@ pub fn register(registry: &mut OpRegistry) {
     }
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "Flatten",
             min_opset: 1,
@@ -4317,6 +4327,7 @@ pub fn register(registry: &mut OpRegistry) {
         crate::registry::MLX_SPLIT_SHAPE_REASON,
     );
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type: "SplitToSequence",
         min_opset: 24,
@@ -4326,6 +4337,7 @@ pub fn register(registry: &mut OpRegistry) {
     });
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "Tile",
             min_opset: 6,
@@ -4346,6 +4358,7 @@ pub fn register(registry: &mut OpRegistry) {
     shapeless(registry, "Range", range_op, range_claim);
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "Shape",
             min_opset: 1,
@@ -4357,6 +4370,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "Size",
             min_opset: 1,
@@ -4368,6 +4382,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "ConstantOfShape",
             min_opset: K_ANY_OPSET,
@@ -4380,6 +4395,7 @@ pub fn register(registry: &mut OpRegistry) {
     shapeless(registry, "Where", where_handler, where_claim);
     shapeless(registry, "Resize", resize_op, resize_claim);
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type: "Upsample",
         min_opset: 9,

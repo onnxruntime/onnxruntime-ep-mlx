@@ -798,6 +798,7 @@ fn fused_matmul_claim(node: &NodeView) -> ClaimResult {
 pub fn register(registry: &mut OpRegistry) {
     registry.register_eager(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "GroupedMatMul",
             min_opset: 29,
@@ -809,6 +810,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_eager(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "com.microsoft",
             op_type: "Inverse",
             min_opset: 1,
@@ -820,6 +822,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_eager(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "com.microsoft",
             op_type: "CDist",
             min_opset: 1,
@@ -831,6 +834,7 @@ pub fn register(registry: &mut OpRegistry) {
     );
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "com.microsoft",
             op_type: "FusedMatMul",
             min_opset: 1,
@@ -841,6 +845,7 @@ pub fn register(registry: &mut OpRegistry) {
         "FusedMatMul conservatively specializes empty-result materialization on live output extents",
     );
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type: "MatMul",
         min_opset: K_ANY_OPSET,
@@ -850,6 +855,7 @@ pub fn register(registry: &mut OpRegistry) {
     });
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "Gemm",
             min_opset: K_ANY_OPSET,
