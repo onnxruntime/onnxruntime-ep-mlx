@@ -268,29 +268,84 @@ pub fn general_enabled(has_control_flow: bool, nodes: &[NodeDesc]) -> bool {
         && compile_shape_mode_supported(nodes, false)
 }
 
+/// Validate scalar metadata before touching control bytes. Shape [] is one
+/// scalar; zero, negative and multi-element dimensions are rejected first.
+///
+/// # Safety
+/// If metadata describes the requested one-element dtype, data must point to
+/// that live element. Invalid metadata may use a null/unreadable pointer: it is
+/// rejected without dereferencing it. Byte copying requires no i64 alignment.
+unsafe fn checked_control_bytes<const N: usize>(
+    data: *const std::ffi::c_void,
+    shape: &[i64],
+    dtype: ort::ONNXTensorElementDataType,
+    expected: ort::ONNXTensorElementDataType,
+    name: &str,
+) -> Result<[u8; N], MlxError> {
+    if dtype != expected {
+        return Err(format!(
+            "MLX control-flow input {name}: incorrect dtype {dtype}; supply the declared scalar control dtype {expected}"
+        ));
+    }
+    if shape.iter().any(|&dimension| dimension != 1) {
+        return Err(format!(
+            "MLX control-flow input {name}: shape {shape:?} must contain exactly one element; supply a scalar or singleton tensor"
+        ));
+    }
+    if data.is_null() {
+        return Err(format!(
+            "MLX control-flow input {name}: scalar control has null data; supply its live bytes"
+        ));
+    }
+    let mut bytes = [0; N];
+    unsafe { std::ptr::copy_nonoverlapping(data.cast::<u8>(), bytes.as_mut_ptr(), N) };
+    Ok(bytes)
+}
+
+fn host_control_bytes<const N: usize>(
+    r: &crate::engine::TensorRef,
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    expected: ort::ONNXTensorElementDataType,
+) -> Result<[u8; N], MlxError> {
+    let (data, shape, dtype) = match r.source {
+        Src::Initializer => {
+            let init = r
+                .init
+                .as_ref()
+                .ok_or_else(|| format!("control-flow initializer {} has no data", r.name))?;
+            if init.count != 1 {
+                return Err(format!(
+                    "MLX control-flow initializer {} has {} elements; supply exactly one scalar control",
+                    r.name, init.count
+                ));
+            }
+            (init.data, init.shape.clone(), init.dtype)
+        }
+        Src::CtxInput => read_ctx_input_raw(api, kctx, r.ctx_index)?,
+        _ => {
+            return Err(format!(
+                "control-flow input {} is not host-readable; use eager execution for body-local controls",
+                r.name
+            ));
+        }
+    };
+    // Source metadata and the dtype/shape guard establish N readable bytes for
+    // these two typed call sites; no cast to an aligned i64 pointer is used.
+    unsafe { checked_control_bytes(data, &shape, dtype, expected, &r.name) }
+}
+
 fn host_scalar_i64(
     r: &crate::engine::TensorRef,
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
 ) -> Result<i64, MlxError> {
-    let data = match r.source {
-        Src::Initializer => r
-            .init
-            .as_ref()
-            .map(|init| init.data)
-            .ok_or_else(|| format!("control-flow initializer {} has no data", r.name))?,
-        Src::CtxInput => read_ctx_input_raw(api, kctx, r.ctx_index)?.0,
-        _ => {
-            return Err(format!(
-                "control-flow input {} is not host-readable",
-                r.name
-            ));
-        }
-    };
-    if data.is_null() {
-        return Err(format!("control-flow input {} has null data", r.name));
-    }
-    Ok(unsafe { *(data as *const i64) })
+    Ok(i64::from_ne_bytes(host_control_bytes(
+        r,
+        api,
+        kctx,
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+    )?))
 }
 
 fn host_scalar_bool(
@@ -298,24 +353,13 @@ fn host_scalar_bool(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
 ) -> Result<bool, MlxError> {
-    let data = match r.source {
-        Src::Initializer => r
-            .init
-            .as_ref()
-            .map(|init| init.data)
-            .ok_or_else(|| format!("control-flow initializer {} has no data", r.name))?,
-        Src::CtxInput => read_ctx_input_raw(api, kctx, r.ctx_index)?.0,
-        _ => {
-            return Err(format!(
-                "control-flow input {} is not host-readable",
-                r.name
-            ));
-        }
-    };
-    if data.is_null() {
-        return Err(format!("control-flow input {} has null data", r.name));
-    }
-    Ok(unsafe { *(data as *const u8) } != 0)
+    let [value] = host_control_bytes(
+        r,
+        api,
+        kctx,
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+    )?;
+    Ok(value != 0)
 }
 
 /// Values that change the graph emitted by the eager Rust translator. MLX's shape-keyed cache only
@@ -2164,6 +2208,84 @@ fn trace_body(
 mod shape_inference_tests {
     use super::*;
     use crate::engine::TensorRef;
+
+    #[test]
+    fn semantic_control_specialization_rejects_bad_metadata_before_reading_bytes() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let boolean = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+        // An unreadable non-null sentinel proves invalid metadata is checked
+        // before any attempted payload access; it must never be dereferenced.
+        let unreadable = std::ptr::dangling::<u8>().cast();
+        for shape in [&[0][..], &[2][..], &[-1][..], &[1, 0][..]] {
+            assert!(
+                unsafe { checked_control_bytes::<8>(unreadable, shape, int64, int64, "trip") }
+                    .is_err()
+            );
+        }
+        assert!(
+            unsafe { checked_control_bytes::<8>(unreadable, &[], boolean, int64, "trip") }.is_err()
+        );
+        assert!(
+            unsafe { checked_control_bytes::<1>(unreadable, &[], int64, boolean, "condition") }
+                .is_err()
+        );
+        assert!(
+            unsafe { checked_control_bytes::<8>(std::ptr::null(), &[], int64, int64, "trip") }
+                .is_err()
+        );
+        let mut initializer = input("trip", Src::Initializer);
+        initializer.init = Some(crate::engine::InitData {
+            data: unreadable,
+            shape: vec![],
+            dtype: int64,
+            count: 0,
+            owned: None,
+        });
+        assert!(host_scalar_i64(&initializer, std::ptr::null(), std::ptr::null_mut()).is_err());
+        initializer.init.as_mut().unwrap().count = 2;
+        assert!(host_scalar_i64(&initializer, std::ptr::null(), std::ptr::null_mut()).is_err());
+    }
+
+    #[test]
+    fn semantic_control_specialization_preserves_unaligned_exact_i64_and_bool_bytes() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let boolean = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+        let mut storage = [0u8; 16];
+        let offset = usize::from(storage.as_ptr().align_offset(std::mem::align_of::<i64>()) == 0);
+        assert_ne!(
+            (storage.as_ptr() as usize + offset) % std::mem::align_of::<i64>(),
+            0
+        );
+        for value in [i64::MIN, -(1i64 << 53) - 1, 0, (1i64 << 53) + 1, i64::MAX] {
+            storage[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
+            for shape in [&[][..], &[1][..], &[1, 1][..]] {
+                let bytes = unsafe {
+                    checked_control_bytes(
+                        storage.as_ptr().add(offset).cast(),
+                        shape,
+                        int64,
+                        int64,
+                        "trip",
+                    )
+                }
+                .unwrap();
+                assert_eq!(i64::from_ne_bytes(bytes), value);
+            }
+        }
+        for value in [0u8, 1, 255] {
+            let bytes = unsafe {
+                checked_control_bytes::<1>(
+                    (&value as *const u8).cast(),
+                    &[],
+                    boolean,
+                    boolean,
+                    "condition",
+                )
+            }
+            .unwrap();
+            assert_eq!(bytes[0] != 0, value != 0);
+        }
+    }
 
     fn input(name: &str, source: Src) -> TensorRef {
         TensorRef {

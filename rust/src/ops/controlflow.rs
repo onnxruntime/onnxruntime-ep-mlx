@@ -12,10 +12,10 @@
 //!   * Scan — SHAPE-SPECIALIZED trip count (the runtime scan-axis extent is fixed while tracing a
 //!     shape-keyed closure). Unroll the body over each input's configured axis/direction, carrying
 //!     state and stacking each output along its configured axis/direction.
-//!   * Loop — CONSTANT trip count M with a cond that is a pass-through of the loop cond input (the
-//!     canonical `for i in range(M)` idiom). Unroll M times; carried-state-only (MVP).
+//!   * Loop — CURRENT host-readable trip count M and initial condition; the body condition is a
+//!     pass-through of its cond input. Unroll this call's M iterations; all carried state is explicit.
 //!
-//! Anything outside these static/foldable forms is left unclaimed and runs on ORT's CPU control-flow
+//! Anything outside these supported host-readable forms is left unclaimed and runs on ORT's CPU control-flow
 //! kernels (with the body ops still offloaded to MLX via the ordinary flat path).
 
 use crate::engine::{
@@ -712,7 +712,7 @@ fn loop_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
 }
 
 fn loop_claim(node: &NodeView) -> ClaimResult {
-    const UNSUPPORTED: &str = "Loop: only static carried-state loops (constant trip-count + passthrough cond, no scan outputs) are unrolled; scan outputs / dynamic control stay on CPU";
+    const UNSUPPORTED: &str = "Loop: only host-readable trip-count/initial-condition loops with passthrough body cond and explicit carried state are unrolled; scan outputs and node-produced controls stay on CPU";
     let ninputs = node.num_inputs();
     require_tensor_control_flow_boundary(node, "Loop")?;
     require!(ninputs >= 2, "{}", UNSUPPORTED);
@@ -746,9 +746,10 @@ fn shapeless(
     op_type: &'static str,
     handler: OpHandler,
     claim: ClaimPredicate,
+    semantic_state: crate::registry::SemanticState,
 ) {
     registry.register_shapeless(OpRegistration {
-        semantic_state: crate::registry::SemanticState::Unknown,
+        semantic_state,
         domain: "",
         op_type,
         min_opset: K_ANY_OPSET,
@@ -780,7 +781,15 @@ fn shape_keyed(
 }
 
 pub fn register(registry: &mut OpRegistry) {
-    shapeless(registry, "If", if_op, if_claim);
+    // Each call reads its current control and lexical inputs; branches bind only
+    // explicit outputs. The actual Plan additionally audits every nested body.
+    shapeless(
+        registry,
+        "If",
+        if_op,
+        if_claim,
+        crate::registry::SemanticState::Stateless,
+    );
     shape_keyed(
         registry,
         "Scan",
@@ -788,7 +797,15 @@ pub fn register(registry: &mut OpRegistry) {
         scan_claim,
         "emits MLX Slice and, for fused selective scans, CustomKernel; neither implements Primitive::output_shapes in MLX 0.32.2",
     );
-    shapeless(registry, "Loop", loop_op, loop_claim);
+    // Iteration state is local to this call and initialized from explicit inputs.
+    // The compiled general route keys on current trip/cond, or declines to eager.
+    shapeless(
+        registry,
+        "Loop",
+        loop_op,
+        loop_claim,
+        crate::registry::SemanticState::Stateless,
+    );
 }
 
 #[cfg(test)]
