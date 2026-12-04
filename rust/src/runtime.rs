@@ -623,9 +623,9 @@ mod tests {
         let (kind, cause) = Plan::new(vec![outer]).semantic_state();
         assert_eq!(kind, SemanticState::Unknown);
         assert!(cause.contains("Bernoulli"));
-        let mut pure_outer = semantic_node("If");
+        let mut pure_outer = semantic_node("Scan");
         pure_outer.subgraphs.push(crate::engine::SubgraphDesc {
-            attr_name: "then_branch".into(),
+            attr_name: "body".into(),
             input_names: vec![],
             output_names: vec![],
             nodes: vec![semantic_node("Add")],
@@ -633,7 +633,7 @@ mod tests {
         assert_eq!(
             Plan::new(vec![pure_outer]).semantic_state().0,
             SemanticState::Unknown,
-            "pure children cannot audit an unaudited control-flow parent"
+            "pure children cannot audit the still-unaudited Scan parent"
         );
         let mut foreign_domain = semantic_node("Add");
         foreign_domain.domain = "unknown.custom".into();
@@ -650,6 +650,50 @@ mod tests {
         cached.stable_cross_ctx_indices.clear();
         cached.general.shared_kv = true;
         assert_eq!(cached.semantic_state().0, SemanticState::Unknown);
+    }
+
+    #[test]
+    fn semantic_if_and_loop_audit_all_nested_bodies() {
+        use crate::registry::SemanticState;
+        let branch = |name: &str, op: &str| crate::engine::SubgraphDesc {
+            attr_name: name.into(),
+            input_names: vec![],
+            output_names: vec!["result".into()],
+            nodes: vec![semantic_node(op)],
+        };
+        let mut conditional = semantic_node("If");
+        conditional.subgraphs = vec![branch("then_branch", "Add"), branch("else_branch", "Neg")];
+        assert_eq!(
+            Plan::new(vec![conditional.clone()]).semantic_state().0,
+            SemanticState::Stateless
+        );
+        // The declaration covers both branches, not only whichever one was taken.
+        conditional.subgraphs[1].nodes = vec![semantic_node("RandomNormalLike")];
+        let (kind, cause) = Plan::new(vec![conditional.clone()]).semantic_state();
+        assert_eq!(kind, SemanticState::Unknown);
+        assert!(cause.contains("RandomNormalLike"));
+        let mut loop_node = semantic_node("Loop");
+        loop_node.subgraphs = vec![crate::engine::SubgraphDesc {
+            attr_name: "body".into(),
+            input_names: vec!["iteration".into(), "condition".into(), "state".into()],
+            output_names: vec!["condition".into(), "next_state".into()],
+            nodes: vec![semantic_node("Add")],
+        }];
+        assert_eq!(
+            Plan::new(vec![loop_node.clone()]).semantic_state().0,
+            SemanticState::Stateless
+        );
+        loop_node.subgraphs[0].nodes = vec![conditional];
+        let (kind, cause) = Plan::new(vec![loop_node.clone()]).semantic_state();
+        assert_eq!(kind, SemanticState::Unknown);
+        assert!(cause.contains("RandomNormalLike"));
+        let mut unknown = semantic_node("Add");
+        unknown.domain = "unknown.custom".into();
+        loop_node.subgraphs[0].nodes = vec![unknown];
+        assert_eq!(
+            Plan::new(vec![loop_node]).semantic_state().0,
+            SemanticState::Unknown
+        );
     }
 
     fn node_with_output(otype: ort::ONNXTensorElementDataType) -> NodeDesc {
