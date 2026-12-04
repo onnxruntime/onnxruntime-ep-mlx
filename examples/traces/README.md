@@ -96,6 +96,18 @@ The EP's key runtime events are surfaced as structured, env-gated tracer events
    embedded as the `mlx.session_summary` instant. Force it without full JSON tracing
    with `ONNXRUNTIME_EP_MLX_VERBOSE=1`.
 
+### Certified immutable source imports
+
+Resource-enabled nxrt builds emit `mlx.immutable_import` (`ep.input_source`)
+for successful cold imports. Arguments identify the exact view: `source_identity`
+(decimal text, preserving all 64 bits), `view_offset`, `bytes`, `dtype`, and
+`shape`. Cache hits and unsupported imports do not emit this event. Trace-off
+execution creates no event arguments, and the warm-hit path is unchanged.
+
+Use these structured keys to attribute imports; `mlx.immutable_import_bytes`
+remains the byte counter. Source-view reuse does not establish reuse of derived
+quantized weights, GPU materialization, residency, or process RSS.
+
 ## Reading the tracks
 
 - **Categories** (Perfetto colors by category):

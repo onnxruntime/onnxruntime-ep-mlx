@@ -616,10 +616,19 @@ impl MlxTracer {
 
     /// Record a successful first import of certified immutable bytes, never a cache hit.
     #[cfg(nxrt_resources)]
-    pub(crate) fn record_immutable_import(&self, bytes: u64) {
-        if self.is_enabled() {
-            self.push_counter("mlx.immutable_import_bytes", "bytes", bytes as f64);
+    pub(crate) fn record_immutable_import(
+        &self,
+        source_identity: u64,
+        view_offset: u64,
+        bytes: u64,
+        dtype: crate::sys::mlx::mlx_dtype,
+        shape: &[i32],
+    ) {
+        if !self.is_enabled() {
+            return;
         }
+        self.push_counter("mlx.immutable_import_bytes", "bytes", bytes as f64);
+        immutable_import_event(&self.ctx, source_identity, view_offset, bytes, dtype, shape);
     }
     /// Registered mutable backing only. Cache hits never issue a retain or quota request.
     pub(crate) fn record_input_wrap(&self, index: usize, persistent: Option<bool>) {
@@ -1878,9 +1887,70 @@ mod ioreport {
     }
 }
 
+/// Only successful cold imports reach this event. Decimal text preserves source
+/// identities beyond the exact integer range of JavaScript trace viewers.
+#[cfg(any(nxrt_resources, test))]
+fn immutable_import_event(
+    ctx: &TraceContext,
+    source_identity: u64,
+    view_offset: u64,
+    bytes: u64,
+    dtype: crate::sys::mlx::mlx_dtype,
+    shape: &[i32],
+) {
+    if !ctx.is_enabled() {
+        return;
+    }
+    ctx.instant(
+        "mlx.immutable_import".to_string(),
+        "ep.input_source",
+        Some(
+            Args::new()
+                .with("source_identity", source_identity.to_string())
+                .with("view_offset", view_offset)
+                .with("bytes", bytes)
+                .with("dtype", dtype as u64)
+                .with("shape", shape.to_vec()),
+        ),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CacheState, ComputePath, Summary};
+
+    #[test]
+    fn immutable_import_event_preserves_exact_source_key_and_layout() {
+        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
+        let dtype = crate::sys::mlx::mlx_dtype__MLX_UINT8;
+        super::immutable_import_event(&ctx, u64::MAX, 16384, 8192, dtype, &[2, 4096]);
+        let events = events.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.name, "mlx.immutable_import");
+        assert_eq!(event.cat, "ep.input_source");
+        let args = event.args.as_ref().unwrap();
+        assert_eq!(args["source_identity"], u64::MAX.to_string());
+        assert_eq!(args["view_offset"].as_u64(), Some(16384));
+        assert_eq!(args["bytes"].as_u64(), Some(8192));
+        assert_eq!(args["dtype"].as_u64(), Some(dtype as u64));
+        assert_eq!(args["shape"], serde_json::json!([2, 4096]));
+        assert!(event.to_json().contains(&u64::MAX.to_string()));
+    }
+
+    #[test]
+    fn immutable_import_events_distinguish_views_and_do_not_enable_a_disabled_trace() {
+        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
+        let dtype = crate::sys::mlx::mlx_dtype__MLX_UINT8;
+        super::immutable_import_event(&ctx, 17, 0, 4096, dtype, &[4096]);
+        super::immutable_import_event(&ctx, 17, 4096, 4096, dtype, &[2, 2048]);
+        let snapshot = events.events();
+        assert_eq!(snapshot.len(), 2);
+        assert_ne!(snapshot[0].args, snapshot[1].args);
+        let disabled = onnx_runtime_tracer::TraceContext::noop();
+        super::immutable_import_event(&disabled, u64::MAX, 0, 4096, dtype, &[4096]);
+        assert!(!disabled.is_enabled());
+    }
 
     #[test]
     fn partition_teardown_clears_history_even_without_a_later_miss() {
