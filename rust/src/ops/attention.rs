@@ -2392,7 +2392,7 @@ fn reshaped_rank(
         producer
             .inputs
             .get(i)
-            .filter(|r| r.source == Src::Initializer)
+            .filter(|r| r.is_constant_initializer())
     };
     let axes = |ctx: &mut TranslationContext| -> Result<Option<usize>, MlxError> {
         Ok(match (producer.int_arrays.get("axes"), constant(1)) {

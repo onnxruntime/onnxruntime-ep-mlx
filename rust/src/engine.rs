@@ -27,7 +27,9 @@ struct InputWriteback {
 /// A constant initializer payload surfaced at compile time (session-owned storage). For a
 /// control-flow BODY initializer the bytes are COPIED into `owned` (the subgraph handle is released
 /// after the compile-time walk), and `data` points into that owned buffer; for an ordinary
-/// session-owned initializer `owned` is `None` and `data` points at ORT's storage.
+/// compile-time sidecar `owned` may be `None` and `data` borrowed from ORT.
+/// Plans retain an owned payload, or metadata-only null data for a real runtime
+/// context initializer; no Compile-time borrowed address survives in a plan.
 /// String metadata has no raw payload; array resolution must not interpret it as numeric bytes.
 #[derive(Clone)]
 pub struct InitData {
@@ -73,7 +75,43 @@ pub struct TensorRef {
     pub init: Option<InitData>,
 }
 
+/// A fact is valid only while this Plan retains its immutable bindings. Owned
+/// nodes (including fused descriptors) keep their Arc payload alive until the
+/// Plan and its memo are dropped; this key never dereferences an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BinaryScaleBindingKey {
+    Context(usize),
+    Owned {
+        owner: usize,
+        data: usize,
+        dtype: ort::ONNXTensorElementDataType,
+        count: usize,
+    },
+}
+
 impl TensorRef {
+    /// Immutable value semantics, distinct from physical initializer ownership.
+    pub(crate) fn is_constant_initializer(&self) -> bool {
+        self.source == Src::Initializer || (self.source == Src::CtxInput && self.constant)
+    }
+
+    pub(crate) fn binary_scale_binding_key(&self) -> Option<BinaryScaleBindingKey> {
+        match self.source {
+            Src::CtxInput if self.constant => Some(BinaryScaleBindingKey::Context(self.ctx_index)),
+            Src::Initializer => {
+                let init = self.init.as_ref()?;
+                let owned = init.owned.as_ref()?;
+                Some(BinaryScaleBindingKey::Owned {
+                    owner: std::sync::Arc::as_ptr(owned) as usize,
+                    data: init.data as usize,
+                    dtype: init.dtype,
+                    count: init.count,
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn cache_key(&self) -> String {
         if self.source == Src::Initializer
             && let Some(init) = &self.init
@@ -474,6 +512,9 @@ impl CompiledSubgraph {
 pub struct Plan {
     pub(crate) immutable_inputs:
         HashMap<crate::resources::ImmutableInputKey, Vec<crate::resources::ImmutableInput>>,
+    /// One immutable mathematical fact per binding. Declared before `nodes`
+    /// so keys are dropped before the nodes' retained owned payloads.
+    pub(crate) binary_scale_facts: HashMap<BinaryScaleBindingKey, bool>,
     pub nodes: Vec<NodeDesc>,
     pub cache: HashMap<String, Array>,
     /// Keeps shared immutable storage alive while per-plan handles may be used or traced.
@@ -767,6 +808,7 @@ impl Plan {
         Plan {
             nodes,
             cache: HashMap::new(),
+            binary_scale_facts: HashMap::new(),
             shared_initializers: Vec::new(),
             immutable_inputs: HashMap::new(),
             native_attention_decode,
@@ -1294,9 +1336,55 @@ impl<'a> TranslationContext<'a> {
         }
     }
 
+    pub(crate) fn binary_scale_fact(&self, input: &TensorRef) -> Option<bool> {
+        self.plan
+            .binary_scale_facts
+            .get(&input.binary_scale_binding_key()?)
+            .copied()
+    }
+    pub(crate) fn remember_binary_scale_fact(&mut self, input: &TensorRef, value: bool) {
+        if let Some(key) = input.binary_scale_binding_key() {
+            self.plan.binary_scale_facts.insert(key, value);
+        }
+    }
+    /// Validate the actual runtime storage before a handler borrows host bytes.
+    pub(crate) fn validate_host_input_extent(
+        &self,
+        input: &TensorRef,
+        expected: usize,
+        operation: &str,
+    ) -> Result<(), MlxError> {
+        if input.source == Src::Initializer
+            && let Some(storage) = input.init.as_ref().and_then(|init| init.owned.as_ref())
+            && storage.len() != expected
+        {
+            return Err(format!(
+                "{operation}: owned initializer {} has {} bytes, expected {expected}",
+                input.name,
+                storage.len()
+            ));
+        }
+        if input.source == Src::CtxInput {
+            let value = read_ctx_input_value(self.ort_api, self.kctx, input.ctx_index)?;
+            let api = unsafe { &*self.ort_api };
+            let size = api.GetTensorSizeInBytes.ok_or_else(|| {
+                format!("{operation}: live immutable inputs require GetTensorSizeInBytes")
+            })?;
+            let mut actual = 0;
+            ort_status(api, unsafe { size(value, &mut actual) }, operation)?;
+            if actual != expected {
+                return Err(format!(
+                    "{operation}: input {} has {actual} bytes, expected {expected}",
+                    input.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Prove that a value comes from immutable initializer data, excluding shape-derived data.
     pub fn frozen_key(&self, input: &TensorRef) -> Option<String> {
-        if input.source == Src::Initializer || (input.source == Src::CtxInput && input.constant) {
+        if input.is_constant_initializer() {
             Some(format!("leaf:{:?}", input.cache_key()))
         } else if input.source == Src::Intermediate {
             self.frozen_views.get(&input.name).cloned()
@@ -1575,11 +1663,12 @@ impl<'a> TranslationContext<'a> {
                 .copied()
                 .ok_or_else(|| format!("MLX: missing intermediate {}", r.name)),
             Src::CtxInput => {
-                if r.constant {
-                    if let Some(a) = self.plan.cache.get(&r.name) {
-                        return Ok(a.as_raw());
-                    }
-                } else if let Some(a) = self.env.get(&r.name) {
+                if r.constant
+                    && let Some(a) = self.plan.cache.get(&r.name)
+                {
+                    return Ok(a.as_raw());
+                }
+                if let Some(a) = self.env.get(&r.name) {
                     return Ok(*a);
                 }
                 let value = read_ctx_input_value(self.ort_api, self.kctx, r.ctx_index)?;
@@ -1609,10 +1698,62 @@ impl<'a> TranslationContext<'a> {
                     mlx_dtype_from_onnx(dtype),
                     &mut self.plan.immutable_inputs,
                 )? {
-                    self.env.insert(r.name.clone(), imported);
+                    if r.constant {
+                        // The ABI classified this boundary as an immutable
+                        // initializer. Preserve the ordinary constant cache used
+                        // by compiled prologues, retaining the imported owner
+                        // rather than copying its payload or re-querying each run.
+                        let borrowed = std::mem::ManuallyDrop::new(Array::from_raw(imported));
+                        self.plan.cache.insert(r.name.clone(), borrowed.retained()?);
+                    } else {
+                        self.env.insert(r.name.clone(), imported);
+                    }
                     return Ok(imported);
                 }
                 if r.constant {
+                    if r.init.is_some() && !self.resources.has_native_scopes() {
+                        let count = shape
+                            .iter()
+                            .try_fold(1usize, |count, &dim| {
+                                usize::try_from(dim)
+                                    .ok()
+                                    .and_then(|dim| count.checked_mul(dim))
+                            })
+                            .ok_or("MLX: invalid immutable initializer shape")?;
+                        let bytes = onnx_runtime_ir::DataType::from_onnx(dtype as i32)
+                            .and_then(|dtype| dtype.checked_storage_bytes(count))
+                            .ok_or("MLX: immutable initializer storage size overflows")?;
+                        if bytes != 0 && data.is_null() {
+                            return Err("MLX: immutable initializer has null storage".into());
+                        }
+                        self.validate_host_input_extent(
+                            r,
+                            bytes,
+                            "MLX immutable initializer storage",
+                        )?;
+                        let payload = if bytes == 0 {
+                            &[][..]
+                        } else {
+                            unsafe { std::slice::from_raw_parts(data.cast::<u8>(), bytes) }
+                        };
+                        let owned = crate::shared_initializers::own(payload, dtype, &shape)?;
+                        let init = InitData {
+                            data: owned.as_ptr().cast(),
+                            shape: shape.clone(),
+                            dtype,
+                            count,
+                            owned: Some(owned),
+                        };
+                        if let Some(shared) =
+                            crate::shared_initializers::get(&init, &ishape, self.resources)?
+                        {
+                            let handle = shared.array.retained()?;
+                            let raw = handle.as_raw();
+                            self.plan.shared_initializers.push(shared);
+                            self.plan.cache.insert(r.name.clone(), handle);
+                            return Ok(raw);
+                        }
+                    }
                     // Runtime ctx-input buffers are valid only for this Compute call. Keep the
                     // defensive copy for compatibility with plans built by older ORT behavior.
                     self.build_cached(r.name.clone(), crate::resources::Class::Weights, |_| {
@@ -1887,6 +2028,15 @@ impl<'a> TranslationContext<'a> {
 
             Src::CtxInput => {
                 let (data, shape, dtype) = self.read_ctx_input(r.ctx_index)?;
+                if r.is_constant_initializer()
+                    && let Some(metadata) = &r.init
+                    && (metadata.dtype != dtype || metadata.shape != shape)
+                {
+                    return Err(format!(
+                        "MLX: immutable initializer {} changed dtype/shape from {:?}/{} to {:?}/{}; keep initializer bindings immutable for the compiled plan",
+                        r.name, metadata.shape, metadata.dtype, shape, dtype
+                    ));
+                }
                 let count = if shape.contains(&0) {
                     0
                 } else {
@@ -1911,6 +2061,11 @@ impl<'a> TranslationContext<'a> {
     pub fn tensor_shape(&mut self, r: &TensorRef) -> Result<Vec<i64>, MlxError> {
         match r.source {
             Src::CtxInput => {
+                if r.constant
+                    && let Some(init) = &r.init
+                {
+                    return Ok(init.shape.clone());
+                }
                 if let Some(&array) = self.env.get(&r.name) {
                     return Ok(self.shape_of(array).into_iter().map(i64::from).collect());
                 }
@@ -3159,7 +3314,7 @@ impl<'a> TranslationContext<'a> {
 
 /// Read a ctx input's `(data ptr, shape, dtype)` directly from the kernel context (no
 /// `TranslationContext` needed — used by the compiled-decode path).
-fn ort_status(
+pub(crate) fn ort_status(
     api: &ort::OrtApi,
     status: *mut ort::OrtStatus,
     operation: &str,
