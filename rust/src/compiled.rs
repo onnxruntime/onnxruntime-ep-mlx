@@ -42,6 +42,9 @@ use crate::registry::CompileShapeSafety;
 use crate::sys::mlx as mlxsys;
 use crate::sys::ort;
 
+/// Shared metadata-specialization bound; not a memory credit or a data/owner key.
+pub(crate) const MAX_COMPILED_SPECIALIZATIONS: usize = 16;
+
 /// Decide whether a compiled fast path is allowed for this plan. The caller passes whether that
 /// particular route has an unsupported graph-structure dependency. Static control flow is allowed
 /// on the general route and specialized below.
@@ -1328,6 +1331,62 @@ impl Drop for LiveTraceContext<'_> {
     }
 }
 
+/// The same actual-view validation is required by whole and internal capture.
+pub(crate) fn needs_preflight(node: &NodeDesc) -> bool {
+    crate::ops::vision::needs_roi_validation(node)
+        || crate::ops::attention::needs_rotary_position_validation(node)
+        || crate::ops::quant::needs_matmul_integer_validation(node)
+}
+
+fn preflight_producer(node: &NodeDesc, all: &[NodeDesc]) -> bool {
+    matches!(
+        node.op_type.as_str(),
+        "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Identity"
+    ) && node.outputs.iter().any(|output| {
+        all.iter()
+            .filter(|n| crate::ops::attention::needs_rotary_position_validation(n))
+            .any(|n| n.inputs.iter().any(|i| i.name == output.name))
+    })
+}
+
+pub(crate) fn validate_preflight(
+    ctx: &mut TranslationContext<'_>,
+    all: &[NodeDesc],
+) -> Result<bool, MlxError> {
+    let nodes: Vec<_> = all
+        .iter()
+        .filter(|n| crate::ops::vision::needs_roi_validation(n))
+        .cloned()
+        .collect();
+    if !nodes.is_empty() && !crate::ops::vision::validate_compiled_rois(ctx, &nodes)? {
+        return Ok(false);
+    }
+    let nodes: Vec<_> = all
+        .iter()
+        .filter(|n| crate::ops::attention::needs_rotary_position_validation(n))
+        .cloned()
+        .collect();
+    if !nodes.is_empty() {
+        let producers: Vec<_> = all
+            .iter()
+            .filter(|p| preflight_producer(p, all))
+            .cloned()
+            .collect();
+        if !crate::ops::attention::validate_compiled_rotary_positions(ctx, &nodes, &producers)? {
+            return Ok(false);
+        }
+    }
+    let nodes: Vec<_> = all
+        .iter()
+        .filter(|n| crate::ops::quant::needs_matmul_integer_validation(n))
+        .cloned()
+        .collect();
+    if !nodes.is_empty() && !crate::ops::quant::validate_compiled_matmul_integer(ctx, &nodes)? {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// The compiled fast path for the given `slot`. Returns:
 ///   * `Ok(true)`  — the call was handled by the compiled closure (outputs already copied out).
 ///   * `Ok(false)` — the plan is not compile-eligible (caller must fall back to the eager path).
@@ -1349,66 +1408,18 @@ pub fn try_compiled(
     if !slot.get(unsafe { &*plan_ptr }).enabled {
         return Ok(false);
     }
-    {
-        let nodes: Vec<_> = unsafe { &*plan_ptr }
-            .nodes
+    let preflight = unsafe { &*plan_ptr }.nodes.iter().any(needs_preflight);
+    if preflight {
+        let all = &unsafe { &*plan_ptr }.nodes;
+        let nodes: Vec<_> = all
             .iter()
-            .filter(|n| crate::ops::vision::needs_roi_validation(n))
+            .filter(|node| needs_preflight(node) || preflight_producer(node, all))
             .cloned()
             .collect();
-        if !nodes.is_empty() {
-            let mut ctx =
-                TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources);
-            if !crate::ops::vision::validate_compiled_rois(&mut ctx, &nodes)? {
-                return Ok(false);
-            }
-        }
-    }
-    {
-        let nodes: Vec<_> = unsafe { &*plan_ptr }
-            .nodes
-            .iter()
-            .filter(|n| crate::ops::attention::needs_rotary_position_validation(n))
-            .cloned()
-            .collect();
-        if !nodes.is_empty() {
-            let producers: Vec<_> = unsafe { &*plan_ptr }
-                .nodes
-                .iter()
-                .filter(|p| {
-                    matches!(
-                        p.op_type.as_str(),
-                        "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Identity"
-                    ) && p.outputs.iter().any(|o| {
-                        nodes
-                            .iter()
-                            .any(|n| n.inputs.iter().any(|i| i.name == o.name))
-                    })
-                })
-                .cloned()
-                .collect();
-            let mut ctx =
-                TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources);
-            if !crate::ops::attention::validate_compiled_rotary_positions(
-                &mut ctx, &nodes, &producers,
-            )? {
-                return Ok(false);
-            }
-        }
-    }
-    {
-        let nodes: Vec<_> = unsafe { &*plan_ptr }
-            .nodes
-            .iter()
-            .filter(|n| crate::ops::quant::needs_matmul_integer_validation(n))
-            .cloned()
-            .collect();
-        if !nodes.is_empty() {
-            let mut ctx =
-                TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources);
-            if !crate::ops::quant::validate_compiled_matmul_integer(&mut ctx, &nodes)? {
-                return Ok(false);
-            }
+        let mut ctx =
+            TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources);
+        if !validate_preflight(&mut ctx, &nodes)? {
+            return Ok(false);
         }
     }
     let general = &unsafe { &*plan_ptr }.general;
@@ -1438,7 +1449,7 @@ pub fn try_compiled(
             if let Some(&token) = general.host_specializations.get(&key) {
                 general.host_specialization_key = Some(key);
                 Some(token)
-            } else if general.host_specializations.len() >= 16 {
+            } else if general.host_specializations.len() >= MAX_COMPILED_SPECIALIZATIONS {
                 log::debug!("host-value specialization limit reached; using eager for new values");
                 return Ok(false);
             } else {
