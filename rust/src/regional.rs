@@ -21,9 +21,23 @@ pub(crate) struct Schedule {
 struct Schema {
     range: Range<usize>,
     arguments: Vec<TensorRef>,
+    fixed_initializers: Vec<TensorRef>,
     outputs: Vec<String>,
 }
 impl Schema {
+    /// Retain only explicitly certified fixed bindings, not a copy of Parent's
+    /// cache. Resolve all owners before publishing any into the template so a
+    /// failed retain leaves binding retryable without partial template state.
+    fn retain_fixed<T, E>(
+        &self,
+        mut retain: impl FnMut(&TensorRef) -> Result<T, E>,
+    ) -> Result<Vec<(String, T)>, E> {
+        self.fixed_initializers
+            .iter()
+            .map(|reference| retain(reference).map(|owner| (reference.name.clone(), owner)))
+            .collect()
+    }
+
     fn visit_arguments<E>(
         &self,
         mut resolve: impl FnMut(&TensorRef) -> Result<(), E>,
@@ -49,6 +63,7 @@ struct RegionState {
     template: Rc<Template>,
     disabled: Option<String>,
     shapes: ShapeCache,
+    fixed_bound: bool,
 }
 type ShapeSignature = Vec<(mlxsys::mlx_dtype, Vec<i64>)>;
 #[derive(Default)]
@@ -121,16 +136,23 @@ fn owned_initializer(input: &TensorRef) -> bool {
     input.source == Src::Initializer && input.init.as_ref().is_some_and(|data| data.owned.is_some())
 }
 
-/// Freeze only genuine IR-owned constants. Every external runtime binding,
-/// including constant-marked CtxInput and preceding eager arrays, is an explicit
-/// parameter. Its old InitData/cache key cannot shadow the current argument.
-fn parameterized(nodes: &[NodeDesc]) -> (Vec<NodeDesc>, Vec<TensorRef>) {
+/// Only Graph-certified, non-overridable initializers receive constant=true
+/// plus InitData in plan_builder. Source-byte immutability alone does not mint
+/// this fact: ordinary runtime/expert bindings remain explicit current arrays.
+fn fixed_context_initializer(input: &TensorRef) -> bool {
+    input.source == Src::CtxInput && input.constant && input.init.is_some()
+}
+
+/// Keep genuine owned and certified context initializers constant. Every other
+/// external binding is parameterized so Parent's name cache cannot shadow it.
+fn parameterized(nodes: &[NodeDesc]) -> (Vec<NodeDesc>, Vec<TensorRef>, Vec<TensorRef>) {
     let produced: HashSet<_> = nodes
         .iter()
         .flat_map(|n| n.outputs.iter().map(|o| o.name.as_str()))
         .collect();
     let mut seen = HashSet::new();
     let mut args = Vec::new();
+    let mut fixed = Vec::new();
     let mut template = nodes.to_vec();
     for node in &mut template {
         for input in &mut node.inputs {
@@ -138,6 +160,12 @@ fn parameterized(nodes: &[NodeDesc]) -> (Vec<NodeDesc>, Vec<TensorRef>) {
                 || owned_initializer(input)
                 || produced.contains(input.name.as_str())
             {
+                continue;
+            }
+            if fixed_context_initializer(input) {
+                if seen.insert(input.name.clone()) {
+                    fixed.push(input.clone());
+                }
                 continue;
             }
             if seen.insert(input.name.clone()) {
@@ -156,7 +184,7 @@ fn parameterized(nodes: &[NodeDesc]) -> (Vec<NodeDesc>, Vec<TensorRef>) {
             input.init = None;
         }
     }
-    (template, args)
+    (template, args, fixed)
 }
 
 fn opaque_inputs(node: &NodeDesc) -> bool {
@@ -215,7 +243,7 @@ impl Schedule {
                 if !structurally_eligible(node) {
                     return false;
                 }
-                let (template, _) = parameterized(std::slice::from_ref(node));
+                let (template, _, _) = parameterized(std::slice::from_ref(node));
                 eligible(&template[0])
             })
             .collect();
@@ -234,7 +262,7 @@ impl Schedule {
             while end < nodes.len() && safe[end] {
                 end += 1;
             }
-            let (template, arguments) = parameterized(&nodes[start..end]);
+            let (template, arguments, fixed_initializers) = parameterized(&nodes[start..end]);
             // Recheck the entire parameterized region: outside values must not
             // inherit a host-parameter guard from a former CtxInput/constant.
             if !template.iter().all(eligible) {
@@ -264,6 +292,7 @@ impl Schedule {
                     schema: Schema {
                         range: start..end,
                         arguments,
+                        fixed_initializers,
                         outputs,
                     },
                     needs_preflight: nodes[start..end]
@@ -274,6 +303,7 @@ impl Schedule {
                         template: owner,
                         disabled: None,
                         shapes: ShapeCache::default(),
+                        fixed_bound: false,
                     },
                 });
             }
@@ -321,6 +351,41 @@ impl Region {
                 Some("actual-view preflight declined"),
             );
             return Ok(false);
+        }
+        if !self.state.fixed_bound {
+            // Parent resolves through its existing source import/shared pool or
+            // safe compatibility fallback exactly once. An empty template's
+            // import map must not trigger another large-bank fallback copy.
+            // Array::retained shares the native Data owner (including imported
+            // SourceOwner or managed HostBytes), never a borrowed ORT pointer.
+            let bindings = self.schema.retain_fixed(|reference| {
+                let context = |error| {
+                    format!(
+                        "MLX region fixed initializer {:?} (context input {}): {error}; \
+                         preserve its owning source binding and retry Compute",
+                        reference.name, reference.ctx_index
+                    )
+                };
+                let raw = parent.resolve(reference).map_err(context)?;
+                let borrowed = std::mem::ManuallyDrop::new(crate::mlx::Array::from_raw(raw));
+                borrowed.retained().map_err(context)
+            })?;
+            let mut plan = self.state.template.plan.try_borrow_mut().map_err(|_| {
+                "MLX region initializer binding reentered its template; serialize Compute calls"
+                    .to_string()
+            })?;
+            for (name, array) in bindings {
+                plan.cache.insert(name, array);
+            }
+            self.state.fixed_bound = true;
+            if !self.schema.fixed_initializers.is_empty() {
+                crate::trace::tracer().record_region_bindings(
+                    partition,
+                    id,
+                    self.schema.fixed_initializers.len(),
+                    self.schema.arguments.len(),
+                );
+            }
         }
         let mut input = VectorArray::new();
         self.schema.visit_arguments(|reference| {
@@ -677,16 +742,152 @@ mod tests {
     }
 
     #[test]
-    fn regional_constant_marked_context_is_not_a_frozen_template_initializer() {
-        let mut nodes = mixed();
-        nodes[1].inputs[1].constant = true;
-        nodes[1].inputs[1].shape_const = true;
+    fn regional_runtime_context_without_initializer_metadata_remains_an_argument() {
+        let nodes = mixed();
+        // A runtime bank may have immutable bytes, but unlike a Graph
+        // initializer its binding has not been certified constant by parsing.
+        assert!(!nodes[1].inputs[1].constant);
         let schedule = Schedule::build(&nodes).unwrap();
         assert!(!schedule.regions[0].schema.arguments[1].constant);
         let template = schedule.regions[0].state.template.plan.borrow();
         let weight = &template.nodes[0].inputs[1];
         assert_eq!(weight.source, Src::Intermediate);
         assert!(!weight.constant && !weight.shape_const && weight.init.is_none());
+    }
+
+    fn fixed_metadata(reference: &mut TensorRef) {
+        // Mirrors plan_builder's Graph-certified context initializer: a large
+        // metadata-only binding retains no Compile-time borrowed payload.
+        reference.constant = true;
+        reference.init = Some(crate::engine::InitData {
+            data: std::ptr::null(),
+            shape: vec![4096, 4096],
+            dtype: 1,
+            count: 4096 * 4096,
+            owned: None,
+        });
+    }
+
+    #[test]
+    fn regional_fixed_graph_initializer_is_constant_without_copying_large_payload() {
+        let mut nodes = mixed();
+        fixed_metadata(&mut nodes[1].inputs[1]);
+        let schedule = Schedule::build(&nodes).unwrap();
+        let region = &schedule.regions[0];
+        assert_eq!(region.schema.arguments.len(), 1);
+        assert_eq!(region.schema.arguments[0].name, "U");
+        assert_eq!(region.schema.fixed_initializers.len(), 1);
+        let template = region.state.template.plan.borrow();
+        let weight = &template.nodes[0].inputs[1];
+        assert_eq!(weight.source, Src::CtxInput);
+        assert_eq!(weight.ctx_index, 1);
+        assert!(weight.constant);
+        let metadata = weight.init.as_ref().unwrap();
+        assert!(metadata.data.is_null() && metadata.owned.is_none());
+        assert!(template.cache.is_empty() && template.immutable_inputs.is_empty());
+        assert!(
+            !region.state.fixed_bound,
+            "no source import occurs during planning"
+        );
+    }
+
+    #[test]
+    fn regional_overridable_or_runtime_bank_metadata_does_not_freeze_binding() {
+        let mut nodes = mixed();
+        fixed_metadata(&mut nodes[1].inputs[1]);
+        // Metadata and an immutable source view are insufficient: only the
+        // parser's constant-initializer certification makes the binding fixed.
+        nodes[1].inputs[1].constant = false;
+        let schedule = Schedule::build(&nodes).unwrap();
+        let region = &schedule.regions[0];
+        assert!(region.schema.fixed_initializers.is_empty());
+        assert_eq!(region.schema.arguments.len(), 2);
+        let template = region.state.template.plan.borrow();
+        let weight = &template.nodes[0].inputs[1];
+        assert_eq!(weight.source, Src::Intermediate);
+        assert!(!weight.constant && weight.init.is_none());
+        // The existing current-same-shape-X/W test exercises these arguments
+        // with changed banks and upstream intermediate arrays on each visit.
+    }
+
+    #[test]
+    fn regional_fixed_binding_retains_owners_and_retry_publishes_no_partial_state() {
+        use std::sync::Arc;
+        let mut nodes = mixed();
+        fixed_metadata(&mut nodes[1].inputs[1]);
+        let mut second = nodes[1].inputs[1].clone();
+        second.name = "V".into();
+        second.ctx_index = 2;
+        nodes[3].inputs[1] = second;
+        let schedule = Schedule::build(&nodes).unwrap();
+        let region = &schedule.regions[0];
+        let parent_owner = Arc::new(vec![7u8, 8, 9]);
+        let weak = Arc::downgrade(&parent_owner);
+        let failed: Result<Vec<_>, &str> = region.schema.retain_fixed(|reference| {
+            if reference.ctx_index == 2 {
+                Err("source retain refused")
+            } else {
+                Ok(Arc::clone(&parent_owner))
+            }
+        });
+        assert_eq!(failed.unwrap_err(), "source retain refused");
+        assert_eq!(Arc::strong_count(&parent_owner), 1);
+        assert!(!region.state.fixed_bound);
+        assert!(region.state.template.plan.borrow().cache.is_empty());
+        let owners = region
+            .schema
+            .retain_fixed(|_| Ok::<_, &str>(Arc::clone(&parent_owner)))
+            .unwrap();
+        assert_eq!(
+            owners
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["W", "V"]
+        );
+        assert!(
+            owners
+                .iter()
+                .all(|(_, owner)| Arc::ptr_eq(owner, &parent_owner))
+        );
+        drop(parent_owner);
+        assert_eq!(weak.upgrade().unwrap().as_slice(), [7, 8, 9]);
+        drop(owners);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn regional_fixed_array_handle_keeps_managed_storage_after_parent_drop() {
+        use std::sync::Arc;
+        let mut nodes = mixed();
+        fixed_metadata(&mut nodes[1].inputs[1]);
+        let metadata = nodes[1].inputs[1].init.as_mut().unwrap();
+        metadata.shape = vec![16];
+        metadata.dtype = 2;
+        metadata.count = 16;
+        let schedule = Schedule::build(&nodes).unwrap();
+        let schema = &schedule.regions[0].schema;
+        let storage = Arc::new(crate::host_bytes::HostBytes::from(vec![11u8; 16]));
+        let weak = Arc::downgrade(&storage);
+        let parent_array = crate::mlx::Array::from_owned_data(
+            Arc::clone(&storage),
+            &[16],
+            crate::engine::mlx_dtype_from_onnx(2), // UINT8, a host leaf; no GPU eval.
+        );
+        let retained = schema.retain_fixed(|_| parent_array.retained()).unwrap();
+        drop(parent_array);
+        drop(storage);
+        assert!(
+            weak.upgrade().is_some(),
+            "retained native Data owns its managed payload"
+        );
+        assert_eq!(retained[0].1.shape(), [16]);
+        assert_eq!(retained[0].1.size(), 16);
+        drop(retained);
+        assert!(
+            weak.upgrade().is_none(),
+            "last retained handle releases the payload"
+        );
     }
 
     #[test]
