@@ -49,6 +49,18 @@ pub enum CompilePartitionClass {
     Eager,
 }
 
+impl CompilePartitionClass {
+    /// Capture restrictions compose conservatively inside one supported region.
+    /// This does not grant support or turn an eager primitive into capturable code.
+    pub(crate) const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Eager, _) | (_, Self::Eager) => Self::Eager,
+            (Self::ShapeKeyed, _) | (_, Self::ShapeKeyed) => Self::ShapeKeyed,
+            _ => Self::Shapeless,
+        }
+    }
+}
+
 pub const MLX_PAD_SHAPE_REASON: &str =
     "emits MLX Pad, which lacks Primitive::output_shapes in MLX 0.32.2";
 pub const MLX_RANDOM_BITS_SHAPE_REASON: &str =

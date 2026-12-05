@@ -306,6 +306,10 @@ pub(crate) unsafe fn get_capability(
             }
         }
 
+        // EP support regions are not compiled-capture regions. Connected,
+        // convex same-device nodes may execute together even when a primitive
+        // requires eager execution. PlanBuilder keeps actual capture safety;
+        // it conservatively disables capture for a mixed eager plan.
         let mut clusters = if mixed_vision_quant_graph {
             build_contiguous_clusters(&node_order, &supported, &float64, &compile_class)
         } else {
