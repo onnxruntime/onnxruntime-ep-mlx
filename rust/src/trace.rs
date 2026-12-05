@@ -517,6 +517,31 @@ impl MlxTracer {
     }
 
     /// Internal region reuse is NOT an additional EP Compute or boundary eval.
+    /// Successful cold publication of certified fixed Graph initializers.
+    /// Separate from region replay and outer Compute/eval accounting.
+    pub(crate) fn record_region_bindings(
+        &self,
+        partition: usize,
+        region: usize,
+        fixed_initializers: usize,
+        runtime_arguments: usize,
+    ) {
+        if !self.is_enabled() {
+            return;
+        }
+        self.ctx.instant(
+            "mlx.region.bindings",
+            "ep.region.init",
+            Some(
+                Args::new()
+                    .with("partition_id", format!("{partition:x}"))
+                    .with("region_id", region as u64)
+                    .with("fixed_initializers_count", fixed_initializers as u64)
+                    .with("runtime_arguments_count", runtime_arguments as u64),
+            ),
+        );
+    }
+
     pub(crate) fn record_region(
         &self,
         partition: usize,
