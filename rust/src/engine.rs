@@ -543,6 +543,8 @@ pub struct Plan {
     pub prefill: CompiledSubgraph,
     /// General static-shape compiled fast-path state (see [`CompiledConfig::general`]).
     pub general: CompiledSubgraph,
+    /// Cold internal array schedule; never an ORT boundary or a second executor.
+    pub(crate) regional: Option<crate::regional::Schedule>,
 }
 
 impl Plan {
@@ -823,6 +825,7 @@ impl Plan {
             compiled: CompiledSubgraph::new(CompiledConfig::decode()),
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
+            regional: None,
         }
     }
 }
@@ -3096,16 +3099,7 @@ impl<'a> TranslationContext<'a> {
         ext_outputs: &[OutRef],
         contiguous: bool,
     ) -> Result<VectorArray, MlxError> {
-        let nodes = std::mem::take(&mut self.plan.nodes);
-        let mut result = Ok(());
-        for node in &nodes {
-            if let Err(e) = crate::registry::translate(self, node) {
-                result = Err(e);
-                break;
-            }
-        }
-        self.plan.nodes = nodes;
-        result?;
+        self.translate_plan_nodes()?;
         // Cast each boundary output to its ORT output dtype so the per-step copy-out is a straight
         // typed memcpy (mirrors `finish_boundary`), and append in the fixed closure output order.
         let mut res = VectorArray::new();
@@ -3125,6 +3119,51 @@ impl<'a> TranslationContext<'a> {
             res.append(partial);
         }
         Ok(res)
+    }
+
+    /// Only emit operations. Internal region boundaries do not cast, make
+    /// contiguous, publish device tensors, evaluate, or copy to ORT.
+    pub(crate) fn run_array_trace(&mut self, outputs: &[String]) -> Result<VectorArray, MlxError> {
+        self.translate_plan_nodes()?;
+        let mut arrays = VectorArray::new();
+        for name in outputs {
+            arrays.append(
+                self.env_get(name).ok_or_else(|| {
+                    format!("MLX region trace did not produce live output {name}")
+                })?,
+            );
+        }
+        // Keep the existing guard protocol observable. The initial regional
+        // adapter declines before publication if any guard is emitted.
+        for &guard in &self.compiled_workspace_guards {
+            arrays.append(guard);
+        }
+        Ok(arrays)
+    }
+
+    fn translate_plan_nodes(&mut self) -> Result<(), MlxError> {
+        let nodes = std::mem::take(&mut self.plan.nodes);
+        let result = self.translate_nodes(&nodes);
+        self.plan.nodes = nodes;
+        result
+    }
+
+    pub(crate) fn translate_nodes(&mut self, nodes: &[NodeDesc]) -> Result<(), MlxError> {
+        for node in nodes {
+            crate::registry::translate(self, node)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn region_call_context(
+        &self,
+    ) -> (
+        *const ort::OrtApi,
+        *mut ort::OrtKernelContext,
+        mlxsys::mlx_stream,
+        &crate::resources::OperationResources,
+    ) {
+        (self.ort_api, self.kctx, self.stream, self.resources)
     }
 
     /// The pre-sliced full-width cos/sin RoPE row placeholder for `cache_name`, reshaped to
@@ -3177,18 +3216,19 @@ impl<'a> TranslationContext<'a> {
     /// across the ORT boundary. Faithful port of `ExecuteEager`.
     pub fn execute(&mut self) -> Result<(), MlxError> {
         let nodes = std::mem::take(&mut self.plan.nodes);
-        let mut result = Ok(());
+        // Detach the schedule while its independent templates may trace. No
+        // callback reaches this ParentPlan or borrows this TranslationContext.
+        let mut schedule = self.plan.regional.take();
         let tr = crate::trace::tracer();
-        {
-            // Timing attribution: the eager per-node translation (graph build) phase.
+        let mut result = {
             let _phase = tr.phase("translate");
-            for node in &nodes {
-                if let Err(e) = crate::registry::translate(self, node) {
-                    result = Err(e);
-                    break;
-                }
+            if let Some(schedule) = &mut schedule {
+                schedule.execute(self, &nodes)
+            } else {
+                self.translate_nodes(&nodes)
             }
-        }
+        };
+        self.plan.regional = schedule;
         if result.is_ok() {
             result = self.finish_boundary(&nodes);
         }

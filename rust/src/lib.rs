@@ -35,6 +35,7 @@ mod ops;
 mod ort_graph;
 mod partition;
 mod plan_builder;
+mod regional;
 mod registry;
 mod resources;
 mod runtime;

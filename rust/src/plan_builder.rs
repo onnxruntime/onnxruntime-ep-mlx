@@ -85,6 +85,16 @@ pub(crate) unsafe fn build_plan(
         plan.prefill.enabled = false;
         plan.general.enabled = false;
     }
+    // Initial internal capture does not reinterpret whole-plan attention/KV
+    // policies. Keep their established decode/prefill/eager routes unchanged.
+    if !plan.requires_cpu_stream
+        && !plan.native_attention_decode
+        && !plan.dedicated_decode_stream
+        && !plan.narrow_shared_kv
+        && plan.stable_cross_ctx_indices.is_empty()
+    {
+        plan.regional = crate::regional::Schedule::build(&plan.nodes);
+    }
     Ok(plan)
 }
 

@@ -1213,6 +1213,74 @@ mod tests {
         node
     }
 
+    #[test]
+    fn regional_schedule_declines_private_descriptors_inside_nested_bodies() {
+        let mut unique = NodeDesc::new(
+            "Unique".into(),
+            String::new(),
+            18,
+            CompileShapeSafety::EagerOnly {
+                reason: "data-dependent shape",
+            },
+        );
+        let mut x = reference("X");
+        x.source = Src::CtxInput;
+        unique.inputs = vec![x];
+        unique.outputs = vec![output("U")];
+        let mut math = NodeDesc::new(
+            "MatMul".into(),
+            String::new(),
+            18,
+            CompileShapeSafety::Shapeless,
+        );
+        let mut w = reference("W");
+        w.source = Src::CtxInput;
+        w.ctx_index = 1;
+        math.inputs = vec![reference("U"), w];
+        math.outputs = vec![output("M")];
+        let mut hidden = NodeDesc::new(
+            "MatMul".into(),
+            String::new(),
+            18,
+            CompileShapeSafety::Shapeless,
+        );
+        hidden.outputs = vec![output("Z")];
+        hidden.qdq = Some(Box::new(QuantizedMatMul {
+            x: None,
+            w: dq("M"),
+            weight_cast: None,
+            weight_transposed: false,
+        }));
+        let mut branch = NodeDesc::new(
+            "If".into(),
+            String::new(),
+            18,
+            CompileShapeSafety::EagerOnly {
+                reason: "body is not an internal pure region",
+            },
+        );
+        branch.outputs = vec![OutRef {
+            external: true,
+            ..output("Y")
+        }];
+        branch.subgraphs.push(crate::engine::SubgraphDesc {
+            attr_name: "then_branch".into(),
+            input_names: vec![],
+            output_names: vec!["M".into()],
+            nodes: vec![hidden],
+        });
+        let mut nodes = vec![unique, math, branch];
+        assert!(
+            crate::regional::Schedule::build(&nodes).is_none(),
+            "nested hidden operands have no canonical liveness visitor; preserve old eager behavior"
+        );
+        nodes[2].subgraphs[0].nodes[0].qdq = None;
+        assert!(
+            crate::regional::Schedule::build(&nodes).is_some(),
+            "without opaque descriptors the explicit lexical output is a complete dependency"
+        );
+    }
+
     fn scalar_scale(node: &mut NodeDesc, value: f32) {
         let owned: Arc<crate::host_bytes::HostBytes> =
             Arc::new(value.to_ne_bytes().to_vec().into());

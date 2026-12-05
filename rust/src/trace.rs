@@ -516,6 +516,36 @@ impl MlxTracer {
         }
     }
 
+    /// Internal region reuse is NOT an additional EP Compute or boundary eval.
+    pub(crate) fn record_region(
+        &self,
+        partition: usize,
+        region: usize,
+        nodes: usize,
+        cache: &str,
+        decline: Option<&str>,
+    ) {
+        if !self.is_enabled() {
+            return;
+        }
+        self.ctx.instant(
+            if decline.is_some() {
+                "mlx.region[eager]"
+            } else {
+                "mlx.region[general]"
+            },
+            "ep.region",
+            Some(
+                Args::new()
+                    .with("partition_id", format!("{partition:x}"))
+                    .with("region_id", region as u64)
+                    .with("nodes", nodes as u64)
+                    .with("cache", cache)
+                    .with("decline", decline.unwrap_or("")),
+            ),
+        );
+    }
+
     /// **Execution-path view** — record which path a Compute call fired (decode / prefill /
     /// general / eager), its compile-cache state (HIT / MISS / RETRACE), the shape key, and the
     /// concrete partition membership. `shape_key` classifies HIT vs RETRACE for shape-keyed paths;
