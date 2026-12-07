@@ -827,6 +827,11 @@ query heads on the GPU's `s` subarchitecture for two-pass decode with 24
 query heads, 4 KV heads, 256 channels per head and 256 tokens per page.
 Partitioning and the FP32 reduction are unchanged.
 
+On M5 Pro, `ONNXRUNTIME_EP_MLX_PAGED_DECODE_STAGED_KV_8=1` additionally shares
+past KV tiles across exactly eight query rows at 16,384 to 34,816 visible
+tokens. It requires the paired-head path above and leaves other contexts,
+query widths, and cache update modes on the existing kernels.
+
 MRotaryEmbedding shares per-column position indices and gathers only the
 selected cosine/sine cache values, rather than gathering all three full streams
 and assembling them with per-column Slice/Concat chains. Position validation,

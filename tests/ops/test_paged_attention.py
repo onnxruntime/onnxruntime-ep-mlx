@@ -326,6 +326,10 @@ def test_paged_vector_long_context(past, queries, skip_overlay, monkeypatch):
 
 @pytest.mark.parametrize("past,queries,alias", [(4095, 2, False), (16383, 7, False), (4095, 2, True)])
 def test_paged_vector_paired_heads(past, queries, alias, monkeypatch):
+    _check_paired_heads(past, queries, alias, monkeypatch)
+
+
+def _check_paired_heads(past, queries, alias, monkeypatch):
     heads, kv_heads, width, page = 24, 4, 256, 256
     blocks = (past + queries + page - 1) // page
     geometry = (heads, kv_heads, width, blocks, page, 1)
@@ -410,6 +414,36 @@ def test_paged_vector_paired_dispatch(tmp_path):
         events = json.loads(trace.read_text())
         assert sum(event.get("args", {}).get("kernel") == "paged_decode_paired_heads"
                    for event in events if event.get("cat") == "op.fast") == expected
+
+
+@pytest.mark.parametrize("past,queries,alias", [
+    (16376, 8, False), (34808, 8, False),
+    (16375, 8, False), (34809, 8, False),
+    (16377, 7, False), (16376, 8, True),
+])
+def test_paged_vector_staged_kv(past, queries, alias, monkeypatch):
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_PAGED_DECODE_STAGED_KV_8", "1")
+    _check_paired_heads(past, queries, alias, monkeypatch)
+
+
+def test_paged_vector_staged_dispatch(tmp_path):
+    if sys.platform != "darwin" or not subprocess.check_output(
+        ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
+    ).strip().startswith("Apple M5 Pro"):
+        pytest.skip("dispatch assertion requires an Apple M5 Pro GPU")
+    trace = tmp_path / "staged-kv.json"
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", Path(__file__).name,
+         "-k", "test_paged_vector_staged_kv"],
+        cwd=Path(__file__).parent,
+        env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace)},
+        check=True,
+        timeout=120,
+    )
+    events = json.loads(trace.read_text())
+    kernels = [event.get("args", {}).get("kernel") for event in events if event.get("cat") == "op.fast"]
+    assert kernels.count("paged_decode_staged_kv") == 2
+    assert kernels.count("paged_decode_paired_heads") == 3
 
 
 def test_paged_vector_runtime_table_width():
