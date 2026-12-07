@@ -16,6 +16,9 @@ from __future__ import annotations
 import json
 import math
 import os
+from pathlib import Path
+import subprocess
+import sys
 
 import _models as m
 import numpy as np
@@ -357,6 +360,26 @@ def test_paged_vector_paired_heads(past, queries, alias, monkeypatch):
         np.testing.assert_allclose(actual[0], reference[0], rtol=3e-3, atol=2e-4)
         for result, expected in zip(actual[1:], reference[1:], strict=True):
             np.testing.assert_array_equal(result, expected)
+
+
+def test_paged_vector_paired_dispatch(tmp_path):
+    if sys.platform != "darwin" or not subprocess.check_output(
+        ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
+    ).strip().startswith("Apple M5 Pro"):
+        pytest.skip("dispatch assertion requires an Apple M5 Pro GPU")
+    for selected, expected in (("4095-2-False", 1), ("4095-2-True", 0)):
+        trace = tmp_path / f"paired-{selected}.json"
+        subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+             f"{Path(__file__).name}::test_paged_vector_paired_heads[{selected}]"],
+            cwd=Path(__file__).parent,
+            env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace)},
+            check=True,
+            timeout=120,
+        )
+        events = json.loads(trace.read_text())
+        assert sum(event.get("args", {}).get("kernel") == "paged_decode_paired_heads"
+                   for event in events if event.get("cat") == "op.fast") == expected
 
 
 def test_paged_vector_runtime_table_width():

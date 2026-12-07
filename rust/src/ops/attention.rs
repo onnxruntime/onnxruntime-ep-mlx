@@ -4482,7 +4482,7 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 .is_some_and(|v| v == "1")
                 && (!cache_patches
                     || (slot_mapping.is_none() && {
-                        let used = total.div_ceil(block_size) as usize;
+                        let used = (total as usize).div_ceil(block_size as usize);
                         let mut seen = std::collections::HashSet::with_capacity(used);
                         bt[b * max_blocks..][..used]
                             .iter()
