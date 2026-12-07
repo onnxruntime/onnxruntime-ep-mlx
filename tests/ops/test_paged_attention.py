@@ -13,6 +13,7 @@ softcap, per-head sinks, and optional RoPE using supplied cos/sin cache values.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
@@ -352,7 +353,10 @@ def test_paged_vector_paired_heads(past, queries, alias, monkeypatch):
     opts = ort.SessionOptions()
     opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_PAGED_DIRECT", "0")
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_PAGED_PATCHES", "0")
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_PAGED_DECODE_NO_OVERLAY", "1")
+    monkeypatch.delenv("MLX_SDPA_BLOCKS", raising=False)
+    outputs = []
     for paired in ("0", "1"):
         monkeypatch.setenv("ONNXRUNTIME_EP_MLX_PAGED_DECODE_PAIRED_HEADS", paired)
         session = ort.InferenceSession(proto.SerializeToString(), opts, providers=["MLXExecutionProvider"])
@@ -360,13 +364,39 @@ def test_paged_vector_paired_heads(past, queries, alias, monkeypatch):
         np.testing.assert_allclose(actual[0], reference[0], rtol=3e-3, atol=2e-4)
         for result, expected in zip(actual[1:], reference[1:], strict=True):
             np.testing.assert_array_equal(result, expected)
+        outputs.append(actual[0])
+    np.testing.assert_array_equal(outputs[0].view(np.uint16), outputs[1].view(np.uint16))
+
+
+def _gpu_architecture():
+    # Query the MLX library linked to the tested EP without requiring the MLX Python package.
+    class Handle(ctypes.Structure):
+        _fields_ = [("ctx", ctypes.c_void_p)]
+
+    mlx = ctypes.CDLL(os.environ["ONNXRUNTIME_MLX_EP_LIB"])
+    mlx.mlx_device_new_type.argtypes = [ctypes.c_int, ctypes.c_int]
+    mlx.mlx_device_new_type.restype = Handle
+    mlx.mlx_device_info_new.restype = Handle
+    mlx.mlx_device_info_get.argtypes = [ctypes.POINTER(Handle), Handle]
+    mlx.mlx_device_info_get_string.argtypes = [ctypes.POINTER(ctypes.c_char_p), Handle, ctypes.c_char_p]
+    mlx.mlx_device_info_free.argtypes = [Handle]
+    mlx.mlx_device_free.argtypes = [Handle]
+    device = mlx.mlx_device_new_type(1, 0)  # MLX_GPU
+    info = mlx.mlx_device_info_new()
+    try:
+        arch = ctypes.c_char_p()
+        assert mlx.mlx_device_info_get(ctypes.byref(info), device) == 0
+        assert mlx.mlx_device_info_get_string(ctypes.byref(arch), info, b"architecture") == 0
+        assert arch.value
+        return arch.value.decode("ascii")
+    finally:
+        mlx.mlx_device_info_free(info)
+        mlx.mlx_device_free(device)
 
 
 def test_paged_vector_paired_dispatch(tmp_path):
-    if sys.platform != "darwin" or not subprocess.check_output(
-        ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
-    ).strip().startswith("Apple M5 Pro"):
-        pytest.skip("dispatch assertion requires an Apple M5 Pro GPU")
+    if sys.platform != "darwin" or not _gpu_architecture().endswith("s"):
+        pytest.skip("paired dispatch requires an Apple GPU with an s-class architecture")
     for selected, expected in (("4095-2-False", 1), ("4095-2-True", 0)):
         trace = tmp_path / f"paired-{selected}.json"
         subprocess.run(
