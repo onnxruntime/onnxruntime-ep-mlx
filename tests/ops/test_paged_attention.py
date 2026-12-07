@@ -445,6 +445,7 @@ def test_paged_vector_staged_dispatch(tmp_path):
     )
     events = json.loads(trace.read_text())
     kernels = [event.get("args", {}).get("kernel") for event in events if event.get("cat") == "op.fast"]
+    # The aliased write takes neither fast path. Only the two in-range eight-row cases stage KV.
     assert kernels.count("paged_decode_staged_kv") == 2
     assert kernels.count("paged_decode_paired_heads") == 8
 
