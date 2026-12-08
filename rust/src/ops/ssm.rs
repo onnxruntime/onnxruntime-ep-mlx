@@ -1082,10 +1082,16 @@ fn linear_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         .ints
         .get("q_num_heads")
         .ok_or("MLX LinearAttention: q_num_heads missing")? as i32;
-    let h = *n
+    let kv = *n
         .ints
         .get("kv_num_heads")
         .ok_or("MLX LinearAttention: kv_num_heads missing")? as i32;
+    // Opset-29 v_num_heads names the value/state heads; kv_num_heads then names
+    // the shared query/key heads, matching the contrib inverse-GQA geometry.
+    let h = match n.ints.get("v_num_heads").copied().unwrap_or(0) {
+        v if v > 0 => v as i32,
+        _ => kv,
+    };
     let state_window = *n.ints.get("state_window").unwrap_or(&0) as i32;
 
     let query = ctx.resolve(&n.inputs[0])?; // (B, T, Hq*d_k)
@@ -1440,7 +1446,13 @@ fn linear_attention_common_claim(node: &NodeView, allow_mixed_state: bool) -> Cl
     let rule = node.string_attr("update_rule", "gated_delta");
     require!(is_known_rule(&rule), "unsupported update_rule {rule:?}");
     let hq = node.int_attr("q_num_heads", 0);
-    let h = node.int_attr("kv_num_heads", 0);
+    let kv = node.int_attr("kv_num_heads", 0);
+    let v_heads = node.int_attr("v_num_heads", 0);
+    require!(
+        v_heads == 0 || (v_heads > 0 && hq == kv && kv > 0 && v_heads % kv == 0),
+        "v_num_heads={v_heads} requires q_num_heads={hq} to equal kv_num_heads={kv} and be a positive multiple of it"
+    );
+    let h = if v_heads > 0 { v_heads } else { kv };
     require!(
         hq > 0
             && h > 0
@@ -1593,20 +1605,22 @@ fn linear_attention_standard_claim(node: &NodeView) -> ClaimResult {
     let v = node.input_info(2).unwrap();
     let out = node.output_info(0).unwrap();
     let hq = node.int_attr("q_num_heads", 0);
-    let h = node.int_attr("kv_num_heads", 0);
+    let kv = node.int_attr("kv_num_heads", 0);
+    let v_heads = node.int_attr("v_num_heads", 0);
+    let h = if v_heads > 0 { v_heads } else { kv };
     require!(
-        hq % h == 0,
+        v_heads > 0 || hq % kv == 0,
         "ai.onnx LinearAttention requires q_num_heads divisible by kv_num_heads"
     );
     let d_k = q.shape[2] / hq;
     let d_v = v.shape[2] / h;
     require!(
-        k.shape[2] == h * d_k,
+        k.shape[2] == kv * d_k,
         "ai.onnx LinearAttention key must use kv_num_heads heads"
     );
     require!(
-        out.shape.len() == 3 && out.shape[2] == hq * d_v,
-        "ai.onnx LinearAttention output must have hidden size q_num_heads*d_v"
+        out.shape.len() == 3 && out.shape[2] == hq.max(h) * d_v,
+        "ai.onnx LinearAttention output must have hidden size max(q_num_heads, v_num_heads)*d_v"
     );
     if let Some(state_out) = node.output_info(1) {
         require!(
@@ -1982,6 +1996,84 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn linear_attention_v_num_heads_shares_query_key_heads() {
+        // One shared query/key head drives two value/state heads (opset-29 inverse GQA).
+        let stream = Stream::new_default_cpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let mut node = NodeDesc::new(
+            "LinearAttention".into(),
+            String::new(),
+            29,
+            crate::registry::CompileShapeSafety::Shapeless,
+        );
+        node.ints.extend([
+            ("q_num_heads".into(), 1),
+            ("kv_num_heads".into(), 1),
+            ("v_num_heads".into(), 2),
+        ]);
+        node.strings.insert("update_rule".into(), "linear".into());
+        node.floats.insert("scale".into(), 1.0);
+        let float = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        for (name, shape, data) in [
+            ("query", vec![1, 1, 1], vec![2.0f32]),
+            ("key", vec![1, 1, 1], vec![3.0]),
+            ("value", vec![1, 1, 2], vec![5.0, 7.0]),
+            ("past", vec![1, 2, 1, 1], vec![1.0, -1.0]),
+        ] {
+            let array = ctx.keep(Array::from_data(
+                data.as_ptr().cast(),
+                &shape,
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            ctx.bind(
+                &OutRef {
+                    name: name.into(),
+                    external: false,
+                    ctx_index: 0,
+                    otype: float,
+                },
+                array,
+            );
+            node.inputs.push(TensorRef {
+                name: name.into(),
+                source: Src::Intermediate,
+                ..TensorRef::absent()
+            });
+        }
+        for name in ["y", "present"] {
+            node.outputs.push(OutRef {
+                name: name.into(),
+                external: false,
+                ctx_index: 0,
+                otype: float,
+            });
+        }
+        linear_attention_op(&mut ctx, &node).unwrap();
+        let mut read = |name: &str, shape: &[i32]| {
+            let array = ctx
+                .resolve(&TensorRef {
+                    name: name.into(),
+                    source: Src::Intermediate,
+                    ..TensorRef::absent()
+                })
+                .unwrap();
+            assert_eq!(ctx.shape_of(array), shape);
+            let array = ctx.contiguous_eval(array).unwrap();
+            unsafe { std::slice::from_raw_parts(ctx.host_ptr(array).cast::<f32>(), 2) }.to_vec()
+        };
+        // S_h = past_h + k * v_h; y_h = q * S_h.
+        assert_eq!(read("present", &[1, 2, 1, 1]), [16.0, 20.0]);
+        assert_eq!(read("y", &[1, 1, 2]), [32.0, 40.0]);
     }
 
     #[test]
