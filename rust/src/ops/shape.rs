@@ -115,6 +115,29 @@ fn normalize_indices(
     where_op(ctx, neg, wrapped, idx)
 }
 
+/// Reject indices outside `[-dim, dim)` without a per-node host sync.
+fn check_scatter_indices(
+    ctx: &mut TranslationContext,
+    indices: mlx::mlx_array,
+    dim: i32,
+    reduction: &str,
+) -> Result<(), MlxError> {
+    let bound = i64::from(dim);
+    let idx = ctx.astype(indices, mlx::mlx_dtype__MLX_INT64)?;
+    let low = ctx.scalar_i64(-bound);
+    let high = ctx.scalar_i64(bound);
+    let below = ctx.binary(mlx::mlx_less, idx, low)?;
+    let above = ctx.binary(mlx::mlx_greater_equal, idx, high)?;
+    let outside = ctx.binary(mlx::mlx_logical_or, below, above)?;
+    ctx.check_none(
+        outside,
+        format!(
+            "ScatterElements {reduction}: index outside [-{bound}, {}]; supply indices within the selected data axis",
+            bound - 1
+        ),
+    )
+}
+
 // ---- handlers ----------------------------------------------------------------------------------
 
 fn gather_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
@@ -336,14 +359,7 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         return Ok(());
     }
     if n.strings.get("reduction").map(String::as_str) == Some("mean") {
-        let values = ctx.read_ints_eval(&n.inputs[1])?;
-        let bound = i64::from(shape[axis as usize]);
-        if values.iter().any(|&value| value < -bound || value >= bound) {
-            return Err(format!(
-                "ScatterElements mean: index outside [-{bound}, {}]; supply indices within the selected data axis",
-                bound - 1
-            ));
-        }
+        check_scatter_indices(ctx, indices, shape[axis as usize], "mean")?;
         let count = gathernd_extent_product(&index_shape)?;
         let rows = gathernd_extent_product(&shape)?;
         let position = ctx.arange(0.0, f64::from(count), 1.0, mlx::mlx_dtype__MLX_INT64)?;
@@ -381,14 +397,7 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     };
     let accumulate = n.strings.get("reduction").map(String::as_str) == Some("add");
     if accumulate {
-        let values = ctx.read_ints_eval(&n.inputs[1])?;
-        let bound = i64::from(shape[axis as usize]);
-        if values.iter().any(|&value| value < -bound || value >= bound) {
-            return Err(format!(
-                "ScatterElements add: index outside [-{bound}, {}]; supply indices within the selected data axis",
-                bound - 1
-            ));
-        }
+        check_scatter_indices(ctx, indices, shape[axis as usize], "add")?;
     }
     let idx = normalize_indices(ctx, indices, shape[axis as usize])?;
     // Metal has no 64-bit atomics; accumulate wide integers on MLX's CPU stream.
@@ -4995,6 +5004,32 @@ mod schema_contract_tests {
         let y = ctx.contiguous_eval(y).unwrap();
         let actual = unsafe { std::slice::from_raw_parts(ctx.host_ptr(y).cast::<i64>(), 2) };
         assert_eq!(actual, [2 * big + 3, -1]);
+    }
+
+    #[test]
+    fn scatter_elements_add_defers_range_check_to_boundary() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        bind_float(&mut ctx, "x", &[1, 3], &[1., 2., 3.]);
+        bind_float(&mut ctx, "updates", &[1, 2], &[5., 6.]);
+        let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 18);
+        scatter.ints.insert("axis".into(), 1);
+        scatter.strings.insert("reduction".into(), "add".into());
+        for (indices, valid) in [([0i64, -1], true), ([0, 3], false)] {
+            bind_indices(&mut ctx, &[1, 2], &indices, true);
+            let checked = ctx.translate_with_deferred_checks(&scatter);
+            match checked {
+                Ok(()) => assert!(valid),
+                Err(message) => assert!(!valid && message.contains("outside"), "{message}"),
+            }
+        }
     }
 
     #[test]
