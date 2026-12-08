@@ -2067,7 +2067,6 @@ mod tests {
             ("", "LSTM", 24),
             ("", "CumSum", 14),
             ("", "CumProd", 26),
-            ("", "ScatterElements", 24),
             ("", "CenterCropPad", 24),
             ("", "GatherND", 13),
             ("", "Slice", 24),
@@ -2109,10 +2108,12 @@ mod tests {
             );
         }
 
-        assert!(matches!(
-            compile_shape_rule("", "ScatterND", 24),
-            CompileShapeRule::Classified(_)
-        ));
+        for op_type in ["ScatterND", "ScatterElements"] {
+            assert!(matches!(
+                compile_shape_rule("", op_type, 24),
+                CompileShapeRule::Classified(_)
+            ));
+        }
         assert!(matches!(
             compile_shape_rule("", "RoiAlign", 24),
             CompileShapeRule::Classified(_)

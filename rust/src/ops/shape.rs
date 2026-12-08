@@ -379,9 +379,36 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     } else {
         data
     };
+    let accumulate = n.strings.get("reduction").map(String::as_str) == Some("add");
+    if accumulate {
+        let values = ctx.read_ints_eval(&n.inputs[1])?;
+        let bound = i64::from(shape[axis as usize]);
+        if values.iter().any(|&value| value < -bound || value >= bound) {
+            return Err(format!(
+                "ScatterElements add: index outside [-{bound}, {}]; supply indices within the selected data axis",
+                bound - 1
+            ));
+        }
+    }
     let idx = normalize_indices(ctx, indices, shape[axis as usize])?;
+    // Metal has no 64-bit atomics; accumulate wide integers on MLX's CPU stream.
+    let wide_integer = accumulate
+        && !matches!(
+            ctx.dtype_of(source),
+            mlx::mlx_dtype__MLX_FLOAT32
+                | mlx::mlx_dtype__MLX_FLOAT16
+                | mlx::mlx_dtype__MLX_BFLOAT16
+                | mlx::mlx_dtype__MLX_INT32
+        );
+    let cpu = crate::mlx::Stream::new_default_cpu();
     let result = ctx.emit(|res, stream| unsafe {
-        mlx::mlx_put_along_axis(res, source, idx, updates, axis, stream)
+        if wide_integer {
+            mlx::mlx_scatter_add_axis(res, source, idx, updates, axis, cpu.as_raw())
+        } else if accumulate {
+            mlx::mlx_scatter_add_axis(res, source, idx, updates, axis, stream)
+        } else {
+            mlx::mlx_put_along_axis(res, source, idx, updates, axis, stream)
+        }
     })?;
     let result = if partial {
         ctx.slice_update(data, result, &start, &extent)?
@@ -2358,8 +2385,10 @@ fn scatter_elements_claim(node: &NodeView) -> ClaimResult {
     );
     let reduction = node.string_attr("reduction", "none");
     require!(
-        reduction == "none" || reduction == "mean" && node.since_version() >= 29,
-        "ScatterElements supports reduction=none and opset-29 mean; use a supported reduction or another execution provider"
+        reduction == "none"
+            || reduction == "add"
+            || reduction == "mean" && node.since_version() >= 29,
+        "ScatterElements supports reduction=none, add and opset-29 mean; use a supported reduction or another execution provider"
     );
     let (data, indices, updates, out) = match (
         node.input_info(0),
@@ -2372,9 +2401,10 @@ fn scatter_elements_claim(node: &NodeView) -> ClaimResult {
     };
     require!(
         is_mlx_float(data.dtype)
+            || reduction == "add" && is_mlx_numeric(data.dtype)
             || reduction == "mean"
                 && (is_mlx_numeric(data.dtype) || crate::registry::is_float64(data.dtype)),
-        "ScatterElements data dtype {} unsupported: replacement supports fp32/fp16/bf16; mean supports real numeric types",
+        "ScatterElements data dtype {} unsupported: replacement supports fp32/fp16/bf16; add supports MLX numeric types; mean supports real numeric types",
         crate::registry::ort_dtype_name(data.dtype)
     );
     require!(
@@ -4208,7 +4238,7 @@ pub fn register(registry: &mut OpRegistry) {
         gather_elements_op,
         gather_like_claim,
     );
-    registry.register_shape_keyed(
+    registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
@@ -4218,7 +4248,7 @@ pub fn register(registry: &mut OpRegistry) {
             handler: scatter_elements_op,
             claim: scatter_elements_claim,
         },
-        crate::registry::MLX_SCATTER_SHAPE_REASON,
+        |node| scatter_nd_compile_policy(&node.string_attr("reduction", "none")),
     );
     registry.register_shape_classified(
         OpRegistration {
@@ -4918,6 +4948,53 @@ mod schema_contract_tests {
             let actual = unsafe { std::slice::from_raw_parts(ctx.host_ptr(y).cast::<u64>(), 2) };
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn scatter_elements_add_accumulates_duplicates_and_rejects_out_of_range() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        bind_float(&mut ctx, "x", &[2, 3], &[1., 2., 3., 4., 5., 6.]);
+        bind_indices(&mut ctx, &[1, 4], &[0, -1, 0, 1], true);
+        bind_float(&mut ctx, "updates", &[1, 4], &[3., 7., 5., 6.]);
+        let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 18);
+        scatter.ints.insert("axis".into(), -1);
+        scatter.strings.insert("reduction".into(), "add".into());
+        crate::registry::translate(&mut ctx, &scatter).unwrap();
+        assert_output(&mut ctx, "y", &[2, 3], &[9., 8., 10., 4., 5., 6.]);
+        bind_indices(&mut ctx, &[1, 4], &[0, 3, 0, 1], true);
+        assert!(
+            crate::registry::translate(&mut ctx, &scatter)
+                .unwrap_err()
+                .contains("outside")
+        );
+
+        // Wide integers accumulate exactly on the CPU stream.
+        let big = 1i64 << 40;
+        for (name, values) in [("x", [big, -1i64]), ("updates", [3i64, big])] {
+            let value = ctx.keep(Array::from_data(
+                values.as_ptr().cast(),
+                &[2],
+                mlx::mlx_dtype__MLX_INT64,
+            ));
+            ctx.bind(&output(name), value);
+        }
+        bind_indices(&mut ctx, &[2], &[0, 0], true);
+        let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 18);
+        scatter.strings.insert("reduction".into(), "add".into());
+        crate::registry::translate(&mut ctx, &scatter).unwrap();
+        let y = ctx.resolve(&reference("y")).unwrap();
+        assert_eq!(ctx.dtype_of(y), mlx::mlx_dtype__MLX_INT64);
+        let y = ctx.contiguous_eval(y).unwrap();
+        let actual = unsafe { std::slice::from_raw_parts(ctx.host_ptr(y).cast::<i64>(), 2) };
+        assert_eq!(actual, [2 * big + 3, -1]);
     }
 
     #[test]
