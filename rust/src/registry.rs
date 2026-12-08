@@ -307,7 +307,6 @@ pub fn compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
 
 /// The actual versioned lowering's semantic declaration; absent/custom entries
 /// never inherit a provider-wide guarantee.
-#[cfg(any(nxrt_resources, test))]
 pub(crate) fn semantic_state(node: &NodeDesc) -> SemanticState {
     let domain = if node.domain == "ai.onnx" {
         ""
