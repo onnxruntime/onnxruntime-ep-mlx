@@ -303,6 +303,91 @@ fn gathernd_claim(node: &NodeView) -> ClaimResult {
     Ok(())
 }
 
+// Each output receives at most U updates along the original scatter axis.
+// With B=2^16 and U<=65535, a digit sum including the initial value is at
+// most (U+1)(B-1), and incoming carry is at most U: the combined value fits
+// UInt32 exactly. Discarding carry after the fourth digit is modulo 2^64.
+const MAX_I64_SCATTER_AXIS_UPDATES: i64 = 65535;
+
+fn check_i64_scatter_axis_updates(updates: i64) -> Result<(), MlxError> {
+    if updates > MAX_I64_SCATTER_AXIS_UPDATES {
+        return Err(format!(
+            "ScatterElements add INT64 update-axis extent {updates} exceeds the exact digit-sum limit {MAX_I64_SCATTER_AXIS_UPDATES}; split this scatter along its update axis or select another execution provider"
+        ));
+    }
+    Ok(())
+}
+
+fn scatter_i64_digits(
+    ctx: &mut TranslationContext,
+    value: mlx::mlx_array,
+) -> Result<mlx::mlx_array, MlxError> {
+    let bits = ctx.emit(|out, stream| unsafe {
+        mlx::mlx_view(out, value, mlx::mlx_dtype__MLX_UINT64, stream)
+    })?;
+    let bits = ctx.expand_dims(bits, -1)?;
+    let shifts = ctx.keep(Array::from_data(
+        [0u64, 16, 32, 48].as_ptr().cast(),
+        &[4],
+        mlx::mlx_dtype__MLX_UINT64,
+    ));
+    let digits = ctx.binary(mlx::mlx_right_shift, bits, shifts)?;
+    let mask = ctx.scalar_i64(65535);
+    let mask = ctx.astype(mask, mlx::mlx_dtype__MLX_UINT64)?;
+    let digits = ctx.binary(mlx::mlx_bitwise_and, digits, mask)?;
+    ctx.astype(digits, mlx::mlx_dtype__MLX_UINT32)
+}
+
+fn scatter_i64_add(
+    ctx: &mut TranslationContext,
+    data: mlx::mlx_array,
+    indices: mlx::mlx_array,
+    updates: mlx::mlx_array,
+    axis: i32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let mut index_shape = ctx.shape_of(indices);
+    check_i64_scatter_axis_updates(i64::from(index_shape[axis as usize]))?;
+    let data = scatter_i64_digits(ctx, data)?;
+    let updates = scatter_i64_digits(ctx, updates)?;
+    let indices = ctx.expand_dims(indices, -1)?;
+    index_shape.push(4);
+    let indices = ctx.emit(|out, stream| unsafe {
+        mlx::mlx_broadcast_to(
+            out,
+            indices,
+            index_shape.as_ptr(),
+            index_shape.len(),
+            stream,
+        )
+    })?;
+    // axis was normalized against the original rank, before adding digits.
+    let sums = ctx.emit(|out, stream| unsafe {
+        mlx::mlx_scatter_add_axis(out, data, indices, updates, axis, stream)
+    })?;
+    let mask = ctx.scalar_i64(65535);
+    let mask = ctx.astype(mask, mlx::mlx_dtype__MLX_UINT32)?;
+    let shift = ctx.scalar_i64(16);
+    let shift = ctx.astype(shift, mlx::mlx_dtype__MLX_UINT32)?;
+    let zero = ctx.scalar_i64(0);
+    let mut carry = ctx.astype(zero, mlx::mlx_dtype__MLX_UINT32)?;
+    let mut bits = ctx.astype(zero, mlx::mlx_dtype__MLX_UINT64)?;
+    for digit in 0..4 {
+        let digit_index = ctx.scalar_i32(digit);
+        let part = ctx.emit(|out, stream| unsafe {
+            mlx::mlx_take_axis(out, sums, digit_index, -1, stream)
+        })?;
+        let total = ctx.binary(mlx::mlx_add, part, carry)?;
+        let value = ctx.binary(mlx::mlx_bitwise_and, total, mask)?;
+        carry = ctx.binary(mlx::mlx_right_shift, total, shift)?;
+        let value = ctx.astype(value, mlx::mlx_dtype__MLX_UINT64)?;
+        let shift_bits = ctx.scalar_i64(i64::from(digit) * 16);
+        let shift_bits = ctx.astype(shift_bits, mlx::mlx_dtype__MLX_UINT64)?;
+        let value = ctx.binary(mlx::mlx_left_shift, value, shift_bits)?;
+        bits = ctx.binary(mlx::mlx_bitwise_or, bits, value)?;
+    }
+    ctx.emit(|out, stream| unsafe { mlx::mlx_view(out, bits, mlx::mlx_dtype__MLX_INT64, stream) })
+}
+
 fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let data = ctx.resolve(&n.inputs[0])?;
     let indices = ctx.resolve(&n.inputs[1])?;
@@ -310,6 +395,33 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     let shape = ctx.shape_of(data);
     let index_shape = ctx.shape_of(indices);
     let update_shape = ctx.shape_of(updates);
+    let reduction = n
+        .strings
+        .get("reduction")
+        .map(String::as_str)
+        .unwrap_or("none");
+    if !matches!(reduction, "none" | "add" | "mean")
+        || reduction == "add" && n.since_version < 16
+        || reduction == "mean" && n.since_version < 29
+    {
+        return Err(format!(
+            "ScatterElements: reduction={reduction:?} is unsupported at opset {}; use none, add at opset16+, or mean at opset29+",
+            n.since_version
+        ));
+    }
+    let dtype = ctx.dtype_of(data);
+    if ctx.dtype_of(updates) != dtype {
+        return Err("ScatterElements: updates dtype must match data dtype; preserve the declared tensor types".into());
+    }
+    if !matches!(
+        ctx.dtype_of(indices),
+        mlx::mlx_dtype__MLX_INT32 | mlx::mlx_dtype__MLX_INT64
+    ) {
+        return Err(
+            "ScatterElements: indices must be INT32 or INT64; supply full-width integer indices"
+                .into(),
+        );
+    }
     let rank = shape.len() as i64;
     let axis = int_attr(n, "axis", 0);
     if rank == 0 || axis < -rank || axis >= rank {
@@ -335,15 +447,33 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         ctx.bind(&n.outputs[0], result);
         return Ok(());
     }
-    if n.strings.get("reduction").map(String::as_str) == Some("mean") {
+    if reduction == "add" && dtype == mlx::mlx_dtype__MLX_INT64 {
+        check_i64_scatter_axis_updates(i64::from(index_shape[axis as usize]))?;
+    }
+    if reduction == "add"
+        && !matches!(
+            dtype,
+            mlx::mlx_dtype__MLX_FLOAT32
+                | mlx::mlx_dtype__MLX_FLOAT16
+                | mlx::mlx_dtype__MLX_BFLOAT16
+                | mlx::mlx_dtype__MLX_INT64
+        )
+    {
+        return Err("ScatterElements add requires FLOAT/FLOAT16/BFLOAT16 or INT64 data; select a supported type or another execution provider".into());
+    }
+    if reduction == "add" || reduction == "mean" {
+        // Validate original INT64 values before normalize_indices narrows to
+        // INT32. The eager compile policy repeats this check on every Run.
         let values = ctx.read_ints_eval(&n.inputs[1])?;
         let bound = i64::from(shape[axis as usize]);
         if values.iter().any(|&value| value < -bound || value >= bound) {
             return Err(format!(
-                "ScatterElements mean: index outside [-{bound}, {}]; supply indices within the selected data axis",
+                "ScatterElements {reduction}: index outside [-{bound}, {}]; supply indices within the selected data axis",
                 bound - 1
             ));
         }
+    }
+    if reduction == "mean" {
         let count = gathernd_extent_product(&index_shape)?;
         let rows = gathernd_extent_product(&shape)?;
         let position = ctx.arange(0.0, f64::from(count), 1.0, mlx::mlx_dtype__MLX_INT64)?;
@@ -380,9 +510,19 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         data
     };
     let idx = normalize_indices(ctx, indices, shape[axis as usize])?;
-    let result = ctx.emit(|res, stream| unsafe {
-        mlx::mlx_put_along_axis(res, source, idx, updates, axis, stream)
-    })?;
+    let result = if reduction == "add" {
+        if dtype == mlx::mlx_dtype__MLX_INT64 {
+            scatter_i64_add(ctx, source, idx, updates, axis)?
+        } else {
+            ctx.emit(|res, stream| unsafe {
+                mlx::mlx_scatter_add_axis(res, source, idx, updates, axis, stream)
+            })?
+        }
+    } else {
+        ctx.emit(|res, stream| unsafe {
+            mlx::mlx_put_along_axis(res, source, idx, updates, axis, stream)
+        })?
+    };
     let result = if partial {
         ctx.slice_update(data, result, &start, &extent)?
     } else {
@@ -2358,8 +2498,10 @@ fn scatter_elements_claim(node: &NodeView) -> ClaimResult {
     );
     let reduction = node.string_attr("reduction", "none");
     require!(
-        reduction == "none" || reduction == "mean" && node.since_version() >= 29,
-        "ScatterElements supports reduction=none and opset-29 mean; use a supported reduction or another execution provider"
+        reduction == "none"
+            || reduction == "add" && node.since_version() >= 16
+            || reduction == "mean" && node.since_version() >= 29,
+        "ScatterElements supports none, add at opset16+, and mean at opset29+; use a supported reduction or another execution provider"
     );
     let (data, indices, updates, out) = match (
         node.input_info(0),
@@ -2372,9 +2514,11 @@ fn scatter_elements_claim(node: &NodeView) -> ClaimResult {
     };
     require!(
         is_mlx_float(data.dtype)
+            || reduction == "add"
+                && data.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
             || reduction == "mean"
                 && (is_mlx_numeric(data.dtype) || crate::registry::is_float64(data.dtype)),
-        "ScatterElements data dtype {} unsupported: replacement supports fp32/fp16/bf16; mean supports real numeric types",
+        "ScatterElements data dtype {} unsupported: replacement supports fp32/fp16/bf16; add also supports exact INT64 within its update-axis limit; mean supports real numeric types",
         crate::registry::ort_dtype_name(data.dtype)
     );
     require!(
@@ -2418,6 +2562,12 @@ fn scatter_elements_claim(node: &NodeView) -> ClaimResult {
         "axis {axis} is out of range for rank {rank}"
     );
     let ax = norm_axis(axis, rank as i32) as usize;
+    if reduction == "add"
+        && data.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        && let Err(reason) = check_i64_scatter_axis_updates(indices.shape[ax])
+    {
+        deny!("{reason}");
+    }
     for i in 0..data.shape.len() {
         require!(
             i == ax
@@ -4208,7 +4358,7 @@ pub fn register(registry: &mut OpRegistry) {
         gather_elements_op,
         gather_like_claim,
     );
-    registry.register_shape_keyed(
+    registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
@@ -4218,7 +4368,7 @@ pub fn register(registry: &mut OpRegistry) {
             handler: scatter_elements_op,
             claim: scatter_elements_claim,
         },
-        crate::registry::MLX_SCATTER_SHAPE_REASON,
+        |node| scatter_nd_compile_policy(&node.string_attr("reduction", "none")),
     );
     registry.register_shape_classified(
         OpRegistration {
@@ -4960,3 +5110,7 @@ mod schema_contract_tests {
         assert_output(&mut ctx, "y", &[2], &[4., 6.]);
     }
 }
+
+#[cfg(test)]
+#[path = "shape/scatter_add_tests.rs"]
+mod scatter_add_tests;

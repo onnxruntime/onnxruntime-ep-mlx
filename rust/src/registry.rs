@@ -307,7 +307,6 @@ pub fn compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
 
 /// The actual versioned lowering's semantic declaration; absent/custom entries
 /// never inherit a provider-wide guarantee.
-#[cfg(any(nxrt_resources, test))]
 pub(crate) fn semantic_state(node: &NodeDesc) -> SemanticState {
     let domain = if node.domain == "ai.onnx" {
         ""
@@ -2067,7 +2066,6 @@ mod tests {
             ("", "LSTM", 24),
             ("", "CumSum", 14),
             ("", "CumProd", 26),
-            ("", "ScatterElements", 24),
             ("", "CenterCropPad", 24),
             ("", "GatherND", 13),
             ("", "Slice", 24),
@@ -2109,6 +2107,10 @@ mod tests {
             );
         }
 
+        for version in [16, 24, 29] {
+            assert!(matches!(compile_shape_rule("", "ScatterElements", version),
+                CompileShapeRule::Classified(_)), "ScatterElements ADD requires live-index validation");
+        }
         assert!(matches!(
             compile_shape_rule("", "ScatterND", 24),
             CompileShapeRule::Classified(_)

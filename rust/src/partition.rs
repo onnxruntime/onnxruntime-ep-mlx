@@ -7,6 +7,65 @@ use onnx_runtime_ir::{Graph, NodeId, ValueId};
 
 use crate::registry::CompilePartitionClass;
 
+/// A source region whose expanded intermediates may never cross an EP claim.
+/// The producer/consumer classifier owns this structural promise; partitioning
+/// does not know operator names or model identities.
+pub(crate) struct AtomicRegion {
+    pub nodes: Vec<NodeId>,
+    pub internal_values: Vec<ValueId>,
+    pub certifiable: bool,
+}
+
+/// Return complete regions that lost their atomic claim, including every
+/// overlapping region. Callers remove these nodes from support and repartition;
+/// deleting holes from an existing convex claim would itself be unsafe.
+pub(crate) fn broken_atomic_region_nodes(
+    graph: &Graph,
+    clusters: &[Vec<NodeId>],
+    regions: &[AtomicRegion],
+    enabled: bool,
+) -> HashSet<NodeId> {
+    if regions.is_empty() {
+        return HashSet::new();
+    }
+    let owners: HashMap<_, _> = clusters
+        .iter()
+        .enumerate()
+        .flat_map(|(owner, nodes)| nodes.iter().map(move |&node| (node, owner)))
+        .collect();
+    let mut declined = HashSet::new();
+    for region in regions {
+        let owner = region.nodes.first().and_then(|node| owners.get(node));
+        let complete = enabled
+            && region.certifiable
+            && owner.is_some()
+            && region.nodes.iter().all(|node| owners.get(node) == owner);
+        let internal = complete
+            && region.internal_values.iter().all(|value| {
+                !graph.outputs.contains(value)
+                    && graph
+                        .consumers(*value)
+                        .iter()
+                        .all(|node| owners.get(node) == owner)
+            });
+        if !internal {
+            declined.extend(region.nodes.iter().copied());
+        }
+    }
+    loop {
+        let before = declined.len();
+        for region in regions {
+            if region.nodes.iter().any(|node| declined.contains(node)) {
+                declined.extend(region.nodes.iter().copied());
+            }
+        }
+        if declined.len() == before {
+            break;
+        }
+    }
+    declined
+}
+
 pub(crate) fn build_contiguous_clusters(
     order: &[NodeId],
     supported: &[bool],
@@ -1272,5 +1331,122 @@ mod tests {
         assert_eq!(boundaries.len(), layers - 1);
         assert_eq!(boundaries[0], 3);
         assert_eq!(boundaries[layers - 2], (layers - 2) * 4 + 3);
+    }
+}
+
+#[cfg(test)]
+mod atomic_region_tests {
+    use super::*;
+    use onnx_runtime_ir::{DataType, Node, static_shape};
+
+    fn graph(parents: &[&[usize]]) -> (Graph, Vec<NodeId>, Vec<ValueId>) {
+        let mut graph = Graph::new();
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
+        graph.add_input(input);
+        let values: Vec<_> = (0..parents.len())
+            .map(|i| {
+                graph.create_named_value(format!("v{i}"), DataType::Float32, static_shape([1]))
+            })
+            .collect();
+        let nodes = parents
+            .iter()
+            .enumerate()
+            .map(|(i, parents)| {
+                let inputs = if parents.is_empty() {
+                    vec![Some(input)]
+                } else {
+                    parents.iter().map(|&p| Some(values[p])).collect()
+                };
+                graph.insert_node(Node::new(NodeId(0), "Compute", inputs, vec![values[i]]))
+            })
+            .collect();
+        (graph, nodes, values)
+    }
+    fn region(nodes: &[NodeId], values: &[ValueId]) -> AtomicRegion {
+        AtomicRegion {
+            nodes: nodes.to_vec(),
+            internal_values: values.to_vec(),
+            certifiable: true,
+        }
+    }
+
+    #[test]
+    fn final_atomic_guard_rejects_split_and_disabled_regions_without_hiding_standalone_nodes() {
+        let (graph, nodes, values) = graph(&[&[], &[0], &[1], &[]]);
+        let regions = [region(&nodes[..3], &values[..2])];
+        let complete = vec![nodes[..3].to_vec(), vec![nodes[3]]];
+        assert!(broken_atomic_region_nodes(&graph, &complete, &regions, true).is_empty());
+        let expected = nodes[..3].iter().copied().collect::<HashSet<_>>();
+        let split = vec![nodes[..2].to_vec(), vec![nodes[2]], vec![nodes[3]]];
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &split, &regions, true),
+            expected
+        );
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &complete, &regions, false),
+            expected
+        );
+        assert!(broken_atomic_region_nodes(&graph, &complete, &[], false).is_empty());
+        let missing = vec![vec![nodes[0]], vec![nodes[3]]];
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &missing, &regions, true),
+            expected
+        );
+    }
+
+    #[test]
+    fn final_atomic_guard_closes_over_shared_decodes_and_external_uses() {
+        let (mut graph, nodes, values) = graph(&[&[], &[0], &[1], &[0], &[3], &[]]);
+        let regions = [
+            region(&[nodes[0], nodes[1], nodes[2]], &[values[0], values[1]]),
+            region(&[nodes[0], nodes[3], nodes[4]], &[values[0], values[3]]),
+        ];
+        let complete = vec![nodes[..5].to_vec(), vec![nodes[5]]];
+        assert!(broken_atomic_region_nodes(&graph, &complete, &regions, true).is_empty());
+        let split = vec![
+            nodes[..3].to_vec(),
+            vec![nodes[3]],
+            vec![nodes[4]],
+            vec![nodes[5]],
+        ];
+        let expected = nodes[..5].iter().copied().collect::<HashSet<_>>();
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &split, &regions, true),
+            expected
+        );
+        graph.add_output(values[0]);
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &complete, &regions, true),
+            expected
+        );
+    }
+
+    #[test]
+    fn final_atomic_guard_declines_classifier_proved_capture_owners_together() {
+        let (graph, nodes, values) = graph(&[&[], &[0], &[1], &[]]);
+        // The facade with actual lexical/initializer metadata certifies scopes;
+        // the partitioner must not infer captures from a payload-free IR whose
+        // initializer map intentionally omits local backing owners.
+        let region = AtomicRegion {
+            nodes: nodes.clone(),
+            internal_values: values[..2].to_vec(),
+            certifiable: false,
+        };
+        let clusters = vec![nodes[..3].to_vec(), vec![nodes[3]]];
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &clusters, &[region], true),
+            nodes.into_iter().collect::<HashSet<_>>()
+        );
+    }
+
+    #[test]
+    fn final_atomic_guard_declines_uncertifiable_views() {
+        let (graph, nodes, values) = graph(&[&[], &[0], &[1]]);
+        let mut region = region(&nodes, &values[..2]);
+        region.certifiable = false;
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &[nodes.clone()], &[region], true),
+            nodes.into_iter().collect::<HashSet<_>>()
+        );
     }
 }
