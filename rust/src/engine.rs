@@ -1064,6 +1064,11 @@ pub struct TranslationContext<'a> {
     /// rows at `offset` need copying back (the rest already alias correct `past` rows). Empty on the
     /// growing path so its copy-out stays a full, bit-for-bit-unchanged memcpy.
     kv_deltas: HashMap<String, DeltaWrite>,
+    /// Data-dependent validity checks (int32 scalar, nonzero = violated) evaluated together
+    /// with the boundary outputs instead of forcing one GPU->host sync per checking node.
+    deferred_checks: Vec<(mlxsys::mlx_array, String)>,
+    /// Set only while [`Self::execute`] owns the eager boundary that resolves `deferred_checks`.
+    defer_checks: bool,
     /// Evaluated MLX arrays that must be copied back into mutable ORT input buffers for
     /// side-effecting ops such as PagedAttention's in-place KV-cache update.
     input_writebacks: Vec<InputWriteback>,
@@ -1124,6 +1129,8 @@ impl<'a> TranslationContext<'a> {
             compiled_shape_keyed: false,
             compiled_valid_past: 0,
             kv_deltas: HashMap::new(),
+            deferred_checks: Vec::new(),
+            defer_checks: false,
             input_writebacks: Vec::new(),
             patched_alias_outputs: HashSet::new(),
             borrowed_runtime_inputs: false,
@@ -2850,11 +2857,40 @@ impl<'a> TranslationContext<'a> {
         Ok(r)
     }
 
-    /// Read an int64 vector honoring the ref's SOURCE. Constant initializers / subgraph boundary
-    /// inputs are read from host bytes (cheap). A dynamic intermediate is materialized by a mid-graph
-    /// eval — permitted inside a general trace ONLY when the ref is `shape_const` (no tracer
-    /// dependency); a data-dependent runtime value in a general trace fails so the plan falls back to
-    /// eager (where real data exists).
+    /// Move pending deferred checks into `outs` (so the boundary eval computes them) and return
+    /// their messages in order.
+    fn append_deferred_checks(&mut self, outs: &mut VectorArray) -> Vec<String> {
+        self.deferred_checks
+            .drain(..)
+            .map(|(flag, message)| {
+                outs.append(flag);
+                message
+            })
+            .collect()
+    }
+
+    /// Fail the current run when any element of `violations` is true. Inside an eager
+    /// boundary the check is evaluated together with the outputs, so no output is published
+    /// for an invalid run; elsewhere it is read immediately.
+    pub(crate) fn check_none(
+        &mut self,
+        violations: mlxsys::mlx_array,
+        message: String,
+    ) -> Result<(), MlxError> {
+        let any = self.emit(|res, s| unsafe { mlxsys::mlx_any(res, violations, false, s) })?;
+        if self.defer_checks && !self.in_general_trace && !self.in_compiled_trace {
+            let flag = self.astype(any, mlxsys::mlx_dtype__MLX_INT32)?;
+            self.deferred_checks.push((flag, message));
+            return Ok(());
+        }
+        if self.read_scalar_i64(any)? != 0 {
+            return Err(message);
+        }
+        Ok(())
+    }
+
+    /// Read an int64 vector honoring the ref's source. Dynamic intermediates require eager
+    /// evaluation unless the reference is shape-constant during tracing.
     pub fn read_ints_eval(&mut self, r: &TensorRef) -> Result<Vec<i64>, MlxError> {
         if !matches!(r.source, Src::Intermediate) {
             return self.read_ints(r);
@@ -3315,6 +3351,8 @@ impl<'a> TranslationContext<'a> {
         // callback reaches this ParentPlan or borrows this TranslationContext.
         let mut schedule = self.plan.regional.take();
         let tr = crate::trace::tracer();
+        self.deferred_checks.clear();
+        self.defer_checks = true;
         let mut result = {
             let _phase = tr.phase("translate");
             if let Some(schedule) = &mut schedule {
@@ -3327,6 +3365,8 @@ impl<'a> TranslationContext<'a> {
         if result.is_ok() {
             result = self.finish_boundary(&nodes);
         }
+        self.defer_checks = false;
+        self.deferred_checks.clear();
         // Restore the plan's node list (we only borrowed it).
         self.plan.nodes = nodes;
         result
@@ -3360,6 +3400,8 @@ impl<'a> TranslationContext<'a> {
             outs.append(writeback.array);
             writebacks.push((writeback.destination, index, writeback.copies));
         }
+        let checks_start = outs.size();
+        let check_messages = self.append_deferred_checks(&mut outs);
         // VectorArray owns references to every boundary root, whose lazy graphs keep their
         // dependencies alive. Per-node handles must not pin every intermediate allocation
         // after its final consumer has executed (notably large unpacked lookup matrices).
@@ -3369,8 +3411,10 @@ impl<'a> TranslationContext<'a> {
         self.frozen_views.clear();
         self.input_writebacks.clear();
         self.arena.clear();
-        let mut device_outputs =
-            !ext.is_empty() && writebacks.is_empty() && !self.borrowed_runtime_inputs;
+        let mut device_outputs = !ext.is_empty()
+            && writebacks.is_empty()
+            && check_messages.is_empty()
+            && !self.borrowed_runtime_inputs;
         if device_outputs {
             for (index, output) in ext.iter().enumerate() {
                 let array = outs.get(index);
@@ -3414,6 +3458,7 @@ impl<'a> TranslationContext<'a> {
             tr.record_phase("eval", t0.elapsed());
         }
         tr.sample_gpu_counters();
+        verify_deferred_checks(&outs, checks_start, check_messages)?;
         for (index, o) in ext.iter().enumerate() {
             let a = outs.get(index);
             self.copy_out(o, a.as_raw())?;
@@ -3850,6 +3895,50 @@ fn input_writeback_ranges(
         }
     }
     Ok(ranges)
+}
+
+#[cfg(test)]
+impl TranslationContext<'_> {
+    /// Translate `node` as inside an eager boundary: translation must not fail on data-dependent
+    /// checks, which are resolved by one boundary eval afterwards.
+    pub(crate) fn translate_with_deferred_checks(
+        &mut self,
+        node: &NodeDesc,
+    ) -> Result<(), MlxError> {
+        self.defer_checks = true;
+        let translated = crate::registry::translate(self, node);
+        self.defer_checks = false;
+        translated.expect("deferred checks must not fail translation");
+        let mut outs = VectorArray::new();
+        let messages = self.append_deferred_checks(&mut outs);
+        assert!(
+            !messages.is_empty(),
+            "the node must record a deferred check"
+        );
+        mlx::eval(&outs)?;
+        verify_deferred_checks(&outs, 0, messages)
+    }
+}
+
+/// Read evaluated deferred-check flags (`outs[start..]`) and fail with the first violation.
+fn verify_deferred_checks(
+    outs: &VectorArray,
+    start: usize,
+    messages: Vec<String>,
+) -> Result<(), MlxError> {
+    for (offset, message) in messages.into_iter().enumerate() {
+        let flag = outs.get(start + offset);
+        let mut violated = 0i32;
+        if unsafe { mlxsys::mlx_array_item_int32(&mut violated, flag.as_raw()) } != 0 {
+            return Err(format!(
+                "MLX: reading deferred validity check failed; the check was: {message}"
+            ));
+        }
+        if violated != 0 {
+            return Err(message);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

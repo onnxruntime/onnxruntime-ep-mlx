@@ -115,6 +115,37 @@ fn normalize_indices(
     where_op(ctx, neg, wrapped, idx)
 }
 
+/// Reject indices outside `[-dim, dim)` without a per-node host sync.
+fn check_scatter_indices(
+    ctx: &mut TranslationContext,
+    indices: mlx::mlx_array,
+    dim: i32,
+    reduction: &str,
+) -> Result<mlx::mlx_array, MlxError> {
+    if dim == 0 {
+        return Err(format!(
+            "ScatterElements {reduction}: nonempty indices cannot select from an empty data axis"
+        ));
+    }
+    let bound = i64::from(dim);
+    let idx = ctx.astype(indices, mlx::mlx_dtype__MLX_INT64)?;
+    let low = ctx.scalar_i64(-bound);
+    let high = ctx.scalar_i64(bound);
+    let below = ctx.binary(mlx::mlx_less, idx, low)?;
+    let above = ctx.binary(mlx::mlx_greater_equal, idx, high)?;
+    let outside = ctx.binary(mlx::mlx_logical_or, below, above)?;
+    ctx.check_none(
+        outside,
+        format!(
+            "ScatterElements {reduction}: index outside [-{bound}, {}]; supply indices within the selected data axis",
+            bound - 1
+        ),
+    )?;
+    // The boundary rejects the run, but the scatter still evaluates alongside the check.
+    let zero = ctx.scalar_i64(0);
+    ctx.where_(outside, zero, idx)
+}
+
 // ---- handlers ----------------------------------------------------------------------------------
 
 fn gather_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
@@ -390,7 +421,7 @@ fn scatter_i64_add(
 
 fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let data = ctx.resolve(&n.inputs[0])?;
-    let indices = ctx.resolve(&n.inputs[1])?;
+    let mut indices = ctx.resolve(&n.inputs[1])?;
     let updates = ctx.resolve(&n.inputs[2])?;
     let shape = ctx.shape_of(data);
     let index_shape = ctx.shape_of(indices);
@@ -469,16 +500,7 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
         return Err("ScatterElements add requires FLOAT/FLOAT16/BFLOAT16 or integer data; select a supported type or another execution provider".into());
     }
     if reduction == "add" || reduction == "mean" {
-        // Validate original INT64 values before normalize_indices narrows to
-        // INT32. The eager compile policy repeats this check on every Run.
-        let values = ctx.read_ints_eval(&n.inputs[1])?;
-        let bound = i64::from(shape[axis as usize]);
-        if values.iter().any(|&value| value < -bound || value >= bound) {
-            return Err(format!(
-                "ScatterElements {reduction}: index outside [-{bound}, {}]; supply indices within the selected data axis",
-                bound - 1
-            ));
-        }
+        indices = check_scatter_indices(ctx, indices, shape[axis as usize], reduction)?;
     }
     if reduction == "mean" {
         let count = gathernd_extent_product(&index_shape)?;
@@ -5086,6 +5108,79 @@ mod schema_contract_tests {
             let y = ctx.contiguous_eval(y).unwrap();
             let actual = unsafe { std::slice::from_raw_parts(ctx.host_ptr(y).cast::<u64>(), 2) };
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn scatter_elements_add_accumulates_duplicates_and_rejects_out_of_range() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        bind_float(&mut ctx, "x", &[2, 3], &[1., 2., 3., 4., 5., 6.]);
+        bind_indices(&mut ctx, &[1, 4], &[0, -1, 0, 1], true);
+        bind_float(&mut ctx, "updates", &[1, 4], &[3., 7., 5., 6.]);
+        let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 18);
+        scatter.ints.insert("axis".into(), -1);
+        scatter.strings.insert("reduction".into(), "add".into());
+        crate::registry::translate(&mut ctx, &scatter).unwrap();
+        assert_output(&mut ctx, "y", &[2, 3], &[9., 8., 10., 4., 5., 6.]);
+        bind_indices(&mut ctx, &[1, 4], &[0, 3, 0, 1], true);
+        assert!(
+            crate::registry::translate(&mut ctx, &scatter)
+                .unwrap_err()
+                .contains("outside")
+        );
+
+        // Wide integers accumulate exactly.
+        let big = 1i64 << 40;
+        for (name, values) in [("x", [big, -1i64]), ("updates", [3i64, big])] {
+            let value = ctx.keep(Array::from_data(
+                values.as_ptr().cast(),
+                &[2],
+                mlx::mlx_dtype__MLX_INT64,
+            ));
+            ctx.bind(&output(name), value);
+        }
+        bind_indices(&mut ctx, &[2], &[0, 0], true);
+        let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 18);
+        scatter.strings.insert("reduction".into(), "add".into());
+        crate::registry::translate(&mut ctx, &scatter).unwrap();
+        let y = ctx.resolve(&reference("y")).unwrap();
+        assert_eq!(ctx.dtype_of(y), mlx::mlx_dtype__MLX_INT64);
+        let y = ctx.contiguous_eval(y).unwrap();
+        let actual = unsafe { std::slice::from_raw_parts(ctx.host_ptr(y).cast::<i64>(), 2) };
+        assert_eq!(actual, [2 * big + 3, -1]);
+    }
+
+    #[test]
+    fn scatter_elements_add_defers_range_check_to_boundary() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        bind_float(&mut ctx, "x", &[1, 3], &[1., 2., 3.]);
+        bind_float(&mut ctx, "updates", &[1, 2], &[5., 6.]);
+        let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 18);
+        scatter.ints.insert("axis".into(), 1);
+        scatter.strings.insert("reduction".into(), "add".into());
+        for (indices, valid) in [([0i64, -1], true), ([0, 3], false)] {
+            bind_indices(&mut ctx, &[1, 2], &indices, true);
+            let checked = ctx.translate_with_deferred_checks(&scatter);
+            match checked {
+                Ok(()) => assert!(valid),
+                Err(message) => assert!(!valid && message.contains("outside"), "{message}"),
+            }
         }
     }
 
