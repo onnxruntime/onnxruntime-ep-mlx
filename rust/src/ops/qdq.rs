@@ -24,6 +24,16 @@ pub(crate) struct QuantizedMatMul {
     weight_transposed: bool,
 }
 
+impl QuantizedMatMul {
+    /// Tensors read through the recognized DQ nodes rather than the consumer's own inputs.
+    pub(crate) fn referenced_inputs(&self) -> impl Iterator<Item = &crate::engine::TensorRef> {
+        self.x
+            .iter()
+            .chain([&self.w])
+            .flat_map(|node| node.inputs.iter())
+    }
+}
+
 fn dq_signature(
     domain: &str,
     op: &str,

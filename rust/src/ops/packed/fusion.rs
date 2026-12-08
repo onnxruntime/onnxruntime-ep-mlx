@@ -400,6 +400,10 @@ pub(crate) fn recognize(nodes: &mut [NodeDesc]) {
 }
 
 impl FusedWeight {
+    pub(crate) fn referenced_inputs(&self) -> impl Iterator<Item = &TensorRef> {
+        self.decode.inputs.iter()
+    }
+
     pub(crate) fn shape(&self) -> &[i32] {
         &self.shape
     }
