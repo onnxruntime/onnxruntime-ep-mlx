@@ -552,6 +552,7 @@ fn topk_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     ctx.bind(&n.outputs[0], cvalues);
     let idx64 = ctx.astype(cindices, mlx::mlx_dtype__MLX_INT64)?;
     ctx.bind(&n.outputs[1], idx64);
+    ctx.record_topk_index_bound(&n.outputs[1].name, i64::from(shape[axis as usize]));
     Ok(())
 }
 

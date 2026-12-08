@@ -991,6 +991,10 @@ pub struct TranslationContext<'a> {
     /// rows at `offset` need copying back (the rest already alias correct `past` rows). Empty on the
     /// growing path so its copy-out stays a full, bit-for-bit-unchanged memcpy.
     kv_deltas: HashMap<String, DeltaWrite>,
+    /// TopK index outputs translated so far, mapped to their exclusive upper bound (the sorted
+    /// axis extent). Their values are in `[0, bound)` by construction, so consumers may skip
+    /// live range reads for them.
+    topk_index_bounds: HashMap<String, i64>,
     /// Evaluated MLX arrays that must be copied back into mutable ORT input buffers for
     /// side-effecting ops such as PagedAttention's in-place KV-cache update.
     input_writebacks: Vec<InputWriteback>,
@@ -1050,6 +1054,7 @@ impl<'a> TranslationContext<'a> {
             compiled_shape_keyed: false,
             compiled_valid_past: 0,
             kv_deltas: HashMap::new(),
+            topk_index_bounds: HashMap::new(),
             input_writebacks: Vec::new(),
             patched_alias_outputs: HashSet::new(),
             borrowed_runtime_inputs: false,
@@ -2765,6 +2770,16 @@ impl<'a> TranslationContext<'a> {
     /// eval — permitted inside a general trace ONLY when the ref is `shape_const` (no tracer
     /// dependency); a data-dependent runtime value in a general trace fails so the plan falls back to
     /// eager (where real data exists).
+    pub(crate) fn record_topk_index_bound(&mut self, name: &str, bound: i64) {
+        if !name.is_empty() {
+            self.topk_index_bounds.insert(name.to_string(), bound);
+        }
+    }
+
+    pub(crate) fn topk_index_bound(&self, name: &str) -> Option<i64> {
+        self.topk_index_bounds.get(name).copied()
+    }
+
     pub fn read_ints_eval(&mut self, r: &TensorRef) -> Result<Vec<i64>, MlxError> {
         if !matches!(r.source, Src::Intermediate) {
             return self.read_ints(r);

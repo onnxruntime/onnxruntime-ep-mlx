@@ -8,8 +8,40 @@ use crate::sys::mlx;
 
 pub(crate) struct Routing {
     pub indices: mlx::mlx_array,
-    pub values: Vec<i64>,
+    /// Host copy of the expert IDs. `None` when the IDs are proven in range and stay on device.
+    pub values: Option<Vec<i64>>,
     pub selections: i32,
+}
+
+/// Routes small enough for one matvec per (route, column) without host batching.
+pub(crate) const MAX_DEVICE_ROUTES: i32 = 16;
+
+/// Use device-resident expert IDs when `proven_bound` (an exclusive upper bound on
+/// non-negative IDs) fits the bank, avoiding a GPU→host sync per MoE layer.
+pub(crate) fn device_routing(
+    ctx: &mut TranslationContext,
+    input: &TensorRef,
+    groups: i32,
+    proven_bound: Option<i64>,
+) -> Result<Option<Routing>, MlxError> {
+    if !proven_bound.is_some_and(|bound| bound <= i64::from(groups)) {
+        return Ok(None);
+    }
+    let indices = ctx.resolve(input)?;
+    let shape = ctx.shape_of(indices);
+    if shape.len() != 2
+        || !matches!(
+            ctx.dtype_of(indices),
+            mlx::mlx_dtype__MLX_INT32 | mlx::mlx_dtype__MLX_INT64
+        )
+    {
+        return Ok(None);
+    }
+    Ok(Some(Routing {
+        indices: ctx.contiguous(indices)?,
+        values: None,
+        selections: shape[1],
+    }))
 }
 
 pub(crate) fn read_routing(
@@ -44,7 +76,7 @@ pub(crate) fn read_routing(
     }
     Ok(Routing {
         indices: ctx.contiguous(indices)?,
-        values,
+        values: Some(values),
         selections: shape[1],
     })
 }
@@ -57,15 +89,15 @@ struct Batches {
     maximum: i32,
 }
 
-fn batches(ctx: &mut TranslationContext, routing: &Routing) -> Batches {
+fn batches(ctx: &mut TranslationContext, values: &[i64]) -> Batches {
     let mut groups = BTreeMap::<i32, Vec<i32>>::new();
-    for (route, &expert) in routing.values.iter().enumerate() {
+    for (route, &expert) in values.iter().enumerate() {
         groups.entry(expert as i32).or_default().push(route as i32);
     }
     let count = groups.len() as i32;
     let maximum = groups.values().map(Vec::len).max().unwrap_or(0) as i32;
     let mut experts = Vec::with_capacity(groups.len());
-    let mut routes = Vec::with_capacity(routing.values.len());
+    let mut routes = Vec::with_capacity(values.len());
     let mut starts = vec![0];
     for (expert, entries) in groups {
         experts.push(expert);
@@ -134,7 +166,13 @@ impl Matmul<'_> {
             ("GROUPED", i32::from(self.routing.is_some())),
             ("K_CONTIGUOUS", i32::from(self.k_contiguous)),
         ];
-        let vector = self.k_contiguous && routes <= 4 && total.checked_mul(32).is_some();
+        let device_routing = self.routing.is_some_and(|r| r.values.is_none());
+        let vector = self.k_contiguous
+            && (routes <= 4 || device_routing && routes <= MAX_DEVICE_ROUTES)
+            && total.checked_mul(32).is_some();
+        if device_routing && !vector {
+            return Ok(None);
+        }
         let (grid, group, name, source, kind) = if vector {
             let indices = self
                 .routing
@@ -149,8 +187,8 @@ impl Matmul<'_> {
                 KernelKind::Matvec,
             )
         } else {
-            let batches = if let Some(routing) = self.routing {
-                batches(ctx, routing)
+            let batches = if let Some(values) = self.routing.and_then(|r| r.values.as_deref()) {
+                batches(ctx, values)
             } else {
                 let zero = ctx.scalar_i32(0);
                 Batches {

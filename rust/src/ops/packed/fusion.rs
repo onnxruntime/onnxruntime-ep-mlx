@@ -21,6 +21,32 @@ pub(crate) struct FusedWeight {
     format: PackedFormat,
     shape: Vec<i32>,
     permutations: Vec<Permutation>,
+    /// TopK index output that GroupedMatMul routing values are reshaped from, if any.
+    routing_source: Option<String>,
+}
+
+/// Follow value-preserving views from GroupedMatMul `group_indices` back to a TopK
+/// index output; those IDs are non-negative and bounded by the sorted axis extent.
+fn topk_routing_source(input: &TensorRef, producers: &HashMap<&str, &NodeDesc>) -> Option<String> {
+    let mut name = input.name.as_str();
+    for _ in 0..8 {
+        let node = *producers.get(name)?;
+        if !node.domain.is_empty() {
+            return None;
+        }
+        match node.op_type.as_str() {
+            "TopK" if node.outputs.get(1).is_some_and(|out| out.name == name) => {
+                return Some(name.to_string());
+            }
+            "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Identity"
+                if node.outputs.len() == 1 =>
+            {
+                name = node.inputs.first()?.name.as_str();
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn strides(shape: &[i32]) -> Option<Vec<usize>> {
@@ -136,6 +162,7 @@ fn trace_weight(
             format,
             shape,
             permutations: Vec::new(),
+            routing_source: None,
         });
     }
     let input = node.inputs.first()?;
@@ -191,7 +218,13 @@ fn recognize_consumer(
         return None;
     }
     let slot = usize::from(node.op_type != "Gather");
-    let weight = trace_weight(node.inputs.get(slot)?, producers, producers.len() + 1)?;
+    let mut weight = trace_weight(node.inputs.get(slot)?, producers, producers.len() + 1)?;
+    if node.op_type == "GroupedMatMul" {
+        weight.routing_source = node
+            .inputs
+            .get(2)
+            .and_then(|input| topk_routing_source(input, producers));
+    }
     let shape_matches = if node.op_type == "Conv" {
         let shape = weight
             .shape
@@ -554,9 +587,11 @@ inline float mlx_weight_w(W w, S, Z, uint expert, uint k, uint col) {{
 fn routing(
     ctx: &mut TranslationContext,
     node: &NodeDesc,
+    pattern: &FusedWeight,
     xs: &[i32],
     ws: &[i32],
     bias: Option<mlx::mlx_array>,
+    device: bool,
 ) -> Result<Routing, MlxError> {
     let indices = ctx.resolve(&node.inputs[2])?;
     let shape = ctx.shape_of(indices);
@@ -568,6 +603,15 @@ fn routing(
         bias.map(|value| wide(&ctx.shape_of(value))).as_deref(),
         None,
     )?;
+    if device {
+        let proven = pattern
+            .routing_source
+            .as_deref()
+            .and_then(|source| ctx.topk_index_bound(source));
+        if let Some(routing) = fused::device_routing(ctx, &node.inputs[2], ws[0], proven)? {
+            return Ok(routing);
+        }
+    }
     fused::read_routing(ctx, &node.inputs[2], ws[0])
 }
 
@@ -686,8 +730,12 @@ fn product(
     } else {
         None
     };
-    let routing = if grouped {
-        Some(routing(ctx, node, &xs, &[pattern.shape[0], k, n], bias)?)
+    let ws = [pattern.shape[0], k, n];
+    // Small decode batches can keep proven-in-range expert IDs on device; the matvec
+    // kernel reads them directly, so no GPU→host sync is needed for this layer.
+    let device = m <= fused::MAX_DEVICE_ROUTES;
+    let mut routing = if grouped {
+        Some(routing(ctx, node, pattern, &xs, &ws, bias, device)?)
     } else {
         None
     };
@@ -703,15 +751,26 @@ fn product(
         shape.push(selections);
     }
     shape.push(n);
-    let Some(mut y) = pattern.matrix(
+    let mut y = pattern.matrix(
         ctx,
         [x, packed],
         [m, k, n],
         &shape,
         trans_b,
         routing.as_ref(),
-    )?
-    else {
+    )?;
+    if y.is_none() && routing.as_ref().is_some_and(|r| r.values.is_none()) {
+        routing = Some(self::routing(ctx, node, pattern, &xs, &ws, bias, false)?);
+        y = pattern.matrix(
+            ctx,
+            [x, packed],
+            [m, k, n],
+            &shape,
+            trans_b,
+            routing.as_ref(),
+        )?;
+    }
+    let Some(mut y) = y else {
         return Ok(false);
     };
     if grouped
@@ -742,5 +801,101 @@ pub(crate) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         gather(ctx, node, pattern, packed)
     } else {
         product(ctx, node, pattern, packed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{OutRef, Plan};
+    use crate::mlx::{Array, Stream};
+
+    fn reference(name: &str) -> TensorRef {
+        TensorRef {
+            name: name.into(),
+            source: Src::Intermediate,
+            ..TensorRef::absent()
+        }
+    }
+
+    fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> NodeDesc {
+        let mut node = NodeDesc::new(
+            op.into(),
+            String::new(),
+            24,
+            CompileShapeSafety::EagerOnly { reason: "test" },
+        );
+        node.inputs = inputs.iter().map(|name| reference(name)).collect();
+        node.outputs = outputs
+            .iter()
+            .map(|name| OutRef {
+                name: (*name).into(),
+                external: false,
+                ctx_index: 0,
+                otype: INT64,
+            })
+            .collect();
+        node
+    }
+
+    #[test]
+    fn grouped_routing_provenance_follows_views_to_topk_indices() {
+        let nodes = [
+            node("TopK", &["logits", "k"], &["values", "ids"]),
+            node("Reshape", &["ids", "shape"], &["routes"]),
+            node("Relu", &["values"], &["other"]),
+        ];
+        let producers = nodes
+            .iter()
+            .flat_map(|node| {
+                node.outputs
+                    .iter()
+                    .map(move |out| (out.name.as_str(), node))
+            })
+            .collect();
+        assert_eq!(
+            topk_routing_source(&reference("routes"), &producers).as_deref(),
+            Some("ids")
+        );
+        // TopK values and arbitrary producers carry no index-range proof.
+        assert_eq!(topk_routing_source(&reference("values"), &producers), None);
+        assert_eq!(topk_routing_source(&reference("other"), &producers), None);
+        assert_eq!(topk_routing_source(&reference("input"), &producers), None);
+    }
+
+    #[test]
+    fn device_routing_requires_a_bound_within_the_expert_bank() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let ids = [3i64, 1, 0, 2];
+        let array = ctx.keep(Array::from_data(
+            ids.as_ptr().cast(),
+            &[1, 4],
+            mlx::mlx_dtype__MLX_INT64,
+        ));
+        ctx.bind(&node("Identity", &[], &["ids"]).outputs[0], array);
+        let input = reference("ids");
+        assert!(
+            fused::device_routing(&mut ctx, &input, 4, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fused::device_routing(&mut ctx, &input, 4, Some(5))
+                .unwrap()
+                .is_none()
+        );
+        let routing = fused::device_routing(&mut ctx, &input, 4, Some(4))
+            .unwrap()
+            .expect("proven routing stays on device");
+        assert!(routing.values.is_none());
+        assert_eq!(routing.selections, 4);
     }
 }
