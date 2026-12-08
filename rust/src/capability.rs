@@ -12,7 +12,8 @@ use crate::engine::is_separate_qkv_attention_op;
 use crate::factory::ORT_API_VERSION;
 use crate::ort_graph::{NodeMetadata, OrtGraphSnapshot};
 use crate::partition::{
-    build_contiguous_clusters, build_convex_clusters_with_regions, infer_layer_boundary_values,
+    AtomicRegion, broken_atomic_region_nodes, build_contiguous_clusters,
+    build_convex_clusters_with_regions, infer_layer_boundary_values,
     split_annotated_layer_clusters,
 };
 use crate::registry::{ClaimResult, CompilePartitionClass, NodeView, claimable};
@@ -138,7 +139,7 @@ pub(crate) unsafe fn get_capability(
             metadata.domain == "com.microsoft" && metadata.op_type == "MatMulNBits"
         });
 
-        let supported: Vec<bool> = node_order
+        let mut supported: Vec<bool> = node_order
             .iter()
             .map(|&node_id| {
                 if in_cf_body {
@@ -182,6 +183,30 @@ pub(crate) unsafe fn get_capability(
             .iter()
             .map(|&node| NodeView::new(ort_api, raw_nodes_by_id[&node]))
             .collect::<Vec<_>>();
+        let mut protected_regions = Vec::new();
+        for region in crate::ops::packed::protected_grouped_regions(&lookup_views) {
+            let mut internal_values = Vec::new();
+            for name in region.internal_names {
+                let Some(&value) = snapshot.value_by_name.get(&name) else {
+                    return ep_fail_status(
+                        api,
+                        format!(
+                            "packed source region intermediate {name:?} is missing from the owned graph snapshot; preserve complete source metadata before partitioning"
+                        ),
+                    );
+                };
+                internal_values.push(value);
+            }
+            protected_regions.push(AtomicRegion {
+                nodes: region
+                    .nodes
+                    .into_iter()
+                    .map(|index| node_order[index])
+                    .collect(),
+                internal_values,
+                certifiable: region.certifiable,
+            });
+        }
         let lookup_regions: Vec<Vec<_>> =
             crate::ops::lut4::partition_regions(&lookup_views, &supported)
                 .into_iter()
@@ -397,7 +422,7 @@ pub(crate) unsafe fn get_capability(
                 .as_deref(),
             layer_boundary_outputs.len(),
         );
-        let clusters = match layer_partition_span {
+        clusters = match layer_partition_span {
             Some(span) => split_annotated_layer_clusters(
                 &snapshot.ir,
                 clusters,
@@ -406,6 +431,60 @@ pub(crate) unsafe fn get_capability(
             ),
             None => clusters,
         };
+
+        // Region preservation is a final execution invariant, not a best-effort
+        // clustering hint. Layer cuts, convexity fallback or declined consumers
+        // must never leave an expanded expert bank at a device boundary.
+        let positions: HashMap<_, _> = node_order
+            .iter()
+            .enumerate()
+            .map(|(i, &node)| (node, i))
+            .collect();
+        let mut guarded_declines = HashSet::new();
+        loop {
+            let broken = broken_atomic_region_nodes(
+                &snapshot.ir,
+                &clusters,
+                &protected_regions,
+                crate::ops::packed::fusion_enabled(),
+            );
+            let newly_declined: Vec<_> = broken
+                .into_iter()
+                .filter(|node| supported[positions[node]])
+                .collect();
+            if newly_declined.is_empty() {
+                break;
+            }
+            for node in newly_declined {
+                supported[positions[&node]] = false;
+                guarded_declines.insert(node);
+            }
+            clusters = if mixed_vision_quant_graph {
+                build_contiguous_clusters(&node_order, &supported, &float64, &compile_class)
+            } else {
+                build_convex_clusters_with_regions(
+                    &snapshot.ir,
+                    &node_order,
+                    &supported,
+                    &float64,
+                    &compile_class,
+                    &lookup_regions,
+                )
+            };
+            if let Some(span) = layer_partition_span {
+                clusters = split_annotated_layer_clusters(
+                    &snapshot.ir,
+                    clusters,
+                    &layer_boundary_outputs,
+                    span,
+                );
+            }
+        }
+        if !guarded_declines.is_empty() {
+            rejected.push(("packed source region".into(), guarded_declines.len(),
+                "packed GroupedMatMul lost its complete encoded region or fusion is disabled; the complete region remains on the fallback provider, without a decoded device boundary".into(),
+                guarded_declines.iter().take(16).map(|node| snapshot.nodes[node].name.clone()).collect()));
+        }
 
         let add_fuse = ep_api.EpGraphSupportInfo_AddNodesToFuse.unwrap();
         let mut claimed = 0usize;

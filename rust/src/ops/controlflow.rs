@@ -93,7 +93,9 @@ fn read_host_bool(ctx: &mut TranslationContext, r: &TensorRef, op: &str) -> Resu
 /// Every node in a control-flow body must be MLX-translatable (recursively via the registry claim),
 /// and the body must be free of float64 payload computation.
 fn body_claimable(body: &GraphView) -> bool {
-    !body.body_uses_float64_data() && body.all_nodes_claimable()
+    !body.body_uses_float64_data()
+        && body.all_nodes_claimable()
+        && super::packed::body_region_rejection(body).is_none()
 }
 
 /// Name the first body node the registry refuses, for a denial reason that can be acted on.
@@ -103,6 +105,9 @@ fn body_rejection(body: &GraphView) -> String {
                 control-flow body is translated inside the parent's (GPU) plan, so it is left to \
                 ORT CPU"
             .to_string();
+    }
+    if let Some(reason) = super::packed::body_region_rejection(body) {
+        return reason;
     }
     match body.first_unclaimable_node() {
         Some((op_type, name, reason)) => {

@@ -135,6 +135,23 @@ impl TensorRef {
     }
 }
 
+/// Metadata can originate from the ONNX boundary or an existing MLX array.
+/// Keep that representation explicit instead of guessing an inverse dtype map.
+pub(crate) enum TensorDtype {
+    Onnx(ort::ONNXTensorElementDataType),
+    Mlx(mlxsys::mlx_dtype),
+}
+impl TensorDtype {
+    pub(crate) fn matches_onnx(&self, expected: ort::ONNXTensorElementDataType) -> bool {
+        match self {
+            Self::Onnx(actual) => *actual == expected,
+            Self::Mlx(actual) => {
+                crate::registry::is_movable(expected) && *actual == mlx_dtype_from_onnx(expected)
+            }
+        }
+    }
+}
+
 /// A single node output reference.
 #[derive(Clone)]
 pub struct OutRef {
@@ -2062,15 +2079,26 @@ impl<'a> TranslationContext<'a> {
     }
 
     pub fn tensor_shape(&mut self, r: &TensorRef) -> Result<Vec<i64>, MlxError> {
+        self.tensor_metadata(r).map(|(shape, _)| shape)
+    }
+
+    /// Metadata only: never wraps/copies a context payload or evaluates an array.
+    pub(crate) fn tensor_metadata(
+        &mut self,
+        r: &TensorRef,
+    ) -> Result<(Vec<i64>, TensorDtype), MlxError> {
         match r.source {
             Src::CtxInput => {
                 if r.constant
                     && let Some(init) = &r.init
                 {
-                    return Ok(init.shape.clone());
+                    return Ok((init.shape.clone(), TensorDtype::Onnx(init.dtype)));
                 }
                 if let Some(&array) = self.env.get(&r.name) {
-                    return Ok(self.shape_of(array).into_iter().map(i64::from).collect());
+                    return Ok((
+                        self.shape_of(array).into_iter().map(i64::from).collect(),
+                        TensorDtype::Mlx(self.dtype_of(array)),
+                    ));
                 }
                 if self.in_general_trace || self.in_compiled_trace {
                     return Err(format!(
@@ -2079,17 +2107,20 @@ impl<'a> TranslationContext<'a> {
                     ));
                 }
                 let value = read_ctx_input_value(self.ort_api, self.kctx, r.ctx_index)?;
-                let (shape, _) = read_ort_tensor_metadata(unsafe { &*self.ort_api }, value)?;
-                Ok(shape)
+                let (shape, dtype) = read_ort_tensor_metadata(unsafe { &*self.ort_api }, value)?;
+                Ok((shape, TensorDtype::Onnx(dtype)))
             }
             Src::Initializer => r
                 .init
                 .as_ref()
-                .map(|init| init.shape.clone())
+                .map(|init| (init.shape.clone(), TensorDtype::Onnx(init.dtype)))
                 .ok_or_else(|| format!("MLX: initializer {} has no metadata", r.name)),
             Src::Intermediate => {
                 let array = self.resolve(r)?;
-                Ok(self.shape_of(array).into_iter().map(i64::from).collect())
+                Ok((
+                    self.shape_of(array).into_iter().map(i64::from).collect(),
+                    TensorDtype::Mlx(self.dtype_of(array)),
+                ))
             }
             Src::Absent => Err("MLX: absent tensor metadata input".into()),
         }

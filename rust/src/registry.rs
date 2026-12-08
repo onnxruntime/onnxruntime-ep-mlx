@@ -2067,7 +2067,6 @@ mod tests {
             ("", "LSTM", 24),
             ("", "CumSum", 14),
             ("", "CumProd", 26),
-            ("", "ScatterElements", 24),
             ("", "CenterCropPad", 24),
             ("", "GatherND", 13),
             ("", "Slice", 24),
@@ -2109,6 +2108,10 @@ mod tests {
             );
         }
 
+        for version in [16, 24, 29] {
+            assert!(matches!(compile_shape_rule("", "ScatterElements", version),
+                CompileShapeRule::Classified(_)), "ScatterElements ADD requires live-index validation");
+        }
         assert!(matches!(
             compile_shape_rule("", "ScatterND", 24),
             CompileShapeRule::Classified(_)

@@ -21,7 +21,10 @@ mod iq_tables;
 mod qmm;
 
 pub(super) use fusion::execute;
-pub(crate) use fusion::{FusedWeight, partition_regions, recognize};
+pub(crate) use fusion::{
+    FusedWeight, body_region_rejection, fusion_enabled, partition_regions,
+    protected_grouped_regions, recognize,
+};
 
 const UINT8: ort::ONNXTensorElementDataType =
     ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;

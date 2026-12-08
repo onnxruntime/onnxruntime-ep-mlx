@@ -6,10 +6,51 @@ use crate::engine::{MlxError, TensorRef, TranslationContext};
 use crate::mlx::{Array, metal::Kernel};
 use crate::sys::mlx;
 
+pub(crate) const SMALL_GROUP_ROWS: i32 = 4;
+
+enum RoutingValues {
+    ValidatedHost(Vec<i64>),
+    ProvenDevice { rows_per_expert_bound: i32 },
+}
+
 pub(crate) struct Routing {
     pub indices: mlx::mlx_array,
-    pub values: Vec<i64>,
+    values: RoutingValues,
     pub selections: i32,
+}
+
+pub(crate) fn device_decode_geometry(m: i32, slots: i32, n: i32, k_contiguous: bool) -> bool {
+    m > 0
+        && slots > 0
+        && n > 0
+        && k_contiguous
+        && m.checked_mul(slots)
+            .and_then(|routes| routes.checked_mul(n))
+            .and_then(|total| total.checked_mul(32))
+            .is_some()
+}
+
+impl Routing {
+    /// Caller retains local TopK provenance, verifies its live expert extent, and bounds
+    /// expert multiplicity by the product of the TopK input's non-selection dimensions.
+    pub(crate) fn proven_device(
+        indices: mlx::mlx_array,
+        selections: i32,
+        rows_per_expert_bound: i32,
+    ) -> Self {
+        Self {
+            indices,
+            selections,
+            values: RoutingValues::ProvenDevice {
+                rows_per_expert_bound,
+            },
+        }
+    }
+
+    fn device_proven(&self) -> bool {
+        matches!(self.values, RoutingValues::ProvenDevice { rows_per_expert_bound }
+            if (1..=SMALL_GROUP_ROWS).contains(&rows_per_expert_bound))
+    }
 }
 
 pub(crate) fn read_routing(
@@ -44,7 +85,7 @@ pub(crate) fn read_routing(
     }
     Ok(Routing {
         indices: ctx.contiguous(indices)?,
-        values,
+        values: RoutingValues::ValidatedHost(values),
         selections: shape[1],
     })
 }
@@ -57,15 +98,18 @@ struct Batches {
     maximum: i32,
 }
 
-fn batches(ctx: &mut TranslationContext, routing: &Routing) -> Batches {
+fn batches(ctx: &mut TranslationContext, routing: &Routing) -> Option<Batches> {
+    let RoutingValues::ValidatedHost(values) = &routing.values else {
+        return None;
+    };
     let mut groups = BTreeMap::<i32, Vec<i32>>::new();
-    for (route, &expert) in routing.values.iter().enumerate() {
+    for (route, &expert) in values.iter().enumerate() {
         groups.entry(expert as i32).or_default().push(route as i32);
     }
     let count = groups.len() as i32;
     let maximum = groups.values().map(Vec::len).max().unwrap_or(0) as i32;
     let mut experts = Vec::with_capacity(groups.len());
-    let mut routes = Vec::with_capacity(routing.values.len());
+    let mut routes = Vec::with_capacity(values.len());
     let mut starts = vec![0];
     for (expert, entries) in groups {
         experts.push(expert);
@@ -79,18 +123,31 @@ fn batches(ctx: &mut TranslationContext, routing: &Routing) -> Batches {
             mlx::mlx_dtype__MLX_INT32,
         ))
     };
-    Batches {
+    Some(Batches {
         routes: array(&routes),
         experts: array(&experts),
         starts: array(&starts),
         count,
         maximum,
-    }
+    })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KernelKind {
     Matvec,
     Tiled,
+}
+
+// Production path marks are deliberately disabled without tracing. Tests observe the actual
+// successful dispatch choice directly, without changing tracing or process-global environment.
+#[cfg(test)]
+thread_local! {
+    static TEST_KERNEL_KIND: std::cell::Cell<Option<KernelKind>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_kernel_kind() -> Option<KernelKind> {
+    TEST_KERNEL_KIND.with(std::cell::Cell::take)
 }
 
 pub(crate) struct Matmul<'a> {
@@ -134,7 +191,10 @@ impl Matmul<'_> {
             ("GROUPED", i32::from(self.routing.is_some())),
             ("K_CONTIGUOUS", i32::from(self.k_contiguous)),
         ];
-        let vector = self.k_contiguous && routes <= 4 && total.checked_mul(32).is_some();
+        let device_decode = self.routing.is_some_and(|r| r.device_proven());
+        let vector = self.k_contiguous
+            && (routes <= SMALL_GROUP_ROWS || device_decode)
+            && total.checked_mul(32).is_some();
         let (grid, group, name, source, kind) = if vector {
             let indices = self
                 .routing
@@ -150,7 +210,10 @@ impl Matmul<'_> {
             )
         } else {
             let batches = if let Some(routing) = self.routing {
-                batches(ctx, routing)
+                let Some(batches) = batches(ctx, routing) else {
+                    return Ok(None);
+                };
+                batches
             } else {
                 let zero = ctx.scalar_i32(0);
                 Batches {
@@ -197,6 +260,8 @@ impl Matmul<'_> {
             group,
         }
         .run(ctx, &inputs)?;
+        #[cfg(test)]
+        TEST_KERNEL_KIND.with(|observed| observed.set(Some(kind)));
         Ok(Some((y, kind)))
     }
 }
