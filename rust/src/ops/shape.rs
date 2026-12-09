@@ -456,10 +456,17 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
             mlx::mlx_dtype__MLX_FLOAT32
                 | mlx::mlx_dtype__MLX_FLOAT16
                 | mlx::mlx_dtype__MLX_BFLOAT16
+                | mlx::mlx_dtype__MLX_INT8
+                | mlx::mlx_dtype__MLX_UINT8
+                | mlx::mlx_dtype__MLX_INT16
+                | mlx::mlx_dtype__MLX_UINT16
+                | mlx::mlx_dtype__MLX_INT32
+                | mlx::mlx_dtype__MLX_UINT32
                 | mlx::mlx_dtype__MLX_INT64
+                | mlx::mlx_dtype__MLX_UINT64
         )
     {
-        return Err("ScatterElements add requires FLOAT/FLOAT16/BFLOAT16 or INT64 data; select a supported type or another execution provider".into());
+        return Err("ScatterElements add requires FLOAT/FLOAT16/BFLOAT16 or integer data; select a supported type or another execution provider".into());
     }
     if reduction == "add" || reduction == "mean" {
         // Validate original INT64 values before normalize_indices narrows to
@@ -513,6 +520,19 @@ fn scatter_elements_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     let result = if reduction == "add" {
         if dtype == mlx::mlx_dtype__MLX_INT64 {
             scatter_i64_add(ctx, source, idx, updates, axis)?
+        } else if matches!(
+            dtype,
+            mlx::mlx_dtype__MLX_INT8
+                | mlx::mlx_dtype__MLX_UINT8
+                | mlx::mlx_dtype__MLX_INT16
+                | mlx::mlx_dtype__MLX_UINT16
+                | mlx::mlx_dtype__MLX_UINT32
+                | mlx::mlx_dtype__MLX_UINT64
+        ) {
+            let cpu = crate::mlx::Stream::new_default_cpu();
+            ctx.emit(|res, _| unsafe {
+                mlx::mlx_scatter_add_axis(res, source, idx, updates, axis, cpu.as_raw())
+            })?
         } else {
             ctx.emit(|res, stream| unsafe {
                 mlx::mlx_scatter_add_axis(res, source, idx, updates, axis, stream)
@@ -2514,11 +2534,10 @@ fn scatter_elements_claim(node: &NodeView) -> ClaimResult {
     };
     require!(
         is_mlx_float(data.dtype)
-            || reduction == "add"
-                && data.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+            || reduction == "add" && is_mlx_numeric(data.dtype)
             || reduction == "mean"
                 && (is_mlx_numeric(data.dtype) || crate::registry::is_float64(data.dtype)),
-        "ScatterElements data dtype {} unsupported: replacement supports fp32/fp16/bf16; add also supports exact INT64 within its update-axis limit; mean supports real numeric types",
+        "ScatterElements data dtype {} unsupported: replacement supports fp32/fp16/bf16; add supports MLX numeric types; mean supports real numeric types",
         crate::registry::ort_dtype_name(data.dtype)
     );
     require!(

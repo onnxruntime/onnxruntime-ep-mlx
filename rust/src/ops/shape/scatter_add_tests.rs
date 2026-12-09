@@ -109,6 +109,36 @@ fn scatter_add_i64_exact_partial_negative_and_limit() {
 }
 
 #[test]
+fn scatter_add_u64_preserves_full_width_on_gpu_session() {
+    let stream = Stream::new_default_gpu();
+    let mut plan = Plan::new(vec![]);
+    let mut ctx = TranslationContext::new(
+        &mut plan,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        stream.as_raw(),
+        &crate::resources::OperationResources::UNMANAGED,
+    );
+    for (name, values) in [("x", [1u64 << 63, 2]), ("updates", [7u64, 11])] {
+        let value = ctx.keep(Array::from_data(
+            values.as_ptr().cast(),
+            &[2],
+            mlx::mlx_dtype__MLX_UINT64,
+        ));
+        ctx.bind(&output(name), value);
+    }
+    bind_indices(&mut ctx, &[2], &[0, -2], false);
+    let mut scatter = node("ScatterElements", &["x", "indices", "updates"], 16);
+    scatter.strings.insert("reduction".into(), "add".into());
+    crate::registry::translate(&mut ctx, &scatter).unwrap();
+    let value = ctx.resolve(&reference("y")).unwrap();
+    assert_eq!(ctx.dtype_of(value), mlx::mlx_dtype__MLX_UINT64);
+    let value = ctx.contiguous_eval(value).unwrap();
+    let actual = unsafe { std::slice::from_raw_parts(ctx.host_ptr(value).cast::<u64>(), 2) };
+    assert_eq!(actual, [(1u64 << 63) + 18, 2]);
+}
+
+#[test]
 fn scatter_add_full_width_validation_retry_empty_and_guard() {
     let stream = Stream::new_default_gpu();
     let mut plan = Plan::new(vec![]);
