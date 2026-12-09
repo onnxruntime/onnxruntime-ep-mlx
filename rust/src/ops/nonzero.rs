@@ -204,6 +204,7 @@ mod tests {
             &[attention, node.clone()]
         ));
         node.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "body".into(),
             input_names: vec![],
             output_names: vec![],

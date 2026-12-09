@@ -1381,10 +1381,7 @@ pub(crate) fn validate_preflight(
         .filter(|n| crate::ops::quant::needs_matmul_integer_validation(n))
         .cloned()
         .collect();
-    if !nodes.is_empty() && !crate::ops::quant::validate_compiled_matmul_integer(ctx, &nodes)? {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(nodes.is_empty() || crate::ops::quant::validate_compiled_matmul_integer(ctx, &nodes)?)
 }
 
 /// The compiled fast path for the given `slot`. Returns:

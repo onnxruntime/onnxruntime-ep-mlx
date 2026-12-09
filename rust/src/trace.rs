@@ -550,25 +550,22 @@ impl MlxTracer {
         cache: &str,
         decline: Option<&str>,
     ) {
-        if !self.is_enabled() {
-            return;
-        }
-        self.ctx.instant(
-            if decline.is_some() {
-                "mlx.region[eager]"
-            } else {
-                "mlx.region[general]"
-            },
-            "ep.region",
-            Some(
-                Args::new()
-                    .with("partition_id", format!("{partition:x}"))
-                    .with("region_id", region as u64)
-                    .with("nodes", nodes as u64)
-                    .with("cache", cache)
-                    .with("decline", decline.unwrap_or("")),
-            ),
-        );
+        region_event(&self.ctx, partition, region, nodes, cache, decline, || None);
+    }
+
+    /// Load cold schema statistics only after the existing NoTrace gate.
+    #[inline]
+    pub(crate) fn record_region_success(
+        &self,
+        partition: usize,
+        region: usize,
+        nodes: usize,
+        cache: &str,
+        packed_nodes: impl FnOnce() -> usize,
+    ) {
+        region_event(&self.ctx, partition, region, nodes, cache, None, || {
+            Some(packed_nodes())
+        });
     }
 
     /// **Execution-path view** — record which path a Compute call fired (decode / prefill /
@@ -1970,9 +1967,65 @@ fn immutable_import_event(
     );
 }
 
+#[inline]
+fn region_event(
+    ctx: &TraceContext,
+    partition: usize,
+    region: usize,
+    nodes: usize,
+    cache: &str,
+    decline: Option<&str>,
+    packed_nodes: impl FnOnce() -> Option<usize>,
+) {
+    if !ctx.is_enabled() {
+        return;
+    }
+    let mut args = Args::new()
+        .with("partition_id", format!("{partition:x}"))
+        .with("region_id", region as u64)
+        .with("nodes", nodes as u64)
+        .with("cache", cache)
+        .with("decline", decline.unwrap_or(""));
+    if let Some(count) = packed_nodes() {
+        args = args.with("packed_nodes", count as u64);
+    }
+    ctx.instant(
+        if decline.is_some() {
+            "mlx.region[eager]"
+        } else {
+            "mlx.region[general]"
+        },
+        "ep.region",
+        Some(args),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CacheState, ComputePath, Summary};
+
+    #[test]
+    fn regional_success_trace_reports_packed_members_without_notrace_work() {
+        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
+        super::region_event(&ctx, 7, 2, 9, "HIT", None, || Some(3));
+        super::region_event(&ctx, 7, 3, 4, "MISS", None, || Some(0));
+        let snapshot = events.events();
+        assert_eq!(snapshot[0].name, "mlx.region[general]");
+        assert_eq!(snapshot[0].cat, "ep.region");
+        assert_eq!(
+            snapshot[0].args.as_ref().unwrap()["packed_nodes"].as_u64(),
+            Some(3)
+        );
+        assert_eq!(snapshot[0].args.as_ref().unwrap()["cache"], "HIT");
+        assert_eq!(
+            snapshot[1].args.as_ref().unwrap()["packed_nodes"].as_u64(),
+            Some(0)
+        );
+        let disabled = onnx_runtime_tracer::TraceContext::noop();
+        super::region_event(&disabled, 7, 2, 9, "HIT", None, || {
+            panic!("NoTrace must not evaluate schema statistics")
+        });
+    }
 
     #[test]
     fn immutable_import_event_preserves_exact_source_key_and_layout() {

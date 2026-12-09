@@ -935,6 +935,7 @@ mod tests {
         for op in ["If", "Loop", "Scan"] {
             parent.op_type = op.into();
             parent.subgraphs = vec![SubgraphDesc {
+                local_initializer_names: Vec::new(),
                 attr_name: "body".into(),
                 input_names: vec![],
                 output_names: vec![],
@@ -1242,6 +1243,7 @@ mod tests {
         parent.op_type = "If".into();
         parent.compile_shape_safety = CompileShapeSafety::Shapeless;
         parent.subgraphs.push(SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "then_branch".into(),
             input_names: vec![],
             output_names: vec![],

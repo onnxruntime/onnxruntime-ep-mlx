@@ -214,6 +214,9 @@ impl ConstTensor {
 /// fall-through to the enclosing scope (implicit inputs). Faithful port of the C++ `SubgraphDesc`.
 #[derive(Clone)]
 pub struct SubgraphDesc {
+    /// Local declarations, including unused/direct-return initializers. These
+    /// shadow enclosing names independently of which node operands mention them.
+    pub local_initializer_names: Vec<String>,
     pub attr_name: String,
     pub input_names: Vec<String>,
     pub output_names: Vec<String>,
@@ -249,6 +252,52 @@ pub struct NodeDesc {
 }
 
 impl NodeDesc {
+    /// Values actually consumed at runtime, including private fusion metadata.
+    /// Certified grouped packed kernels cannot fall back to decoded weights.
+    /// Other products retain ordinary inputs because their dense fallback is legal.
+    pub(crate) fn visit_runtime_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
+        for (index, input) in self.inputs.iter().enumerate() {
+            if self.packed_weight.is_some() && self.op_type == "GroupedMatMul" && index == 1 {
+                continue;
+            }
+            if input.source != Src::Absent {
+                visit(input);
+            }
+        }
+        if let Some(pattern) = &self.packed_weight {
+            pattern.visit_dependencies(visit);
+        }
+        if let Some(pattern) = &self.qdq {
+            pattern.visit_dependencies(visit);
+        }
+        if let Some(pattern) = &self.lut4 {
+            pattern.visit_dependencies(visit);
+        }
+    }
+
+    /// The mutable counterpart is used only while constructing an independent
+    /// capture template: every external physical ref is parameterized together.
+    pub(crate) fn visit_runtime_dependencies_mut(&mut self, visit: &mut dyn FnMut(&mut TensorRef)) {
+        let strict_packed = self.packed_weight.is_some() && self.op_type == "GroupedMatMul";
+        for (index, input) in self.inputs.iter_mut().enumerate() {
+            if strict_packed && index == 1 {
+                continue;
+            }
+            if input.source != Src::Absent {
+                visit(input);
+            }
+        }
+        if let Some(pattern) = &mut self.packed_weight {
+            pattern.visit_dependencies_mut(visit);
+        }
+        if let Some(pattern) = &mut self.qdq {
+            pattern.visit_dependencies_mut(visit);
+        }
+        if let Some(pattern) = &mut self.lut4 {
+            pattern.visit_dependencies_mut(visit);
+        }
+    }
+
     pub fn new(
         op_type: String,
         domain: String,
@@ -955,6 +1004,13 @@ pub struct HostBytes {
     pub dtype: ort::ONNXTensorElementDataType,
 }
 
+/// A trace can legitimately require eager Host data for one concrete shape.
+/// This is separate from native compilation/device failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureDeferral {
+    HostData,
+}
+
 /// Per-Compute execution context: builds the MLX graph for one forward pass, evals once, copies out.
 /// Handlers receive `&mut TranslationContext` and use Resolve/Bind + the MLX op helpers.
 pub struct TranslationContext<'a> {
@@ -1018,6 +1074,7 @@ pub struct TranslationContext<'a> {
     /// (`contiguous_eval` — the host-computed Det/NonZero/Unique ops) is illegal and must fail the
     /// trace cleanly so the caller falls back to the eager translator instead of eval-ing a tracer.
     in_general_trace: bool,
+    capture_deferral: Option<CaptureDeferral>,
     /// Shared-buffer KV `present` outputs discovered during a COMPILED trace (`rope_dynamic`), as
     /// `(present_output_name, past_input_ctx_index)`. Collected here (not written straight to a plan
     /// slot) so the unified core can hand them to whichever `CompiledSubgraph` slot it is tracing.
@@ -1071,6 +1128,7 @@ impl<'a> TranslationContext<'a> {
             patched_alias_outputs: HashSet::new(),
             borrowed_runtime_inputs: false,
             in_general_trace: false,
+            capture_deferral: None,
             compiled_kv_present: Vec::new(),
             compiled_workspace_guards: Vec::new(),
             shape_keyed_compile: false,
@@ -2759,6 +2817,7 @@ impl<'a> TranslationContext<'a> {
     /// stays alive for the rest of the run.
     pub fn contiguous_eval(&mut self, a: mlxsys::mlx_array) -> Result<mlxsys::mlx_array, MlxError> {
         if self.in_general_trace {
+            self.capture_deferral = Some(CaptureDeferral::HostData);
             // A host-computed op (Det/NonZero/Unique) needs the input's DATA, but in a general
             // compiled trace the inputs are shapeless tracer placeholders with no data. Fail the
             // trace so `try_compiled_general` falls back to the eager translator (which evals real
@@ -2801,6 +2860,7 @@ impl<'a> TranslationContext<'a> {
             return self.read_ints(r);
         }
         if self.in_general_trace && !r.shape_const {
+            self.capture_deferral = Some(CaptureDeferral::HostData);
             return Err(
                 "MLX: data-dependent runtime shape cannot be read in a general trace".to_string(),
             );
@@ -3051,6 +3111,10 @@ impl<'a> TranslationContext<'a> {
     }
 
     /// Mark this context as a GENERAL compiled-subgraph trace (see [`Self::in_general_trace`]).
+    pub(crate) fn capture_deferral(&self) -> Option<CaptureDeferral> {
+        self.capture_deferral
+    }
+
     pub(crate) fn set_general_trace(&mut self) {
         self.in_general_trace = true;
     }
@@ -3828,6 +3892,7 @@ mod tests {
         let mut plan = Plan::new(vec![]);
         let mut ctx = empty_context(&mut plan);
         let mut body = SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "body".into(),
             input_names: vec![],
             output_names: vec![],
@@ -4037,6 +4102,7 @@ mod frozen_view_tests {
             otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
         });
         let body = SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "body".into(),
             input_names: vec!["weight".into()],
             output_names: vec!["rounded".into()],

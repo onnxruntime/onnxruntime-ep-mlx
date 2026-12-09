@@ -124,6 +124,7 @@ fn main() {
         .header("wrapper_mlx.h")
         .clang_arg(format!("-I{mlxc}/include"))
         .allowlist_function("mlx_.*")
+        .allowlist_function("_mlx_array_is_available")
         .allowlist_type("mlx_.*")
         .allowlist_var("MLX_.*")
         .wrap_unsafe_ops(true)

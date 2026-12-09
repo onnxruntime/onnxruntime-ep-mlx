@@ -405,6 +405,7 @@ mod tests {
             let mut parent = node.clone();
             parent.compile_shape_safety = CompileShapeSafety::Shapeless;
             parent.subgraphs.push(crate::engine::SubgraphDesc {
+                local_initializer_names: Vec::new(),
                 attr_name: "body".into(),
                 input_names: vec![],
                 output_names: vec![],

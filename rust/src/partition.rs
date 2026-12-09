@@ -338,7 +338,7 @@ pub(crate) fn infer_layer_boundary_values(
     infer_boundary_indices(&op_types, &successors, &predecessors, &anchors)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|index| graph.node(order[index]).outputs.first().copied())
+        .filter_map(|index| graph.node(order[index]).outputs.first().copied().flatten())
         .collect()
 }
 
@@ -358,6 +358,7 @@ pub(crate) fn split_annotated_layer_clusters(
                 .node(node)
                 .outputs
                 .iter()
+                .flatten()
                 .any(|output| layer_boundary_outputs.contains(output));
             if layer_end {
                 layers_in_part += 1;
@@ -1445,7 +1446,7 @@ mod atomic_region_tests {
         let mut region = region(&nodes, &values[..2]);
         region.certifiable = false;
         assert_eq!(
-            broken_atomic_region_nodes(&graph, &[nodes.clone()], &[region], true),
+            broken_atomic_region_nodes(&graph, std::slice::from_ref(&nodes), &[region], true),
             nodes.into_iter().collect::<HashSet<_>>()
         );
     }

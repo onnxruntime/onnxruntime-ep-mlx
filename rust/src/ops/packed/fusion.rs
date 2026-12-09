@@ -24,74 +24,333 @@ pub(crate) struct FusedWeight {
     device_routes: Option<DeviceRouteProof>,
 }
 
-/// In-range provenance, not a cached observation of routing values. The TopK is in this
-/// compiled scope; only integer value-preserving views may connect its index output.
+/// Sealed permission to construct lazy decode/view arrays inside a GPU region.
+/// It never authorizes a decoded value as a region output.
+#[derive(Clone, Copy)]
+pub(crate) struct GpuLazyRegion(());
+
+struct LazyPackedChain {
+    producers: Vec<usize>,
+    consumer: usize,
+    expanded: Vec<String>,
+}
+
+/// Exclusive, scope-local producer chains proven to take the GPU-lazy decoder.
+/// A shared/external/lexically captured value retains the old eager barrier.
+pub(crate) struct LazyPackedProducers {
+    chains: Vec<LazyPackedChain>,
+}
+impl LazyPackedProducers {
+    pub(crate) fn certify(nodes: &[NodeDesc]) -> Self {
+        let producers: HashMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .flat_map(|(i, node)| node.outputs.iter().map(move |out| (out.name.as_str(), i)))
+            .collect();
+        let mut uses: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+        for (i, node) in nodes.iter().enumerate() {
+            for (slot, input) in node
+                .inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, input)| input.source != Src::Absent)
+            {
+                uses.entry(&input.name).or_default().push((i, slot));
+            }
+        }
+        let mut chains = Vec::new();
+        for (consumer, node) in nodes.iter().enumerate() {
+            let Some(pattern) = &node.packed_weight else {
+                continue;
+            };
+            if !pattern.supports_regional_capture(node) {
+                continue;
+            }
+            let (root, mut value) = pattern.deferred_weight(node);
+            let mut next = (consumer, 1);
+            let mut path = Vec::new();
+            let mut expanded = Vec::new();
+            for _ in 0..=nodes.len() {
+                let Some(&index) = producers.get(value) else {
+                    break;
+                };
+                let producer = &nodes[index];
+                if !producer.domain.is_empty()
+                    || !producer.subgraphs.is_empty()
+                    || !producer.tensors.is_empty()
+                    || producer.outputs.len() != 1
+                    || producer.outputs[0].external
+                    || uses.get(value).is_none_or(|uses| uses.as_slice() != [next])
+                    || nested_desc_captures_name(nodes, value)
+                {
+                    break;
+                }
+                path.push(index);
+                expanded.push(value.to_string());
+                if value == root {
+                    if gpu_lazy_decode(producer) {
+                        chains.push(LazyPackedChain {
+                            producers: path,
+                            consumer,
+                            expanded,
+                        });
+                    }
+                    break;
+                }
+                // Only actual Transpose views are certified here. Reshape has a
+                // separate shape operand and deliberately keeps its old barrier.
+                if producer.op_type != "Transpose" || producer.inputs.len() != 1 {
+                    break;
+                }
+                next = (index, 0);
+                value = &producer.inputs[0].name;
+            }
+        }
+        Self { chains }
+    }
+    pub(crate) fn mask(&self, len: usize) -> Vec<bool> {
+        let mut mask = vec![false; len];
+        for chain in &self.chains {
+            for &index in &chain.producers {
+                mask[index] = true;
+            }
+        }
+        mask
+    }
+    pub(crate) fn retain_same_span(&mut self, spans: &[Option<usize>]) -> bool {
+        let before = self.chains.len();
+        self.chains.retain(|chain| {
+            spans[chain.consumer].is_some()
+                && chain
+                    .producers
+                    .iter()
+                    .all(|&index| spans[index] == spans[chain.consumer])
+        });
+        self.chains.len() != before
+    }
+    pub(crate) fn requirement(&self, range: std::ops::Range<usize>) -> Option<GpuLazyRegion> {
+        self.chains
+            .iter()
+            .any(|chain| chain.producers.iter().any(|index| range.contains(index)))
+            .then_some(GpuLazyRegion(()))
+    }
+    pub(crate) fn allows_outputs(&self, range: std::ops::Range<usize>, outputs: &[String]) -> bool {
+        !self.chains.iter().any(|chain| {
+            chain.producers.iter().any(|index| range.contains(index))
+                && chain.expanded.iter().any(|name| outputs.contains(name))
+        })
+    }
+}
+
+fn gpu_lazy_decode(node: &NodeDesc) -> bool {
+    if node.op_type != "DequantizePacked"
+        || node.since_version != 29
+        || node.inputs.len() != 1
+        || node.outputs.len() != 1
+        || !matches!(node.outputs[0].otype, FLOAT | FLOAT16 | BFLOAT16)
+    {
+        return false;
+    }
+    let Some(format) = node
+        .strings
+        .get("format")
+        .and_then(|format| PackedFormat::parse(format).ok())
+    else {
+        return false;
+    };
+    if format.gpu_id().is_none() {
+        return false;
+    }
+    let Some(shape) = node.int_arrays.get("shape") else {
+        return false;
+    };
+    if shape.is_empty()
+        || shape
+            .iter()
+            .any(|&dim| !(0..=i64::from(i32::MAX)).contains(&dim))
+        || shape.last().unwrap() % format.geometry().0 as i64 != 0
+    {
+        return false;
+    }
+    let Ok(count) = super::element_count(shape, "GPU-lazy DequantizePacked") else {
+        return false;
+    };
+    if count == 0 {
+        return true;
+    }
+    let width = count.min(65536);
+    // Same geometry as gpu::dequantize: this proves it cannot return None and
+    // fall through to a Host decoder. Actual payload dtype/size still validate.
+    i32::try_from(count.div_ceil(width)).is_ok()
+}
+
+/// Cold metadata adapter. Matching and live range arithmetic belong to shared IR.
+struct RoutingGraph {
+    graph: onnx_runtime_ir::Graph,
+    values: HashMap<String, onnx_runtime_ir::ValueId>,
+    references: HashMap<onnx_runtime_ir::ValueId, TensorRef>,
+    region: std::collections::HashSet<onnx_runtime_ir::NodeId>,
+}
+impl RoutingGraph {
+    fn new(producers: &HashMap<&str, &NodeDesc>) -> Self {
+        use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef};
+        let mut seen = std::collections::HashSet::new();
+        let mut nodes: Vec<_> = producers
+            .values()
+            .copied()
+            .filter(|node| seen.insert(*node as *const NodeDesc as usize))
+            .collect();
+        nodes.sort_by(|a, b| {
+            let a = a
+                .outputs
+                .iter()
+                .find(|out| !out.name.is_empty())
+                .map_or("", |out| out.name.as_str());
+            let b = b
+                .outputs
+                .iter()
+                .find(|out| !out.name.is_empty())
+                .map_or("", |out| out.name.as_str());
+            a.cmp(b)
+        });
+        let mut result = Self {
+            graph: Graph::new(),
+            values: HashMap::new(),
+            references: HashMap::new(),
+            region: std::collections::HashSet::new(),
+        };
+        for node in &nodes {
+            for output in node.outputs.iter().filter(|out| !out.name.is_empty()) {
+                let id = result.graph.create_named_value(
+                    &output.name,
+                    DataType::from_onnx(output.otype as i32).unwrap_or(DataType::Undefined),
+                    vec![],
+                );
+                result.graph.mark_value_shape_unknown(id);
+                result.values.insert(output.name.clone(), id);
+            }
+        }
+        for node in &nodes {
+            for input in node
+                .inputs
+                .iter()
+                .filter(|value| value.source != Src::Absent)
+            {
+                let id = if let Some(&id) = result.values.get(&input.name) {
+                    id
+                } else {
+                    let id =
+                        result
+                            .graph
+                            .create_named_value(&input.name, DataType::Undefined, vec![]);
+                    result.graph.mark_value_shape_unknown(id);
+                    result.values.insert(input.name.clone(), id);
+                    id
+                };
+                result.references.entry(id).or_insert_with(|| input.clone());
+                if input.is_constant_initializer() {
+                    if let Some(init) = &input.init
+                        && init.dtype == INT64
+                        && init.count == 1
+                        && !init.data.is_null()
+                        && init.shape.iter().all(|&dim| dim == 1)
+                    {
+                        // SAFETY: InitData's captured count/dtype bound one live i64;
+                        // the plan owns its bytes or a certified fixed context binding.
+                        let value = unsafe { std::ptr::read_unaligned(init.data.cast::<i64>()) };
+                        result.graph.value_mut(id).set_tensor_facts(
+                            DataType::Int64,
+                            onnx_runtime_ir::static_shape(init.shape.iter().map(|&d| d as usize)),
+                        );
+                        result.graph.set_initializer(
+                            id,
+                            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                                DataType::Int64,
+                                init.shape.iter().map(|&d| d as usize).collect(),
+                                value.to_le_bytes().to_vec(),
+                            ))),
+                        );
+                    }
+                } else if input.source != Src::Intermediate {
+                    // A boundary value never borrows an enclosing producer's proof.
+                    result.graph.add_input(id);
+                }
+            }
+        }
+        for source in nodes {
+            let mut node = Node::new_with_output_slots(
+                NodeId(0),
+                &source.op_type,
+                source
+                    .inputs
+                    .iter()
+                    .map(|v| result.values.get(&v.name).copied())
+                    .collect(),
+                source
+                    .outputs
+                    .iter()
+                    .map(|v| result.values.get(&v.name).copied())
+                    .collect(),
+            );
+            node.domain = source.domain.clone();
+            node.version = Some(i64::from(source.since_version));
+            for (name, &value) in &source.ints {
+                node.attributes.insert(name.clone(), Attribute::Int(value));
+            }
+            // Unknown attribute forms must not look absent to a semantic matcher.
+            for name in source
+                .floats
+                .keys()
+                .chain(source.int_arrays.keys())
+                .chain(source.float_arrays.keys())
+                .chain(source.strings.keys())
+                .chain(source.string_arrays.keys())
+                .chain(source.tensors.keys())
+            {
+                node.attributes
+                    .entry(name.clone())
+                    .or_insert(Attribute::String("non-integer attribute".into()));
+            }
+            let id = result.graph.insert_node(node);
+            if source.subgraphs.is_empty() {
+                result.region.insert(id);
+            }
+        }
+        result
+    }
+}
+
 #[derive(Clone)]
 struct DeviceRouteProof {
     scores: TensorRef,
-    axis: i64,
+    proof: onnx_runtime_ir::index_provenance::TopKIndexProof,
 }
-
 impl DeviceRouteProof {
-    /// TopK selects distinct source positions in each axis slice, even when values tie.
-    /// A value-preserving view cannot increase total occurrences of any expert. Therefore
-    /// the product of non-axis dimensions bounds routes per expert after flattening too.
     fn decode_rows(&self, shape: &[i32], experts: i32) -> Option<i32> {
-        let rank = i64::try_from(shape.len()).ok()?;
-        let axis = if self.axis < 0 {
-            self.axis.checked_add(rank)?
-        } else {
-            self.axis
-        };
-        let axis = usize::try_from(axis).ok()?;
-        if experts <= 0 || shape.get(axis).copied()? != experts {
-            return None;
-        }
-        let rows = shape
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != axis)
-            .try_fold(1i32, |rows, (_, &dim)| {
-                (dim > 0)
-                    .then_some(dim)
-                    .and_then(|dim| rows.checked_mul(dim))
-            })?;
+        let rows = self
+            .proof
+            .rows_per_index(shape, usize::try_from(experts).ok()?)
+            .ok()?
+            .get();
+        let rows = i32::try_from(rows).ok()?;
         (1..=fused::SMALL_GROUP_ROWS)
             .contains(&rows)
             .then_some(rows)
     }
 }
-
-fn device_route_proof<'a>(
-    mut value: &'a TensorRef,
-    producers: &HashMap<&str, &'a NodeDesc>,
-    remaining: usize,
-) -> Option<DeviceRouteProof> {
-    for _ in 0..remaining {
-        if value.source != Src::Intermediate {
-            return None;
-        }
-        let node = *producers.get(value.name.as_str())?;
-        if !node.domain.is_empty() {
-            return None;
-        }
-        if node.op_type == "TopK" && node.outputs.get(1)?.name == value.name {
-            return Some(DeviceRouteProof {
-                scores: node.inputs.first()?.clone(),
-                axis: *node.ints.get("axis").unwrap_or(&-1),
-            });
-        }
-        if node.outputs.len() != 1
-            || !matches!(
-                node.op_type.as_str(),
-                "Identity" | "Reshape" | "Squeeze" | "Unsqueeze" | "Transpose"
-            )
-        {
-            return None;
-        }
-        value = node.inputs.first()?;
+fn device_route_proof(input: &TensorRef, routing: &RoutingGraph) -> Option<DeviceRouteProof> {
+    if input.source != Src::Intermediate {
+        return None;
     }
-    None
+    let proof = onnx_runtime_ir::index_provenance::TopKIndexProof::recognize(
+        &routing.graph,
+        *routing.values.get(&input.name)?,
+        &routing.region,
+    )
+    .map_err(|reason| log::debug!("packed index provenance '{}': {reason}", input.name))
+    .ok()?;
+    let scores = routing.references.get(&proof.scores())?.clone();
+    Some(DeviceRouteProof { scores, proof })
 }
 
 fn strides(shape: &[i32]) -> Option<Vec<usize>> {
@@ -254,6 +513,7 @@ fn trace_weight(
 fn recognize_consumer(
     node: &NodeDesc,
     producers: &HashMap<&str, &NodeDesc>,
+    routing: &RoutingGraph,
 ) -> Option<FusedWeight> {
     if !node.domain.is_empty()
         || !matches!(
@@ -273,8 +533,7 @@ fn recognize_consumer(
         node.op_type == "GroupedMatMul",
     )?;
     if node.op_type == "GroupedMatMul" {
-        weight.device_routes =
-            device_route_proof(node.inputs.get(2)?, producers, producers.len() + 1);
+        weight.device_routes = device_route_proof(node.inputs.get(2)?, routing);
     }
     let shape_matches = if node.op_type == "Conv" {
         let shape = weight
@@ -652,10 +911,11 @@ fn recognize_in_scope(
                     .map(move |out| (out.name.as_str(), node))
             })
             .collect();
+        let routing = RoutingGraph::new(&producers);
         (
             nodes
                 .iter()
-                .map(|node| recognize_consumer(node, &producers))
+                .map(|node| recognize_consumer(node, &producers, &routing))
                 .collect::<Vec<_>>(),
             nodes
                 .iter()
@@ -690,6 +950,38 @@ fn recognize_in_scope(
 }
 
 impl FusedWeight {
+    /// These lowerings can emit a pure array graph under exact shape-keyed
+    /// capture. Grouped kernels retain the typed TopK proof and reject a live
+    /// geometry needing host route validation before publishing any result.
+    pub(crate) fn supports_regional_capture(&self, node: &NodeDesc) -> bool {
+        match node.op_type.as_str() {
+            "GroupedMatMul" => self.device_routes.is_some(),
+            "MatMul" | "Gemm" => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn visit_dependencies_mut(&mut self, visit: &mut dyn FnMut(&mut TensorRef)) {
+        self.decode.visit_runtime_dependencies_mut(visit);
+        if let Some(proof) = &mut self.device_routes {
+            visit(&mut proof.scores);
+        }
+    }
+
+    pub(crate) fn visit_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
+        self.decode.visit_runtime_dependencies(visit);
+        if let Some(proof) = &self.device_routes {
+            visit(&proof.scores);
+        }
+    }
+
+    /// The recognized decode root and original logical weight are lazy barriers,
+    /// not capture outputs. Their views must never force a whole bank expansion.
+    pub(crate) fn deferred_weight<'a>(&'a self, node: &'a NodeDesc) -> (&'a str, &'a str) {
+        let index = usize::from(node.op_type != "Gather");
+        (&self.decode.outputs[0].name, &node.inputs[index].name)
+    }
+
     pub(crate) fn shape(&self) -> &[i32] {
         &self.shape
     }
@@ -1231,50 +1523,148 @@ mod certification_tests {
             ("Unsqueeze", "s", "u"),
             ("Transpose", "u", "t"),
         ] {
-            nodes.push(node(op, &[input], output));
+            let mut view = node(op, &[input], output);
+            view.outputs[0].otype = INT64;
+            if op == "Reshape" {
+                view.inputs.push(reference("view_shape"));
+            }
+            nodes.push(view);
         }
         let producers = nodes
             .iter()
             .flat_map(|n| n.outputs.iter().map(move |o| (o.name.as_str(), n)))
             .collect();
-        let proof = device_route_proof(&reference("t"), &producers, nodes.len() + 1).unwrap();
+        let proof = device_route_proof(&reference("t"), &RoutingGraph::new(&producers)).unwrap();
         assert_eq!(proof.scores.name, "scores");
         assert_eq!(proof.decode_rows(&[1, 3], 3), Some(1));
         assert_eq!(proof.decode_rows(&[1, 4], 3), None);
         assert_eq!(proof.decode_rows(&[], 3), None);
-        assert!(device_route_proof(&reference("values"), &producers, nodes.len() + 1).is_none());
-        assert!(device_route_proof(&reference("outside"), &producers, nodes.len() + 1).is_none());
-        assert!(device_route_proof(&reference("t"), &producers, 1).is_none());
+        assert!(device_route_proof(&reference("values"), &RoutingGraph::new(&producers)).is_none());
+        assert!(
+            device_route_proof(&reference("outside"), &RoutingGraph::new(&producers)).is_none()
+        );
+        let local: HashMap<_, _> = producers
+            .iter()
+            .filter(|(name, _)| **name != "indices" && **name != "values")
+            .map(|(&name, &node)| (name, node))
+            .collect();
+        assert!(device_route_proof(&reference("t"), &RoutingGraph::new(&local)).is_none());
         for op in ["Cast", "Add", "Gather", "If"] {
             let unsafe_view = node(op, &["indices"], "unsafe");
             let mut producers = producers.clone();
             producers.insert("unsafe", &unsafe_view);
             assert!(
-                device_route_proof(&reference("unsafe"), &producers, nodes.len() + 1).is_none()
+                device_route_proof(&reference("unsafe"), &RoutingGraph::new(&producers)).is_none()
             );
         }
         let mut boundary = reference("indices");
         boundary.source = Src::CtxInput;
-        assert!(device_route_proof(&boundary, &producers, nodes.len() + 1).is_none());
-        let positive = DeviceRouteProof {
-            scores: reference("scores"),
-            axis: 1,
+        assert!(device_route_proof(&boundary, &RoutingGraph::new(&producers)).is_none());
+        let axis_proof = |axis| {
+            let mut topk = node("TopK", &["scores", "k"], "values");
+            topk.ints.insert("axis".into(), axis);
+            topk.outputs.push(OutRef {
+                name: "indices".into(),
+                external: false,
+                ctx_index: 0,
+                otype: INT64,
+            });
+            let producers = HashMap::from([("indices", &topk)]);
+            device_route_proof(&reference("indices"), &RoutingGraph::new(&producers)).unwrap()
         };
+        let positive = axis_proof(1);
         assert_eq!(positive.decode_rows(&[2, 3, 2], 3), Some(4));
         assert_eq!(positive.decode_rows(&[2], 3), None);
         assert_eq!(positive.decode_rows(&[2, 3, 3], 3), None); // large R retains tiled routing
         assert_eq!(positive.decode_rows(&[i32::MAX, 3, 2], 3), None); // product overflow
         assert_eq!(positive.decode_rows(&[0, 3, 2], 3), None);
         assert_eq!(positive.decode_rows(&[-1, 3, 2], 3), None);
-        let invalid_axis = DeviceRouteProof {
-            scores: reference("scores"),
-            axis: i64::MIN,
-        };
+        let invalid_axis = axis_proof(i64::MIN);
         assert_eq!(invalid_axis.decode_rows(&[1, 3], 3), None);
     }
 
     #[test]
-    fn device_route_hidden_score_dependencies_keep_entire_claim_eager() {
+    fn device_routes_preserve_omitted_output_slots_without_empty_values() {
+        let make_topk = |index: &str| {
+            let mut topk = node("TopK", &["scores", "k"], "");
+            topk.outputs.push(OutRef {
+                name: index.into(),
+                external: false,
+                ctx_index: 0,
+                otype: INT64,
+            });
+            topk
+        };
+        let first = make_topk("first_indices");
+        let second = make_topk("second_indices");
+        let producers = [&first, &second]
+            .into_iter()
+            .flat_map(|node| {
+                node.outputs
+                    .iter()
+                    .map(move |output| (output.name.as_str(), node))
+            })
+            .collect();
+        let routing = RoutingGraph::new(&producers);
+        assert!(!routing.values.contains_key(""));
+        assert_eq!(routing.graph.nodes.len(), 2);
+        for name in ["first_indices", "second_indices"] {
+            assert!(device_route_proof(&reference(name), &routing).is_some());
+            let value = routing.values[name];
+            let producer = routing.graph.value(value).producer.unwrap();
+            assert_eq!(
+                routing.graph.node(producer).outputs,
+                vec![None, Some(value)]
+            );
+        }
+    }
+
+    #[test]
+    fn device_routes_reflections_require_immutable_literals_and_live_extent() {
+        let mut topk = node("TopK", &["scores"], "values");
+        topk.since_version = 1;
+        topk.ints.insert("k".into(), 2);
+        topk.outputs.push(OutRef {
+            name: "indices".into(),
+            external: false,
+            ctx_index: 0,
+            otype: INT64,
+        });
+        let payload = std::sync::Arc::new(crate::host_bytes::HostBytes::from(
+            2i64.to_ne_bytes().to_vec(),
+        ));
+        let mut reflected = node("Sub", &["last", "indices"], "routes");
+        reflected.outputs[0].otype = INT64;
+        reflected.inputs[0].source = Src::Initializer;
+        reflected.inputs[0].init = Some(crate::engine::InitData {
+            data: payload.as_ptr().cast(),
+            dtype: INT64,
+            shape: vec![1],
+            count: 1,
+            owned: Some(payload),
+        });
+        let prove = |reflected: &NodeDesc| {
+            let producers = HashMap::from([("indices", &topk), ("routes", reflected)]);
+            device_route_proof(&reference("routes"), &RoutingGraph::new(&producers))
+        };
+        let proof = prove(&reflected).unwrap();
+        assert_eq!(proof.decode_rows(&[2, 3], 3), Some(2));
+        assert_eq!(proof.decode_rows(&[2, 4], 4), None);
+        assert_eq!(proof.decode_rows(&[5, 3], 3), None);
+        let mut overridable = reflected.clone();
+        overridable.inputs[0].source = Src::CtxInput;
+        assert!(prove(&overridable).is_none());
+        overridable.inputs[0].constant = true;
+        assert!(prove(&overridable).is_some());
+        overridable.inputs[0].init = None;
+        assert!(prove(&overridable).is_none());
+        let mut wrong = reflected.clone();
+        wrong.inputs.swap(0, 1);
+        assert!(prove(&wrong).is_none());
+    }
+
+    #[test]
+    fn device_route_hidden_score_dependencies_allow_safe_regional_capture() {
         // Scores are otherwise private to a potentially compilable prefix. A regional split
         // must not hide them from the packed consumer's runtime expert-extent check.
         let mut topk = node("TopK", &["scores"], "values");
@@ -1309,17 +1699,74 @@ mod certification_tests {
             grouped.compile_shape_safety,
             CompileShapeSafety::EagerOnly { .. }
         ));
+        nodes.last_mut().unwrap().outputs[0].external = true;
         let mut plan = crate::engine::Plan::new(nodes);
         plan.general.enabled = crate::compiled::general_enabled(false, &plan.nodes);
-        plan.regional = crate::regional::Schedule::build(&plan.nodes);
+        plan.regional = crate::regional::Schedule::build_for_test(&plan.nodes);
         assert!(
             !plan.general.enabled,
             "private runtime dependencies are not yet capture parameters"
         );
         assert!(
-            plan.regional.is_none(),
-            "private descriptors must block regional liveness splitting"
+            plan.regional.is_some(),
+            "private score dependencies are explicit region live-outs"
         );
+        let outputs = plan.regional.as_ref().unwrap().captured_outputs();
+        assert!(outputs.contains(&"y"));
+        assert_eq!(
+            plan.regional.as_ref().unwrap().captured_gpu_lazy_decodes(),
+            1
+        );
+        assert!(!outputs.contains(&"decoded"));
+        let mut dependencies = Vec::new();
+        plan.nodes
+            .last()
+            .unwrap()
+            .visit_runtime_dependencies(&mut |input| dependencies.push(input.name.as_str()));
+        assert!(dependencies.contains(&"scores") && dependencies.contains(&"packed"));
+        assert!(!dependencies.contains(&"decoded"));
+        let mut split = plan.nodes.clone();
+        let barrier = node("Identity", &["barrier_input"], "barrier");
+        split.insert(2, barrier); // This test node retains its explicit EagerOnly safety.
+        let schedule = crate::regional::Schedule::build_for_test(&split).unwrap();
+        assert!(
+            schedule.captured_outputs().contains(&"scores"),
+            "a real cross-region private score remains an explicit liveout"
+        );
+    }
+
+    #[test]
+    fn regional_packed_views_remain_lazy_but_nonstrict_fallback_retains_logical_weight() {
+        let mut nodes = source(256);
+        let mut view = node("Transpose", &["decoded"], "view");
+        view.int_arrays.insert("perm".into(), vec![0, 2, 1]);
+        nodes.insert(1, view);
+        nodes.last_mut().unwrap().inputs[1] = reference("view");
+        nodes.last_mut().unwrap().ints.insert("transB".into(), 0);
+        nodes.insert(0, node("Identity", &["input"], "x"));
+        nodes.push(node("Identity", &["y"], "result"));
+        nodes.last_mut().unwrap().outputs[0].external = true;
+        for node in &mut nodes {
+            node.compile_shape_safety = CompileShapeSafety::Shapeless;
+        }
+        recognize_with_policy(&mut nodes, true).unwrap();
+        let schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+        let outputs = schedule.captured_outputs();
+        assert!(outputs.contains(&"result"));
+        assert!(!outputs.contains(&"decoded") && !outputs.contains(&"view"));
+        let mut product = nodes
+            .iter()
+            .find(|node| node.op_type == "GroupedMatMul")
+            .unwrap()
+            .clone();
+        let mut strict = Vec::new();
+        product.visit_runtime_dependencies(&mut |input| strict.push(input.name.clone()));
+        assert!(!strict.iter().any(|name| name == "view"));
+        product.op_type = "MatMul".into();
+        let mut fallback = Vec::new();
+        product.visit_runtime_dependencies(&mut |input| fallback.push(input.name.clone()));
+        assert!(fallback.iter().any(|name| name == "view"));
+        assert!(fallback.iter().any(|name| name == "packed"));
     }
 
     #[test]
@@ -1341,8 +1788,14 @@ mod certification_tests {
         }
     }
 
-    fn device_routed_topk_case(topk_rows: i32, flatten_down: bool, expect_device: bool) {
+    fn device_routed_topk_case(
+        topk_rows: i32,
+        flatten_down: bool,
+        expect_device: bool,
+        regional: bool,
+    ) {
         use crate::mlx::{Array, Stream, VectorArray};
+        crate::mlx::install_error_handler(); // Match CreateEpFactories: fallible traces must return errors, not exit.
         let stream = Stream::new_default_gpu();
         let mut plan = crate::engine::Plan::new(Vec::new());
         let mut ctx = TranslationContext::new(
@@ -1408,7 +1861,11 @@ mod certification_tests {
             mlx::mlx_dtype__MLX_FLOAT32,
         ));
         for (name, array, otype) in [
-            ("scores", scores, FLOAT),
+            (
+                if regional { "source_scores" } else { "scores" },
+                scores,
+                FLOAT,
+            ),
             ("x", x, FLOAT),
             (
                 "packed",
@@ -1449,15 +1906,45 @@ mod certification_tests {
                 },
                 shape,
             );
-            nodes.insert(
-                1,
-                node("Reshape", &["top_indices", "route_shape"], "indices"),
-            );
+            let mut view = node("Reshape", &["top_indices", "route_shape"], "indices");
+            // This shape was constructed from this fixture's concrete geometry,
+            // independently of scores/routes; it is not data-dependent payload.
+            view.inputs[1].shape_const = true;
+            view.outputs[0].otype = INT64;
+            nodes.insert(1, view);
         } else {
-            nodes.insert(1, node("Identity", &["top_indices"], "indices"));
+            let mut view = node("Identity", &["top_indices"], "indices");
+            view.outputs[0].otype = INT64;
+            nodes.insert(1, view);
+        }
+        if regional {
+            // An unused decoded view may share a capture span with a live
+            // activation. Prove compiled argument pruning does not evaluate it.
+            let decode_index = nodes
+                .iter()
+                .position(|node| node.op_type == "DequantizePacked")
+                .unwrap();
+            let mut dead_view = node("Transpose", &["decoded"], "unused_bank_view");
+            dead_view.int_arrays.insert("perm".into(), vec![0, 2, 1]);
+            nodes.insert(decode_index + 1, dead_view);
+            nodes.insert(decode_index + 2, node("Identity", &["x"], "activation"));
+            nodes
+                .iter_mut()
+                .find(|node| node.op_type == "GroupedMatMul")
+                .unwrap()
+                .inputs[0] = reference("activation");
+            nodes.insert(0, node("Identity", &["source_scores"], "scores"));
+            nodes.push(node("Identity", &["y"], "result"));
+            nodes.last_mut().unwrap().outputs[0].external = true;
+            for node in &mut nodes {
+                node.compile_shape_safety = CompileShapeSafety::Shapeless;
+            }
         }
         recognize_with_policy(&mut nodes, true).unwrap();
-        let grouped = nodes.last().unwrap();
+        let grouped = nodes
+            .iter()
+            .find(|node| node.op_type == "GroupedMatMul")
+            .unwrap();
         assert!(
             grouped
                 .packed_weight
@@ -1466,14 +1953,33 @@ mod certification_tests {
                 .device_routes
                 .is_some()
         );
-        ctx.translate_nodes(&nodes[..2]).unwrap();
         // A payload read of dynamic `indices` would fail in this mode. The product must
         // remain lazy and use its live TopK axis proof rather than reading route values.
-        if expect_device {
+        if expect_device && regional {
             ctx.set_general_trace();
         }
         let _ = fused::take_test_kernel_kind();
-        assert!(execute(&mut ctx, grouped).unwrap());
+        if regional {
+            let mut schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+            let outputs = schedule.captured_outputs();
+            assert!(outputs.contains(&"scores") && outputs.contains(&"result"));
+            assert!(!outputs.contains(&"decoded"));
+            schedule.execute(&mut ctx, &nodes).unwrap();
+            let traces = schedule.trace_counts();
+            assert!(traces.iter().all(|&count| count > 0));
+            schedule.execute(&mut ctx, &nodes).unwrap();
+            assert_eq!(
+                schedule.trace_counts(),
+                traces,
+                "second run reuses captured regions"
+            );
+        } else {
+            ctx.translate_nodes(&nodes[..2]).unwrap();
+            if expect_device {
+                ctx.set_general_trace();
+            }
+            assert!(execute(&mut ctx, grouped).unwrap());
+        }
         let actual_path = fused::take_test_kernel_kind();
         let expected_path = if expect_device {
             KernelKind::Matvec
@@ -1485,10 +1991,23 @@ mod certification_tests {
             Some(expected_path),
             "actual packed GPU path: TopK rows={topk_rows}, flattened={flatten_down}, M={m}, S={slots}, N={n}, K={k}"
         );
-        let y = ctx.resolve(&reference("y")).unwrap();
+        let y = ctx
+            .resolve(&reference(if regional { "result" } else { "y" }))
+            .unwrap();
         let mut arrays = VectorArray::new();
         arrays.append(y);
         crate::mlx::eval(&arrays).unwrap();
+        #[cfg(nxrt_resources)]
+        if regional {
+            let decoded = ctx.env_get("decoded").unwrap();
+            let mut available = true;
+            let status = unsafe { mlx::_mlx_array_is_available(&mut available, decoded) };
+            assert_eq!(status, 0);
+            assert!(
+                !available,
+                "unused decoded bank must remain unevaluated after successful output evaluation"
+            );
+        }
         let actual = unsafe {
             std::slice::from_raw_parts(mlx::mlx_array_data_float32(y), (m * slots * n) as usize)
         };
@@ -1510,21 +2029,538 @@ mod certification_tests {
         }
     }
 
+    /// Inspect the real replay output DAG before eval. Public graph printing is
+    /// metadata-only; a removed bank decode must not remain a CustomKernel input.
+    fn output_has_decoded_kernel(output: mlx::mlx_array, shape: &[i32]) -> bool {
+        struct File(*mut libc::FILE);
+        impl Drop for File {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::fclose(self.0);
+                }
+            }
+        }
+        let file = File(unsafe { libc::tmpfile() });
+        assert!(!file.0.is_null());
+        let namer = unsafe { mlx::mlx_node_namer_new() };
+        let mut outputs = crate::mlx::VectorArray::new();
+        outputs.append(output);
+        let status = unsafe { mlx::mlx_print_graph(file.0.cast(), namer, outputs.as_raw()) };
+        unsafe {
+            mlx::mlx_node_namer_free(namer);
+        }
+        assert_eq!(status, 0);
+        assert_eq!(unsafe { libc::fflush(file.0) }, 0);
+        assert_eq!(unsafe { libc::fseek(file.0, 0, libc::SEEK_END) }, 0);
+        let length = unsafe { libc::ftell(file.0) };
+        assert!(length >= 0);
+        unsafe {
+            libc::rewind(file.0);
+        }
+        let mut bytes = vec![0; length as usize];
+        assert_eq!(
+            unsafe { libc::fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), file.0) },
+            bytes.len()
+        );
+        let text = String::from_utf8(bytes).unwrap();
+        let shape = format!(
+            "[({}),",
+            shape
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        text.lines()
+            .filter(|line| line.starts_with("CustomKernel "))
+            .any(|line| {
+                line.split_once(" -> ")
+                    .is_some_and(|(_, outputs)| outputs.contains(&shape))
+            })
+    }
+
+    fn captured_shape_sequence(
+        grouped: bool,
+        force_dense_fallback: bool,
+        shapes: &[i32],
+        retrace_steps: &[usize],
+    ) {
+        use crate::mlx::{Array, Stream, VectorArray};
+        crate::mlx::install_error_handler();
+        let (experts, n, k, selections) = (
+            if grouped { 7 } else { 1 },
+            5,
+            32,
+            if grouped { 3 } else { 1 },
+        );
+        let mut bytes = Vec::new();
+        let mut dense = Vec::new();
+        for expert in 0..experts {
+            for col in 0..n {
+                bytes.extend([0u8, 0x3c]); // finite Q4_0 scale 1
+                for i in 0..16 {
+                    let low = (expert * 3 + col + i) % 16;
+                    let high = (expert * 3 + col + i + 16) % 16;
+                    bytes.push((low | (high << 4)) as u8);
+                }
+                dense.extend((0..k).map(|i| ((expert * 3 + col + i) % 16) as f32 - 8.0));
+            }
+        }
+        let mut decode = node("DequantizePacked", &["packed"], "decoded");
+        decode.strings.insert("format".into(), "gguf:q4_0".into());
+        decode.int_arrays.insert(
+            "shape".into(),
+            if grouped {
+                vec![experts, n, k]
+            } else {
+                vec![n, k]
+            }
+            .into_iter()
+            .map(i64::from)
+            .collect(),
+        );
+        let mut nodes = Vec::new();
+        if grouped {
+            nodes.push(node("Identity", &["raw_scores"], "scores"));
+            let mut topk = node("TopK", &["scores"], "top_values");
+            topk.since_version = 1;
+            topk.ints
+                .extend([("axis".into(), -1), ("k".into(), i64::from(selections))]);
+            topk.outputs.push(OutRef {
+                name: "indices".into(),
+                external: false,
+                ctx_index: 0,
+                otype: INT64,
+            });
+            nodes.push(topk);
+        }
+        nodes.push(decode);
+        let product = if grouped {
+            let mut product = node("GroupedMatMul", &["x", "decoded", "indices"], "y");
+            product.ints.insert("transB".into(), 1);
+            product
+        } else {
+            let mut transpose = node("Transpose", &["decoded"], "weight_view");
+            transpose.int_arrays.insert("perm".into(), vec![1, 0]);
+            nodes.push(transpose);
+            if force_dense_fallback {
+                // Two genuine views exceed qmm_layout's single-view profile.
+                // M>4 must consume the original small rank-2 W fallback.
+                let mut restore = node("Transpose", &["weight_view"], "restored_weight");
+                restore.int_arrays.insert("perm".into(), vec![1, 0]);
+                nodes.push(restore);
+                let mut gemm = node("Gemm", &["x", "restored_weight"], "y");
+                gemm.ints.insert("transB".into(), 1);
+                gemm
+            } else {
+                node("MatMul", &["x", "weight_view"], "y")
+            }
+        };
+        nodes.push(product);
+        nodes.push(node("Identity", &["y"], "result"));
+        nodes.last_mut().unwrap().outputs[0].external = true;
+        for node in &mut nodes {
+            node.compile_shape_safety = CompileShapeSafety::Shapeless;
+        }
+        recognize_with_policy(&mut nodes, true).unwrap();
+        assert!(
+            !crate::compiled::general_enabled(false, &nodes),
+            "whole-General must retain its original EagerOnly guard"
+        );
+        let mut schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+        assert_eq!(
+            schedule.captured_packed_nodes(),
+            1,
+            "the actual product must enter a shape-keyed template"
+        );
+        assert_eq!(
+            schedule.captured_gpu_lazy_decodes(),
+            1,
+            "the complete decode/view/product chain must share a template"
+        );
+        assert!(
+            !schedule.captured_outputs().iter().any(|name| [
+                "decoded",
+                "weight_view",
+                "restored_weight"
+            ]
+            .contains(name)),
+            "expanded weights must never be region liveouts"
+        );
+
+        let stream = Stream::new_default_gpu();
+        let mut plan = crate::engine::Plan::new(Vec::new());
+        let mut previous = Vec::new();
+        let mut deferred_shapes = std::collections::HashSet::new();
+        let mut packed_family_ready = false;
+        for (step, &rows) in shapes.iter().enumerate() {
+            // Fresh Compute arrays with the same retained executable cache.
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            if !grouped || rows <= fused::SMALL_GROUP_ROWS {
+                ctx.set_general_trace(); // Supported paths cannot read Host payload/routes.
+            }
+            let packed = ctx.keep(Array::from_data(
+                bytes.as_ptr().cast(),
+                &[bytes.len() as i32],
+                mlx::mlx_dtype__MLX_UINT8,
+            ));
+            ctx.seed("packed".into(), packed);
+            let xdata: Vec<f32> = (0..rows * k)
+                .map(|i| ((i + step as i32 * 2) % 11) as f32 * 0.02 - 0.05)
+                .collect();
+            let x = ctx.keep(Array::from_data(
+                xdata.as_ptr().cast(),
+                &[rows, k],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            ctx.seed("x".into(), x);
+            if grouped {
+                let scores: Vec<f32> = (0..rows)
+                    .flat_map(|row| {
+                        (0..experts)
+                            .map(move |expert| ((expert + row + step as i32) % experts) as f32)
+                    })
+                    .collect();
+                let scores = ctx.keep(Array::from_data(
+                    scores.as_ptr().cast(),
+                    &[rows, experts],
+                    mlx::mlx_dtype__MLX_FLOAT32,
+                ));
+                ctx.seed("raw_scores".into(), scores);
+            }
+            let _ = fused::take_test_kernel_kind();
+            schedule.execute(&mut ctx, &nodes).unwrap();
+            let witness = fused::take_test_kernel_kind();
+            let counts = schedule.trace_counts();
+            if retrace_steps.contains(&step) {
+                assert_eq!(
+                    witness,
+                    if grouped && rows > fused::SMALL_GROUP_ROWS {
+                        Some(KernelKind::Tiled)
+                    } else if force_dense_fallback && rows > 4 {
+                        None
+                    } else {
+                        Some(KernelKind::Matvec)
+                    },
+                    "cold/retrace must select the real live-shape path with S={rows}, dense fallback={force_dense_fallback}"
+                );
+                assert!(counts.iter().sum::<u64>() > previous.iter().sum::<u64>());
+            } else {
+                assert_eq!(
+                    witness,
+                    if grouped && rows > fused::SMALL_GROUP_ROWS {
+                        Some(KernelKind::Tiled)
+                    } else {
+                        None
+                    },
+                    "cached traceable shapes replay compiled packed ops; deferred Host-route shapes remain eager"
+                );
+                assert_eq!(
+                    counts, previous,
+                    "S3 -> S1 -> S3 must reuse S3's exact grid specialization"
+                );
+            }
+            previous = counts;
+            if grouped && rows > fused::SMALL_GROUP_ROWS {
+                if deferred_shapes.insert(rows) {
+                    packed_family_ready = false;
+                }
+            } else {
+                packed_family_ready = true;
+            }
+            assert_eq!(
+                schedule.packed_native_families(),
+                usize::from(packed_family_ready),
+                "new Host-data failures must destroy only their native family; repeated known rejection must preserve the usable decode family"
+            );
+            let y = ctx.resolve(&reference("result")).unwrap();
+            let decoded_shape = if grouped {
+                vec![experts, n, k]
+            } else {
+                vec![n, k]
+            };
+            assert_eq!(
+                output_has_decoded_kernel(y, &decoded_shape),
+                force_dense_fallback && rows > 4,
+                "actual replay graph must contain decoded W only for the legal small rank-2 fallback, S={rows}"
+            );
+            let mut outputs = VectorArray::new();
+            outputs.append(y);
+            crate::mlx::eval(&outputs).unwrap();
+            let actual = unsafe {
+                std::slice::from_raw_parts(
+                    mlx::mlx_array_data_float32(y),
+                    (rows * selections * n) as usize,
+                )
+            };
+            for row in 0..rows {
+                for slot in 0..selections {
+                    let expert = if grouped {
+                        (experts - 1 - slot - row - step as i32 + 2 * experts) % experts
+                    } else {
+                        0
+                    };
+                    for col in 0..n {
+                        let expected: f32 = (0..k)
+                            .map(|i| {
+                                xdata[(row * k + i) as usize]
+                                    * dense[((expert * n + col) * k + i) as usize]
+                            })
+                            .sum();
+                        assert!(
+                            (actual[((row * selections + slot) * n + col) as usize] - expected)
+                                .abs()
+                                < 2e-5,
+                            "S={rows}, step={step}, row={row}, slot={slot}, col={col}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regional_gpu_lazy_producers_keep_shared_external_mixed_and_captured_weights_as_barriers() {
+        let mut decode = node("DequantizePacked", &["packed"], "decoded");
+        decode.strings.insert("format".into(), "gguf:q4_0".into());
+        decode.int_arrays.insert("shape".into(), vec![5, 32]);
+        let mut transpose = node("Transpose", &["decoded"], "weight");
+        transpose.int_arrays.insert("perm".into(), vec![1, 0]);
+        let mut product = node("MatMul", &["x", "weight"], "y");
+        product.outputs[0].external = true;
+        let mut base = vec![decode, transpose, product];
+        for node in &mut base {
+            node.compile_shape_safety = CompileShapeSafety::Shapeless;
+        }
+        recognize_with_policy(&mut base, true).unwrap();
+        assert_eq!(
+            crate::regional::Schedule::build_for_test(&base)
+                .unwrap()
+                .captured_gpu_lazy_decodes(),
+            1
+        );
+        for variant in 0..5 {
+            let mut nodes = base.clone();
+            match variant {
+                0 => {
+                    // Two genuine packed consumers share W.
+                    let mut other = nodes[2].clone();
+                    other.outputs[0].name = "other".into();
+                    nodes.push(other);
+                }
+                1 => nodes[0].outputs[0].external = true,
+                2 => {
+                    // An otherwise unused ordinary branch still owns a logical use.
+                    nodes.insert(2, node("Identity", &["decoded"], "dead_view"));
+                }
+                3 => {
+                    let mut branch = node("If", &["condition"], "branch_result");
+                    branch.subgraphs.push(crate::engine::SubgraphDesc {
+                        attr_name: "then_branch".into(),
+                        input_names: vec![],
+                        local_initializer_names: vec![],
+                        output_names: vec!["decoded".into()],
+                        nodes: vec![],
+                    });
+                    nodes.push(branch);
+                }
+                _ => {
+                    // A legitimate constant Reshape remains deliberately outside
+                    // this phase's GPU-lazy Transpose-only permission.
+                    let payload: std::sync::Arc<crate::host_bytes::HostBytes> = std::sync::Arc::new(
+                        [5i64, 32]
+                            .into_iter()
+                            .flat_map(i64::to_ne_bytes)
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    let mut reshape = node("Reshape", &["decoded", "target_shape"], "reshaped");
+                    reshape.inputs[1].source = Src::Initializer;
+                    reshape.inputs[1].init = Some(crate::engine::InitData {
+                        data: payload.as_ptr().cast(),
+                        dtype: INT64,
+                        shape: vec![2],
+                        count: 2,
+                        owned: Some(payload),
+                    });
+                    nodes[1].inputs[0] = reference("reshaped");
+                    nodes.insert(1, reshape);
+                    recognize_with_policy(&mut nodes, true).unwrap();
+                }
+            }
+            let schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+            assert_eq!(
+                schedule.captured_gpu_lazy_decodes(),
+                0,
+                "variant {variant} must retain its old producer barriers"
+            );
+        }
+        let mut cpu_only = base[0].clone();
+        cpu_only
+            .strings
+            .insert("format".into(), "gguf:iq2_xxs".into());
+        assert!(!gpu_lazy_decode(&cpu_only));
+        let mut wrong_dtype = base[0].clone();
+        wrong_dtype.outputs[0].otype = super::super::DOUBLE;
+        assert!(!gpu_lazy_decode(&wrong_dtype));
+        let mut wrong_block = base[0].clone();
+        wrong_block.int_arrays.insert("shape".into(), vec![5, 31]);
+        assert!(!gpu_lazy_decode(&wrong_block));
+        let mut split = base.clone();
+        split.insert(2, node("Identity", &["barrier_input"], "barrier"));
+        assert_eq!(
+            crate::regional::Schedule::build_for_test(&split)
+                .unwrap()
+                .captured_gpu_lazy_decodes(),
+            0,
+            "a producer may not escape across an eager span boundary"
+        );
+    }
+
+    #[test]
+    fn regional_gpu_lazy_permission_requires_the_actual_gpu_stream() {
+        use crate::mlx::{Array, Stream, VectorArray};
+        crate::mlx::install_error_handler();
+        let mut decode = node("DequantizePacked", &["packed"], "decoded");
+        decode.strings.insert("format".into(), "gguf:q4_0".into());
+        decode.int_arrays.insert("shape".into(), vec![2, 32]);
+        let mut transpose = node("Transpose", &["decoded"], "weight");
+        transpose.int_arrays.insert("perm".into(), vec![1, 0]);
+        let mut product = node("MatMul", &["x", "weight"], "y");
+        product.outputs[0].external = true;
+        let mut nodes = vec![decode, transpose, product];
+        for node in &mut nodes {
+            node.compile_shape_safety = CompileShapeSafety::Shapeless;
+        }
+        recognize_with_policy(&mut nodes, true).unwrap();
+        let mut schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+        assert_eq!(schedule.captured_gpu_lazy_decodes(), 1);
+        let stream = Stream::new_default_cpu();
+        let mut plan = crate::engine::Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let mut bytes = Vec::new();
+        for code in [0x98u8, 0xbau8] {
+            bytes.extend([0, 0x3c]);
+            bytes.extend([code; 16]);
+        }
+        let packed = ctx.keep(Array::from_data(
+            bytes.as_ptr().cast(),
+            &[bytes.len() as i32],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        ctx.seed("packed".into(), packed);
+        let values = [0.125f32; 32];
+        let x = ctx.keep(Array::from_data(
+            values.as_ptr().cast(),
+            &[1, 32],
+            mlx::mlx_dtype__MLX_FLOAT32,
+        ));
+        ctx.seed("x".into(), x);
+        schedule.execute(&mut ctx, &nodes).unwrap();
+        assert!(
+            schedule.trace_counts().iter().all(|&count| count == 0),
+            "a CPU stream must use the original eager lowering before any lazy GPU template trace"
+        );
+        let y = ctx.resolve(&reference("y")).unwrap();
+        let mut outputs = VectorArray::new();
+        outputs.append(y);
+        crate::mlx::eval(&outputs).unwrap();
+        let actual = unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(y), 2) };
+        assert_eq!(actual, &[2.0, 10.0]);
+    }
+
+    #[test]
+    fn regional_packed_shape_keyed_grids_retrace_and_reuse_on_gpu() {
+        captured_shape_sequence(true, false, &[3, 1, 3], &[0, 1]);
+        captured_shape_sequence(false, false, &[3, 1, 3], &[0, 1]);
+    }
+
+    #[test]
+    fn regional_packed_nonstrict_unsupported_fastpath_uses_real_fallback_on_gpu() {
+        captured_shape_sequence(false, true, &[5, 1, 5], &[0, 1]);
+    }
+
+    #[test]
+    fn regional_packed_host_prefill_defers_only_its_signature_and_decode_still_captures_on_gpu() {
+        captured_shape_sequence(true, false, &[5, 1, 5, 1, 6, 1, 1], &[0, 1, 4, 5]);
+    }
+
+    #[test]
+    fn regional_packed_mutable_dependencies_cover_private_refs_and_preserve_fallback() {
+        let mut topk = node("TopK", &["scores"], "values");
+        topk.since_version = 1;
+        topk.ints.insert("k".into(), 2);
+        topk.outputs.push(OutRef {
+            name: "indices".into(),
+            external: false,
+            ctx_index: 0,
+            otype: INT64,
+        });
+        let mut nodes = vec![topk];
+        nodes.extend(source(256));
+        recognize_with_policy(&mut nodes, true).unwrap();
+        let original = nodes.last().unwrap();
+        let mut template = original.clone();
+        template.visit_runtime_dependencies_mut(&mut |input| {
+            input.ctx_index = 991;
+            input.source = Src::CtxInput;
+        });
+        let mut names = Vec::new();
+        template.visit_runtime_dependencies(&mut |input| {
+            assert_eq!(input.ctx_index, 991);
+            names.push(input.name.clone());
+        });
+        assert!(
+            names.iter().any(|name| name == "packed") && names.iter().any(|name| name == "scores")
+        );
+        assert_eq!(
+            template.inputs[1].source, original.inputs[1].source,
+            "strict logical W is not a runtime dependency"
+        );
+        assert_eq!(template.inputs[1].ctx_index, original.inputs[1].ctx_index);
+        template.op_type = "MatMul".into();
+        template.visit_runtime_dependencies_mut(&mut |input| input.ctx_index = 992);
+        assert_eq!(
+            template.inputs[1].ctx_index, 992,
+            "non-strict fallback still consumes the original decoded W"
+        );
+        original.visit_runtime_dependencies(&mut |input| assert_ne!(input.ctx_index, 991));
+    }
+
+    #[test]
+    fn regional_packed_private_scores_and_fallback_match_scalar_on_gpu() {
+        device_routed_topk_case(2, false, true, true);
+        device_routed_topk_case(3, true, true, true);
+        device_routed_topk_case(5, true, false, true);
+    }
+
     #[test]
     fn device_routed_decode_matvec_matches_scalar_on_gpu() {
-        device_routed_topk_case(2, false, true);
+        device_routed_topk_case(2, false, true, false);
     }
 
     #[test]
     fn device_routed_flattened_down_uses_original_topk_rows_on_gpu() {
         for rows in [1, 3, 4] {
-            device_routed_topk_case(rows, true, true);
+            device_routed_topk_case(rows, true, true, false);
         }
     }
 
     #[test]
     fn device_routed_large_original_topk_rows_preserve_tiled_fallback_on_gpu() {
-        device_routed_topk_case(5, true, false);
+        device_routed_topk_case(5, true, false, false);
     }
 
     #[test]
@@ -1763,6 +2799,7 @@ mod certification_tests {
         use crate::engine::SubgraphDesc;
         let mut inner_if = node("If", &["inner_condition"], "middle_alias");
         inner_if.subgraphs.push(SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "then_branch".into(),
             input_names: vec![],
             output_names: vec!["outer_value".into()],
@@ -1770,6 +2807,7 @@ mod certification_tests {
         });
         let mut outer_if = node("If", &["condition"], "outer_alias");
         outer_if.subgraphs.push(SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "then_branch".into(),
             input_names: vec![],
             output_names: vec!["middle_alias".into()],

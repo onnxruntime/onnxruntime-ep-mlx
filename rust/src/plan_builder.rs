@@ -518,7 +518,14 @@ fn build_graph(
                 false,
                 immutable_sources,
             )?;
+            let mut local_initializer_names = child
+                .initializers
+                .keys()
+                .map(|value| child.values[value].name.clone())
+                .collect::<Vec<_>>();
+            local_initializer_names.sort();
             node.subgraphs.push(SubgraphDesc {
+                local_initializer_names,
                 attr_name: attr_name.clone(),
                 input_names: child
                     .graph_input_slots
@@ -1201,6 +1208,7 @@ mod tests {
         for parent in ["If", "Loop", "Scan"] {
             let mut inner = test_node(parent, &[], "inner_output");
             inner.subgraphs.push(SubgraphDesc {
+                local_initializer_names: Vec::new(),
                 attr_name: "body".into(),
                 input_names: vec![],
                 output_names: vec!["tiled".into()],
@@ -1208,6 +1216,7 @@ mod tests {
             });
             let mut outer = test_node("If", &["condition"], "outer_output");
             outer.subgraphs.push(SubgraphDesc {
+                local_initializer_names: Vec::new(),
                 attr_name: "then_branch".into(),
                 input_names: vec![],
                 output_names: vec!["inner_output".into()],
@@ -1648,6 +1657,7 @@ mod tests {
         );
         let mut parent = node("If", vec![outer], vec![output("parent_out")]);
         parent.subgraphs.push(SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "then_branch".to_string(),
             input_names: vec!["formal".to_string()],
             output_names: vec!["nested_out".to_string()],
