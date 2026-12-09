@@ -1274,14 +1274,17 @@ pub fn register(registry: &mut OpRegistry) {
         sequence_claim,
         "conservatively copies live sequence elements from the ORT kernel context",
     );
-    shapeless(
-        registry,
-        "Constant",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
-        constant_op,
-        constant_claim,
-    );
+    // The admitted scalar/list forms read only immutable node attributes.
+    // They have no RNG, runtime input, mutable cache or external semantic state.
+    registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
+        domain: "",
+        op_type: "Constant",
+        min_opset: K_ANY_OPSET,
+        max_opset: K_ANY_OPSET,
+        handler: constant_op,
+        claim: constant_claim,
+    });
     shapeless(
         registry,
         "TfIdfVectorizer",
