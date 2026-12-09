@@ -611,7 +611,12 @@ pub struct Plan {
     pub general: CompiledSubgraph,
     /// Cold internal array schedule; never an ORT boundary or a second executor.
     pub(crate) regional: Option<crate::regional::Schedule>,
+    /// Eager release schedule keyed by node address, reused while `nodes` is unchanged.
+    pub(crate) release_schedule: Option<(usize, usize, ReleaseSchedule)>,
 }
+
+/// Plan node address -> intermediate names whose final reader is that node.
+pub(crate) type ReleaseSchedule = std::sync::Arc<HashMap<usize, Vec<String>>>;
 
 impl Plan {
     /// Whether ctx input `index` is a GQA past K/V cache fed as a valid-prefix view.
@@ -892,6 +897,7 @@ impl Plan {
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
             regional: None,
+            release_schedule: None,
         }
     }
 }
@@ -1024,7 +1030,13 @@ pub struct TranslationContext<'a> {
     float8_formats: HashMap<String, crate::ops::float8::Format>,
     /// Arrays produced during translation. Boundary roots retain their own references before
     /// these handles are released, allowing MLX to recycle intermediates during eager eval.
-    arena: Vec<Array>,
+    arena: Vec<Option<Array>>,
+    /// Raw handle -> `arena` slot, so a dead intermediate can be dropped before the boundary.
+    arena_slots: HashMap<usize, usize>,
+    /// Bound env names per raw handle; a handle is dropped only when its last name dies.
+    env_refs: HashMap<usize, u32>,
+    /// Plan node address -> intermediate names whose final reader is that node.
+    release_plan: Option<ReleaseSchedule>,
     /// Runtime input wrappers stay referenced through eval, preventing donation of caller-owned
     /// zero-copy buffers when intermediate handles are released.
     input_arena: Vec<Array>,
@@ -1117,6 +1129,9 @@ impl<'a> TranslationContext<'a> {
             env: HashMap::new(),
             float8_formats: HashMap::new(),
             arena: Vec::new(),
+            arena_slots: HashMap::new(),
+            env_refs: HashMap::new(),
+            release_plan: None,
             input_arena: Vec::new(),
             astype_cache: HashMap::new(),
             temporary_arrays: HashMap::new(),
@@ -1278,7 +1293,8 @@ impl<'a> TranslationContext<'a> {
     /// Register a freshly produced array for teardown at end of run; returns its raw handle.
     pub fn keep(&mut self, a: Array) -> mlxsys::mlx_array {
         let raw = a.as_raw();
-        self.arena.push(a);
+        self.arena_slots.insert(raw.ctx as usize, self.arena.len());
+        self.arena.push(Some(a));
         raw
     }
 
@@ -1392,13 +1408,40 @@ impl<'a> TranslationContext<'a> {
 
     /// Bind a node output name to a produced MLX array (visible to downstream nodes and CopyOut).
     pub fn bind(&mut self, o: &OutRef, a: mlxsys::mlx_array) {
-        self.env.insert(o.name.clone(), a);
+        self.bind_raw(o.name.clone(), a);
         if let Some(format) = crate::ops::float8::Format::from_onnx(o.otype) {
             self.float8_formats.insert(o.name.clone(), format);
         } else {
             self.float8_formats.remove(&o.name);
         }
         self.frozen_views.remove(&o.name);
+    }
+
+    /// Bind `name` while keeping `env_refs` exact, so handles still reachable by name are never
+    /// released as dead temporaries.
+    fn bind_raw(&mut self, name: String, a: mlxsys::mlx_array) {
+        let key = a.ctx as usize;
+        match self.env.insert(name, a) {
+            Some(old) if old.ctx as usize == key => {}
+            old => {
+                *self.env_refs.entry(key).or_default() += 1;
+                if let Some(old) = old {
+                    self.drop_env_ref(old.ctx as usize);
+                }
+            }
+        }
+    }
+
+    fn drop_env_ref(&mut self, key: usize) -> bool {
+        let Some(count) = self.env_refs.get_mut(&key) else {
+            return false;
+        };
+        *count -= 1;
+        if *count != 0 {
+            return false;
+        }
+        self.env_refs.remove(&key);
+        true
     }
 
     fn boundary_array(
@@ -1530,7 +1573,7 @@ impl<'a> TranslationContext<'a> {
         output: Option<&OutRef>,
     ) -> Result<mlxsys::mlx_array, MlxError> {
         let a = self.contiguous(a)?;
-        self.env.insert(input.name.clone(), a);
+        self.bind_raw(input.name.clone(), a);
         self.frozen_views.remove(&input.name);
         if input.source == Src::CtxInput {
             let value = read_ctx_input_value(self.ort_api, self.kctx, input.ctx_index)?;
@@ -1591,7 +1634,7 @@ impl<'a> TranslationContext<'a> {
         rows: &[usize],
         output: Option<&OutRef>,
     ) -> Result<mlxsys::mlx_array, MlxError> {
-        self.env.insert(input.name.clone(), updated);
+        self.bind_raw(input.name.clone(), updated);
         self.frozen_views.remove(&input.name);
         if input.source == Src::Intermediate {
             return Ok(updated);
@@ -1764,7 +1807,7 @@ impl<'a> TranslationContext<'a> {
                         return Ok(raw);
                     }
                     let raw = self.keep_input(array);
-                    self.env.insert(r.name.clone(), raw);
+                    self.bind_raw(r.name.clone(), raw);
                     return Ok(raw);
                 }
                 let (data, shape, dtype) = self.read_ctx_input(r.ctx_index)?;
@@ -1791,7 +1834,7 @@ impl<'a> TranslationContext<'a> {
                         let borrowed = std::mem::ManuallyDrop::new(Array::from_raw(imported));
                         self.plan.cache.insert(r.name.clone(), borrowed.retained()?);
                     } else {
-                        self.env.insert(r.name.clone(), imported);
+                        self.bind_raw(r.name.clone(), imported);
                     }
                     return Ok(imported);
                 }
@@ -1861,14 +1904,14 @@ impl<'a> TranslationContext<'a> {
                     if let Some((array, _)) = wrap {
                         self.borrowed_runtime_inputs = true;
                         let raw = array.as_raw();
-                        self.env.insert(r.name.clone(), raw);
+                        self.bind_raw(r.name.clone(), raw);
                         return Ok(raw);
                     }
                     // Owned small inputs can outlive Compute; borrowed large inputs still require
                     // synchronous evaluation before ORT may reuse their zero-copy buffers.
                     let arr = self.runtime_input_array(data, &ishape, dtype);
                     let raw = self.keep_input(arr);
-                    self.env.insert(r.name.clone(), raw);
+                    self.bind_raw(r.name.clone(), raw);
                     Ok(raw)
                 }
             }
@@ -3025,7 +3068,7 @@ impl<'a> TranslationContext<'a> {
         // Bind formal inputs, then translate the body in topological order.
         for (i, nm) in sg.input_names.iter().enumerate() {
             if !nm.is_empty() {
-                self.env.insert(nm.clone(), inputs[i]);
+                self.bind_raw(nm.clone(), inputs[i]);
             }
         }
         for node in &sg.nodes {
@@ -3046,12 +3089,14 @@ impl<'a> TranslationContext<'a> {
         }
         // Restore the enclosing scope.
         for nm in &body_names {
-            self.env.remove(nm);
+            if let Some(raw) = self.env.remove(nm) {
+                self.drop_env_ref(raw.ctx as usize);
+            }
             self.frozen_views.remove(nm);
         }
         self.frozen_views.extend(saved_frozen);
         for (k, v) in saved {
-            self.env.insert(k, v);
+            self.bind_raw(k, v);
         }
         Ok(outs)
     }
@@ -3210,7 +3255,7 @@ impl<'a> TranslationContext<'a> {
     /// rows). `raw` is a borrowed handle owned by the trace arena.
     pub(crate) fn seed(&mut self, name: String, raw: mlxsys::mlx_array) {
         self.frozen_views.remove(&name);
-        self.env.insert(name, raw);
+        self.bind_raw(name, raw);
     }
 
     /// The raw handle bound to `name` in the env, if any (compiled-closure output collection).
@@ -3281,9 +3326,175 @@ impl<'a> TranslationContext<'a> {
 
     pub(crate) fn translate_nodes(&mut self, nodes: &[NodeDesc]) -> Result<(), MlxError> {
         for node in nodes {
+            let start = self.arena.len();
             crate::registry::translate(self, node)?;
+            if let Some(schedule) = self.release_plan.clone()
+                && !self.is_capturing()
+            {
+                if let Some(names) = schedule.get(&(node as *const NodeDesc as usize)) {
+                    for name in names {
+                        self.release_value(name);
+                    }
+                }
+                self.release_node_temporaries(start);
+            }
         }
         Ok(())
+    }
+
+    /// Drop handler-internal handles created since arena slot `start` that nothing can name
+    /// anymore. Consumers already hold their lazy inputs, so the only effect is that evaluated
+    /// temporaries (casts, routed copies, packed scratch) stop pinning device memory until the
+    /// boundary.
+    fn release_node_temporaries(&mut self, start: usize) {
+        // Usually a handful of new slots against a few hundred live names: a linear scan
+        // without hashing keeps eager decode overhead negligible.
+        let mut fresh: Vec<(usize, usize)> = (start..self.arena.len())
+            .filter_map(|slot| {
+                self.arena[slot]
+                    .as_ref()
+                    .map(|a| (a.as_raw().ctx as usize, slot))
+            })
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        fresh.retain(|(key, _)| !self.env_refs.contains_key(key));
+        if fresh.is_empty() {
+            return;
+        }
+        let live = self
+            .astype_cache
+            .values()
+            .chain(self.temporary_arrays.values())
+            .chain(self.input_writebacks.iter().map(|w| &w.array))
+            .chain(self.deferred_checks.iter().map(|(flag, _)| flag))
+            .chain(self.compiled_workspace_guards.iter());
+        for value in live {
+            let key = value.ctx as usize;
+            fresh.retain(|&(fresh_key, _)| fresh_key != key);
+            if fresh.is_empty() {
+                return;
+            }
+        }
+        for &(key, slot) in &fresh {
+            if self.arena_slots.get(&key) == Some(&slot) {
+                self.arena_slots.remove(&key);
+            }
+            self.env_refs.remove(&key);
+            self.arena[slot] = None;
+        }
+        if !self.astype_cache.is_empty() {
+            // Freed handle addresses may be reused; stale cast-CSE keys must not match them.
+            self.astype_cache
+                .retain(|(source, _), _| fresh.iter().all(|&(key, _)| key != *source));
+        }
+    }
+
+    /// Schedule each internal intermediate's handle to drop after its final reader. Mid-graph
+    /// host reads evaluate the prefix built so far; without this every activation in that prefix
+    /// stays pinned until the boundary, which for long prompts exceeds the packed weights.
+    fn plan_releases(&mut self, nodes: &[NodeDesc]) {
+        self.release_plan = None;
+        if std::env::var_os("ONNXRUNTIME_EP_MLX_NO_EAGER_RELEASE")
+            .is_some_and(|value| value != "0" && !value.is_empty())
+        {
+            return;
+        }
+        let identity = (nodes.as_ptr() as usize, nodes.len());
+        if let Some((pointer, len, schedule)) = &self.plan.release_schedule
+            && (*pointer, *len) == identity
+        {
+            self.release_plan = Some(schedule.clone());
+            return;
+        }
+        fn visit<'n>(node: &'n NodeDesc, out: &mut Vec<&'n str>) {
+            out.extend(node.inputs.iter().map(|value| value.name.as_str()));
+            node.visit_runtime_dependencies(&mut |value| out.push(value.name.as_str()));
+            for subgraph in &node.subgraphs {
+                out.extend(subgraph.output_names.iter().map(String::as_str));
+                for body in &subgraph.nodes {
+                    visit(body, out);
+                }
+            }
+        }
+        let mut last = HashMap::<&str, usize>::new();
+        let mut schedule = HashMap::<usize, Vec<String>>::new();
+        let mut names = Vec::new();
+        for (index, node) in nodes.iter().enumerate() {
+            names.clear();
+            visit(node, &mut names);
+            for &name in &names {
+                if !name.is_empty() {
+                    last.insert(name, index);
+                }
+            }
+        }
+        for (index, node) in nodes.iter().enumerate() {
+            for output in &node.outputs {
+                if output.name.is_empty()
+                    || output.external
+                    || self.patched_alias_outputs.contains(&output.name)
+                {
+                    continue;
+                }
+                let dies = last
+                    .get(output.name.as_str())
+                    .copied()
+                    .unwrap_or(index)
+                    .max(index);
+                schedule
+                    .entry(&nodes[dies] as *const NodeDesc as usize)
+                    .or_default()
+                    .push(output.name.clone());
+            }
+        }
+        let schedule = std::sync::Arc::new(schedule);
+        self.plan.release_schedule = Some((identity.0, identity.1, schedule.clone()));
+        self.release_plan = Some(schedule);
+    }
+
+    fn release_value(&mut self, name: &str) {
+        if self.kv_deltas.contains_key(name) {
+            return;
+        }
+        let Some(handle) = self.env.remove(name) else {
+            return;
+        };
+        self.frozen_views.remove(name);
+        self.float8_formats.remove(name);
+        let key = handle.ctx as usize;
+        if !self.drop_env_ref(key) {
+            return;
+        }
+        let pinned = self
+            .astype_cache
+            .values()
+            .any(|value| value.ctx as usize == key)
+            || self
+                .temporary_arrays
+                .values()
+                .any(|value| value.ctx as usize == key)
+            || self
+                .input_writebacks
+                .iter()
+                .any(|w| w.array.ctx as usize == key)
+            || self
+                .deferred_checks
+                .iter()
+                .any(|(value, _)| value.ctx as usize == key)
+            || self
+                .compiled_workspace_guards
+                .iter()
+                .any(|value| value.ctx as usize == key);
+        if pinned {
+            return;
+        }
+        if let Some(slot) = self.arena_slots.remove(&key) {
+            // The freed handle address may be reused; stale cast-CSE keys must not match it.
+            self.astype_cache.retain(|(source, _), _| *source != key);
+            self.arena[slot] = None;
+        }
     }
 
     pub(crate) fn region_call_context(
@@ -3353,6 +3564,7 @@ impl<'a> TranslationContext<'a> {
         let tr = crate::trace::tracer();
         self.deferred_checks.clear();
         self.defer_checks = true;
+        self.plan_releases(&nodes);
         let mut result = {
             let _phase = tr.phase("translate");
             if let Some(schedule) = &mut schedule {
@@ -3411,6 +3623,9 @@ impl<'a> TranslationContext<'a> {
         self.frozen_views.clear();
         self.input_writebacks.clear();
         self.arena.clear();
+        self.arena_slots.clear();
+        self.env_refs.clear();
+        self.release_plan = None;
         let mut device_outputs = !ext.is_empty()
             && writebacks.is_empty()
             && check_messages.is_empty()
@@ -3944,6 +4159,74 @@ fn verify_deferred_checks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eager_translation_releases_dead_intermediates_and_keeps_aliases() {
+        let output = |name: &str, external: bool| OutRef {
+            name: name.into(),
+            external,
+            ctx_index: 0,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        };
+        let unary = |op: &str, input: &str, out: OutRef| {
+            let mut node = NodeDesc::new(
+                op.into(),
+                "".into(),
+                13,
+                crate::registry::CompileShapeSafety::EagerOnly {
+                    reason: "release regression",
+                },
+            );
+            node.inputs = vec![TensorRef {
+                name: input.into(),
+                source: Src::Intermediate,
+                ..TensorRef::absent()
+            }];
+            node.outputs = vec![out];
+            node
+        };
+        let nodes = vec![
+            unary("Neg", "x", output("a", false)),
+            unary("Neg", "a", output("b", false)),
+            unary("Identity", "b", output("y", true)),
+        ];
+        let stream = crate::mlx::Stream::new_default_cpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let data = [1.0f32, -2.0];
+        let x = ctx.keep(Array::from_data(
+            data.as_ptr().cast(),
+            &[2],
+            mlxsys::mlx_dtype__MLX_FLOAT32,
+        ));
+        ctx.bind(&output("x", false), x);
+        ctx.plan_releases(&nodes);
+        let schedule = ctx.release_plan.clone().unwrap();
+        ctx.plan_releases(&nodes);
+        assert!(std::sync::Arc::ptr_eq(
+            &schedule,
+            ctx.release_plan.as_ref().unwrap()
+        ));
+        ctx.translate_nodes(&nodes).unwrap();
+        assert!(
+            ctx.env.contains_key("x"),
+            "graph inputs are not node outputs"
+        );
+        for dead in ["a", "b"] {
+            assert!(!ctx.env.contains_key(dead), "{dead} should be released");
+        }
+        // Only the input and the external output (shared with its Identity source) survive.
+        assert_eq!(ctx.arena.iter().filter(|slot| slot.is_some()).count(), 2);
+        let y = ctx.contiguous_eval(ctx.env["y"]).unwrap();
+        let y = unsafe { std::slice::from_raw_parts(mlxsys::mlx_array_data_float32(y), 2) };
+        assert_eq!(y, [1.0, -2.0]);
+    }
 
     #[test]
     fn input_writeback_rows_are_checked_sorted_and_coalesced() {
