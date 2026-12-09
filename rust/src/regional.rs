@@ -963,6 +963,45 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn session_compile_policy_disables_all_capture_without_changing_other_plans() {
+        let planned = || {
+            let mut plan = crate::engine::Plan::new(mixed());
+            plan.regional = Schedule::build_for_test(&plan.nodes);
+            assert!(
+                plan.regional.is_some(),
+                "the regression must start with a real captured region"
+            );
+            plan.compiled.enabled = true;
+            plan.prefill.enabled = true;
+            plan.general.enabled = true;
+            plan
+        };
+        let mut disabled = planned();
+        let mut independent = planned();
+        crate::runtime::CompileOptions {
+            enable_compile: false,
+        }
+        .apply(&mut disabled);
+        assert!(
+            !disabled.compiled.enabled && !disabled.prefill.enabled && !disabled.general.enabled
+        );
+        assert!(disabled.regional.is_none());
+        assert!(independent.regional.is_some());
+        // Enabling compilation must not promote a family rejected by its own guard.
+        independent.compiled.enabled = false;
+        crate::runtime::CompileOptions {
+            enable_compile: true,
+        }
+        .apply(&mut independent);
+        assert!(!independent.compiled.enabled);
+        assert!(
+            independent.prefill.enabled
+                && independent.general.enabled
+                && independent.regional.is_some()
+        );
+    }
+
     fn numeric_constant(elements: Option<usize>) -> NodeDesc {
         let mut constant = node("Constant", vec![], &[("C", false)]);
         if let Some(elements) = elements {
