@@ -1,5 +1,12 @@
 //! Explicit per-Compute resource views; admission stays in the host's cold factory.
 use crate::sys::ort;
+// Stock ORT has no immutable source API; retain the same Plan type without
+// manufacturing source imports or hot-path work in that build.
+#[cfg_attr(not(any(nxrt_resources, test)), allow(dead_code))]
+mod immutable_cache;
+pub(crate) use immutable_cache::ImmutableInputCache;
+#[cfg(nxrt_resources)]
+use immutable_cache::ImmutableInputKey;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
@@ -401,16 +408,18 @@ impl OperationResources {
         index: usize,
         shape: &[i32],
         dtype: crate::sys::mlx::mlx_dtype,
-        cache: &mut std::collections::HashMap<ImmutableInputKey, Vec<ImmutableInput>>,
+        cache: &mut ImmutableInputCache,
     ) -> Result<Option<crate::sys::mlx::mlx_array>, String> {
         #[cfg(not(nxrt_resources))]
         {
-            let _ = (index, shape, dtype, cache);
+            let _ = (shape, dtype);
+            cache.forget(index);
             Ok(None)
         }
         #[cfg(nxrt_resources)]
         unsafe {
             let Some(native) = &self.native else {
+                cache.forget(index);
                 return Ok(None);
             };
             let mut info: ort::NxrtSourceInfo = std::mem::zeroed();
@@ -425,6 +434,7 @@ impl OperationResources {
                 "inspect immutable input source",
             )?;
             if info.present == 0 {
+                cache.forget(index);
                 return Ok(None);
             }
             let key = ImmutableInputKey {
@@ -433,11 +443,8 @@ impl OperationResources {
                 bytes: info.view_bytes,
                 dtype,
             };
-            if let Some(input) = cache
-                .get(&key)
-                .and_then(|entries| entries.iter().find(|input| input.shape == shape))
-            {
-                return Ok(Some(input.array.as_raw()));
+            if let Some(array) = cache.get_or_bind(index, &key, shape) {
+                return Ok(Some(array.as_raw()));
             }
             // This is a descriptor only: CPU accepts float64, which Metal rejects
             // even before evaluation. Import preserves the actual execution stream.
@@ -494,13 +501,13 @@ impl OperationResources {
                         shape,
                     );
                     let raw = array.as_raw();
-                    cache.entry(key).or_default().push(ImmutableInput {
-                        shape: shape.to_vec(),
-                        array,
-                    });
+                    cache.insert(index, key, shape, array);
                     Ok(Some(raw))
                 }
-                1 => Ok(None), // NXRT_ARENA_UNSUPPORTED: scoped copy remains valid.
+                1 => {
+                    cache.forget(index);
+                    Ok(None) // NXRT_ARENA_UNSUPPORTED: scoped copy remains valid.
+                }
                 _ => Err(native_error("import immutable input", status, &error)),
             }
         }
@@ -706,23 +713,6 @@ unsafe extern "C" fn release_source_owner(raw: *mut std::ffi::c_void) {
             eprintln!("{error}");
         }
     }));
-}
-
-/// Exact immutable source specialization. Owning cached arrays prevent source
-/// identity reuse; mutable/unknown inputs never receive a key.
-#[derive(Eq, PartialEq, Hash)]
-pub(crate) struct ImmutableInputKey {
-    identity: u64,
-    offset: u64,
-    bytes: u64,
-    dtype: crate::sys::mlx::mlx_dtype,
-}
-
-pub(crate) struct ImmutableInput {
-    #[cfg(nxrt_resources)]
-    shape: Vec<i32>,
-    #[cfg(nxrt_resources)]
-    array: crate::mlx::Array,
 }
 
 /// An original host owner shared by the cache entry, escaped Data and MTLBuffer.
