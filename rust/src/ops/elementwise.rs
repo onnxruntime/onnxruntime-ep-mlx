@@ -277,13 +277,14 @@ fn mod_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
             zeros,
             "MLX: Mod integer divisor must not contain zero; supply nonzero divisors".to_string(),
         )?;
+        let one = ctx.scalar_i64(1);
+        let one = ctx.astype(one, ctx.dtype_of(b))?;
+        let b = ctx.where_(zeros, one, b)?;
         let b = if is_signed_integer(dtype) {
             // MIN % -1 is zero, but evaluating the native signed division can overflow.
             let minus_one = ctx.scalar_i64(-1);
             let minus_one = ctx.astype(minus_one, ctx.dtype_of(b))?;
             let unit_divisor = ctx.binary(mlx::mlx_equal, b, minus_one)?;
-            let one = ctx.scalar_i64(1);
-            let one = ctx.astype(one, ctx.dtype_of(b))?;
             ctx.where_(unit_divisor, one, b)?
         } else {
             b
