@@ -1,0 +1,22 @@
+{
+  "base_commit": "d9f87534b1469b86e4ee122eaafeb929cda95c50",
+  "core_source_commit": "05250090e8a2c23a7fc41f70e11c6b4bbb7a85ae",
+  "plugin_sha256": "cff161515f78b66dd3a1873315de6a9bec3cf0ac0537f7ab0238ec4e5c873bb4",
+  "host_sha256": "51c4a4b9a51279cc4d1791694a1b8ce015600ba5181990f58ef2519db5413eb4",
+  "host": "Apple M1 Max; macOS 27.0.1",
+  "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "source_sha256": {
+    "rust/src/runtime.rs": "4e266765cfe1e5379abeb2ebbc253191a3eb5dd65821d679e7f3316eff320912",
+    "rust/src/regional.rs": "7310f8f439296c6e21548d757716814ec14028f1e24a1cf7e18a3567423f3f6c"
+  },
+  "sha256": {
+    "tests.log.gz": "52e646118d6944d488523790dcfe771f07bcec0ca540835300b8394c940e056e",
+    "clippy.log.gz": "1a4e8448d2df61c66ef396f1b216ef4d338ed9977ebb301c95d7884d32532e5c",
+    "valid.log.gz": "23a88aa317c51c477a21399dae80ee1c1ae994a8d202eccba966cbcc9533fffe",
+    "valid.trace.json.gz": "e9cb82701dc1ec92a9efbf6795ec4b41f3c86e62123c9e6e4136e318e6e2b8f6",
+    "invalid.log.gz": "7597d8e5f3fc2362157eb388f19c0cfd51c7af06359176032a920d9b568741f1",
+    "invalid.trace.json.gz": "4c90a861f47dac58e5904348a3c5100078c041c788645e51f9b0a8984aea4e1b",
+    "default.log.gz": "5b412ecdc7dc5ac9c55e2ac62ee70aaa5fd61f71e6013a780ccbc2e4457986e4",
+    "default.trace.json.gz": "66a6e438b3660a98123d29e1da37a8a50827a0ff2def12c73e84efba7e094db7"
+  }
+}

@@ -22,6 +22,18 @@ pub(crate) struct CompileOptions {
     pub enable_compile: bool,
 }
 
+impl CompileOptions {
+    /// Apply the session-wide off switch to every capture family before publishing a plan.
+    pub(crate) fn apply(&self, plan: &mut Plan) {
+        if !self.enable_compile {
+            plan.compiled.enabled = false;
+            plan.prefill.enabled = false;
+            plan.general.enabled = false;
+            plan.regional = None;
+        }
+    }
+}
+
 /// Allocate ORT compute-info callback state for compiled fused subgraphs.
 ///
 /// # Safety
@@ -47,11 +59,7 @@ pub(crate) unsafe fn compile(
             match plan_builder::build_plan(api, graph, fused_node, host.has_immutable_source_api())
             {
                 Ok(mut plan) => {
-                    if !options.enable_compile {
-                        plan.compiled.enabled = false;
-                        plan.prefill.enabled = false;
-                        plan.general.enabled = false;
-                    }
+                    options.apply(&mut plan);
                     *node_compute_infos.add(index) = SubgraphComputeInfo::new(ort_api, host, plan)
                         as *mut ort::OrtNodeComputeInfo;
                 }
