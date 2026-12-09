@@ -576,8 +576,7 @@ impl CompiledSubgraph {
 /// Persistent per-subgraph MLX state: the topo-ordered nodes plus the persistent cache of
 /// wrapped/repacked constant arrays (keyed by name, reused across runs — freed with the plan).
 pub struct Plan {
-    pub(crate) immutable_inputs:
-        HashMap<crate::resources::ImmutableInputKey, Vec<crate::resources::ImmutableInput>>,
+    pub(crate) immutable_inputs: crate::resources::ImmutableInputCache,
     /// One immutable mathematical fact per binding. Declared before `nodes`
     /// so keys are dropped before the nodes' retained owned payloads.
     pub(crate) binary_scale_facts: HashMap<BinaryScaleBindingKey, bool>,
@@ -878,7 +877,7 @@ impl Plan {
             cache: HashMap::new(),
             binary_scale_facts: HashMap::new(),
             shared_initializers: Vec::new(),
-            immutable_inputs: HashMap::new(),
+            immutable_inputs: Default::default(),
             native_attention_decode,
             dedicated_decode_stream: dedicated_decode_stream && !requires_cpu_stream,
             requires_cpu_stream,

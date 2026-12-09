@@ -418,6 +418,15 @@ work keep it alive independently of cache eviction. Inputs without a registered
 stable owner stay invocation-bounded under nxrt; a Mach pin cannot replace their
 original allocator or charge. Stock ORT keeps its existing VM identity/pin path.
 
+Immutable source imports retain one current binding per compiled input position,
+matching source identity, offset, byte extent, dtype, and shape. Current aliases
+share an owner. Rotating a source view replaces that position instead of retaining
+all historical views; an import error preserves the previous binding. Inputs
+without an immutable source certificate release their cached binding and use the
+existing wrapping/copy path. Stationary hits use a direct position lookup without
+new owner retention or quota requests. Escaped MLX data retains its original
+backing independently, so this bounds cache ownership, not total device memory.
+
 Physical lifetime is not immutable content or permission for overlapping host
 writes. The existing synchronous borrowed-input completion barrier remains
 required. Native allocation-release contexts must not own the compiled plan
