@@ -1425,16 +1425,23 @@ impl<'a> TranslationContext<'a> {
             Some(old) if old.ctx as usize == key => {}
             old => {
                 *self.env_refs.entry(key).or_default() += 1;
-                if let Some(old) = old
-                    && let Some(count) = self.env_refs.get_mut(&(old.ctx as usize))
-                {
-                    *count -= 1;
-                    if *count == 0 {
-                        self.env_refs.remove(&(old.ctx as usize));
-                    }
+                if let Some(old) = old {
+                    self.drop_env_ref(old.ctx as usize);
                 }
             }
         }
+    }
+
+    fn drop_env_ref(&mut self, key: usize) -> bool {
+        let Some(count) = self.env_refs.get_mut(&key) else {
+            return false;
+        };
+        *count -= 1;
+        if *count != 0 {
+            return false;
+        }
+        self.env_refs.remove(&key);
+        true
     }
 
     fn boundary_array(
@@ -1800,7 +1807,7 @@ impl<'a> TranslationContext<'a> {
                         return Ok(raw);
                     }
                     let raw = self.keep_input(array);
-                    self.env.insert(r.name.clone(), raw);
+                    self.bind_raw(r.name.clone(), raw);
                     return Ok(raw);
                 }
                 let (data, shape, dtype) = self.read_ctx_input(r.ctx_index)?;
@@ -1827,7 +1834,7 @@ impl<'a> TranslationContext<'a> {
                         let borrowed = std::mem::ManuallyDrop::new(Array::from_raw(imported));
                         self.plan.cache.insert(r.name.clone(), borrowed.retained()?);
                     } else {
-                        self.env.insert(r.name.clone(), imported);
+                        self.bind_raw(r.name.clone(), imported);
                     }
                     return Ok(imported);
                 }
@@ -1897,14 +1904,14 @@ impl<'a> TranslationContext<'a> {
                     if let Some((array, _)) = wrap {
                         self.borrowed_runtime_inputs = true;
                         let raw = array.as_raw();
-                        self.env.insert(r.name.clone(), raw);
+                        self.bind_raw(r.name.clone(), raw);
                         return Ok(raw);
                     }
                     // Owned small inputs can outlive Compute; borrowed large inputs still require
                     // synchronous evaluation before ORT may reuse their zero-copy buffers.
                     let arr = self.runtime_input_array(data, &ishape, dtype);
                     let raw = self.keep_input(arr);
-                    self.env.insert(r.name.clone(), raw);
+                    self.bind_raw(r.name.clone(), raw);
                     Ok(raw)
                 }
             }
@@ -3061,7 +3068,7 @@ impl<'a> TranslationContext<'a> {
         // Bind formal inputs, then translate the body in topological order.
         for (i, nm) in sg.input_names.iter().enumerate() {
             if !nm.is_empty() {
-                self.env.insert(nm.clone(), inputs[i]);
+                self.bind_raw(nm.clone(), inputs[i]);
             }
         }
         for node in &sg.nodes {
@@ -3082,7 +3089,9 @@ impl<'a> TranslationContext<'a> {
         }
         // Restore the enclosing scope.
         for nm in &body_names {
-            self.env.remove(nm);
+            if let Some(raw) = self.env.remove(nm) {
+                self.drop_env_ref(raw.ctx as usize);
+            }
             self.frozen_views.remove(nm);
         }
         self.frozen_views.extend(saved_frozen);
@@ -3246,7 +3255,7 @@ impl<'a> TranslationContext<'a> {
     /// rows). `raw` is a borrowed handle owned by the trace arena.
     pub(crate) fn seed(&mut self, name: String, raw: mlxsys::mlx_array) {
         self.frozen_views.remove(&name);
-        self.env.insert(name, raw);
+        self.bind_raw(name, raw);
     }
 
     /// The raw handle bound to `name` in the env, if any (compiled-closure output collection).
@@ -3455,14 +3464,9 @@ impl<'a> TranslationContext<'a> {
         self.frozen_views.remove(name);
         self.float8_formats.remove(name);
         let key = handle.ctx as usize;
-        let Some(count) = self.env_refs.get_mut(&key) else {
-            return;
-        };
-        *count -= 1;
-        if *count > 0 {
+        if !self.drop_env_ref(key) {
             return;
         }
-        self.env_refs.remove(&key);
         let pinned = self
             .astype_cache
             .values()
@@ -3478,7 +3482,11 @@ impl<'a> TranslationContext<'a> {
             || self
                 .deferred_checks
                 .iter()
-                .any(|(value, _)| value.ctx as usize == key);
+                .any(|(value, _)| value.ctx as usize == key)
+            || self
+                .compiled_workspace_guards
+                .iter()
+                .any(|value| value.ctx as usize == key);
         if pinned {
             return;
         }
