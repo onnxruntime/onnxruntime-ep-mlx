@@ -281,6 +281,26 @@ fn packed_capture_candidate(node: &NodeDesc) -> bool {
 fn opaque_inputs(node: &NodeDesc) -> bool {
     node.qdq.is_some() || node.lut4.is_some() || node.packed_weight.is_some()
 }
+// Numeric list attributes own Vec payloads too. Bound their aggregate before
+// any template clone; this is a cold major-copy guard, not runtime accounting.
+// Larger literals retain their existing eager lowering.
+const MAX_CAPTURE_NUMERIC_ATTRIBUTE_ELEMENTS: usize = 4096;
+fn numeric_attribute_admission(node: &NodeDesc) -> Result<(), &'static str> {
+    let elements = node
+        .int_arrays
+        .values()
+        .map(Vec::len)
+        .chain(node.float_arrays.values().map(Vec::len))
+        .try_fold(0usize, |total, len| total.checked_add(len))
+        .ok_or("numeric attribute element count overflows; keep this node eager")?;
+    if elements > MAX_CAPTURE_NUMERIC_ATTRIBUTE_ELEMENTS {
+        return Err(
+            "numeric attributes exceed the 4096-element template-copy limit; keep this node eager",
+        );
+    }
+    Ok(())
+}
+
 // Inspect borrowed structure BEFORE cloning. Constant tensor attributes own
 // Vec payloads, and nested bodies can contain arbitrarily large literals.
 // They remain eager boundaries; genuine InitData owners use Arc instead.
@@ -289,6 +309,15 @@ fn structurally_eligible(node: &NodeDesc, gpu_lazy: bool) -> bool {
         && node.tensors.is_empty()
         && (!opaque_inputs(node) || packed_capture_candidate(node))
         && crate::registry::semantic_state(node) == SemanticState::Stateless
+        && numeric_attribute_admission(node)
+            .map_err(|reason| {
+                log::debug!(
+                    "regional capture boundary #{} {}: {reason}",
+                    node.node_id,
+                    node.op_type
+                );
+            })
+            .is_ok()
         && (node.compile_shape_safety.allows_shape_keyed()
             || packed_capture_candidate(node)
             || gpu_lazy)
@@ -932,6 +961,93 @@ mod tests {
                 &[("Y", true)],
             ),
         ]
+    }
+
+    fn numeric_constant(elements: Option<usize>) -> NodeDesc {
+        let mut constant = node("Constant", vec![], &[("C", false)]);
+        if let Some(elements) = elements {
+            constant
+                .float_arrays
+                .insert("value_floats".into(), vec![1.; elements]);
+        } else {
+            constant.floats.insert("value_float".into(), 1.);
+        }
+        constant
+    }
+
+    #[test]
+    fn regional_numeric_constants_join_their_consumers() {
+        for elements in [None, Some(0), Some(MAX_CAPTURE_NUMERIC_ATTRIBUTE_ELEMENTS)] {
+            let constant = numeric_constant(elements);
+            assert_eq!(
+                crate::registry::semantic_state(&constant),
+                SemanticState::Stateless
+            );
+            let mut nodes = mixed();
+            nodes.insert(2, constant);
+            nodes[4].inputs[1] = input("C", Src::Intermediate, 0);
+            let schedule = Schedule::build_for_test(&nodes).unwrap();
+            assert_eq!(schedule.regions.len(), 1);
+            assert_eq!(schedule.regions[0].schema.range, 1..5);
+            assert_eq!(schedule.captured_outputs(), ["Y"]);
+            assert!(
+                schedule.regions[0]
+                    .state
+                    .template
+                    .plan
+                    .borrow()
+                    .nodes
+                    .iter()
+                    .any(|node| node.op_type == "Constant")
+            );
+        }
+    }
+
+    #[test]
+    fn regional_large_numeric_literals_keep_only_the_literal_eager() {
+        let mut nodes = mixed();
+        nodes.insert(
+            2,
+            numeric_constant(Some(MAX_CAPTURE_NUMERIC_ATTRIBUTE_ELEMENTS + 1)),
+        );
+        nodes[4].inputs[1] = input("C", Src::Intermediate, 0);
+        let schedule = Schedule::build_for_test(&nodes).unwrap();
+        assert_eq!(
+            schedule
+                .regions
+                .iter()
+                .map(|region| region.schema.range.clone())
+                .collect::<Vec<_>>(),
+            [1..2, 3..5]
+        );
+        assert!(schedule.regions.iter().all(|region| {
+            region
+                .state
+                .template
+                .plan
+                .borrow()
+                .nodes
+                .iter()
+                .all(|node| node.op_type != "Constant")
+        }));
+        assert!(
+            schedule.regions[1]
+                .schema
+                .arguments
+                .iter()
+                .any(|input| input.name == "C")
+        );
+        // Bound the aggregate, rather than independently admitting every list.
+        let mut combined = numeric_constant(Some(MAX_CAPTURE_NUMERIC_ATTRIBUTE_ELEMENTS));
+        combined.int_arrays.insert("extra".into(), vec![0]);
+        assert!(numeric_attribute_admission(&combined).is_err());
+        assert_eq!(
+            Schedule::build_for_test(&mixed()).unwrap().regions[0]
+                .schema
+                .range,
+            1..4,
+            "large-literal rejection must not poison subsequent healthy schedules"
+        );
     }
 
     #[test]
