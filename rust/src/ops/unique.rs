@@ -488,6 +488,7 @@ mod tests {
         ));
         let mut parent = NodeDesc::new("If".into(), "".into(), 13, CompileShapeSafety::Shapeless);
         parent.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "then_branch".into(),
             input_names: vec![],
             output_names: vec![],

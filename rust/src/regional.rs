@@ -3,13 +3,15 @@
 //! Parent TranslationContext stays alive. Trace callbacks can touch only an
 //! independently owned template, never the parent's Plan, cache or env.
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
 
-use crate::engine::{MlxError, NodeDesc, Plan, Src, TensorRef, TranslationContext};
+use crate::engine::{
+    CaptureDeferral, MlxError, NodeDesc, Plan, Src, TensorRef, TranslationContext,
+};
 use crate::mlx::{Closure, VectorArray};
 use crate::registry::SemanticState;
 use crate::sys::{mlx as mlxsys, ort};
@@ -18,11 +20,43 @@ pub(crate) struct Schedule {
     regions: Vec<Region>,
 }
 
+/// Diagnostic structural cost gate, read once while constructing each schedule.
+/// Counts ONNX nodes, including views/constants: this is an explicit A/B knob,
+/// not an estimate of GPU work or a model-specific performance promise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RegionPolicy {
+    minimum_nodes: usize,
+}
+impl Default for RegionPolicy {
+    fn default() -> Self {
+        Self { minimum_nodes: 1 }
+    }
+}
+impl RegionPolicy {
+    fn parse_minimum(value: &str) -> Result<Self, String> {
+        let minimum_nodes = value.parse::<usize>().ok().filter(|n| (1..=4096).contains(n))
+            .ok_or_else(|| "ONNXRUNTIME_EP_MLX_MIN_REGION_NODES must be an integer in 1..=4096; unset it to retain the default policy".to_string())?;
+        Ok(Self { minimum_nodes })
+    }
+    fn from_environment() -> Result<Self, String> {
+        match std::env::var("ONNXRUNTIME_EP_MLX_MIN_REGION_NODES") {
+            Ok(value) => Self::parse_minimum(&value),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(error) => Err(format!(
+                "ONNXRUNTIME_EP_MLX_MIN_REGION_NODES is not valid UTF-8: {error}; unset it before constructing the plan"
+            )),
+        }
+    }
+}
+
 struct Schema {
     range: Range<usize>,
     arguments: Vec<TensorRef>,
     fixed_initializers: Vec<TensorRef>,
     outputs: Vec<String>,
+    /// Immutable count from the actual parameterized template, computed once.
+    packed_nodes: usize,
+    gpu_lazy: Option<crate::ops::packed::GpuLazyRegion>,
 }
 impl Schema {
     /// Retain only explicitly certified fixed bindings, not a copy of Parent's
@@ -66,20 +100,53 @@ struct RegionState {
     fixed_bound: bool,
 }
 type ShapeSignature = Vec<(mlxsys::mlx_dtype, Vec<i64>)>;
+struct ShapeEntry {
+    signature: ShapeSignature,
+    traceable: bool,
+}
 #[derive(Default)]
 struct ShapeCache {
-    signatures: Vec<ShapeSignature>,
+    signatures: Vec<ShapeEntry>,
 }
 impl ShapeCache {
-    fn admit(&mut self, key: ShapeSignature) -> bool {
-        if self.signatures.contains(&key) {
+    fn admit(&mut self, key: &ShapeSignature) -> bool {
+        if let Some(entry) = self.signatures.iter().find(|entry| &entry.signature == key) {
+            return entry.traceable;
+        }
+        let entry = ShapeEntry {
+            signature: key.clone(),
+            traceable: true,
+        };
+        if self.signatures.len() < crate::compiled::MAX_COMPILED_SPECIALIZATIONS {
+            self.signatures.push(entry);
             return true;
         }
-        if self.signatures.len() >= crate::compiled::MAX_COMPILED_SPECIALIZATIONS {
-            return false;
+        // Expected Host-data deferrals produced no executable. Reuse their
+        // bounded slots before evicting or denying any usable specialization.
+        if let Some(rejected) = self.signatures.iter_mut().find(|entry| !entry.traceable) {
+            *rejected = entry;
+            return true;
         }
-        self.signatures.push(key);
-        true
+        false
+    }
+    fn decline(&mut self, key: &ShapeSignature) {
+        if let Some(entry) = self
+            .signatures
+            .iter_mut()
+            .find(|entry| &entry.signature == key)
+        {
+            entry.traceable = false;
+        }
+    }
+    fn retire_native_signatures(&mut self) {
+        // Dropping this family's native closure invalidates every executable
+        // key. Keep only bounded rejection facts, not fictitious native hits.
+        self.signatures.retain(|entry| !entry.traceable);
+    }
+    fn is_declined(&self, key: &ShapeSignature) -> bool {
+        self.signatures
+            .iter()
+            .any(|entry| &entry.signature == key && !entry.traceable)
     }
 }
 
@@ -115,6 +182,7 @@ struct Template {
     traces: Cell<u64>,
     guards: Cell<usize>,
     last_error: RefCell<Option<String>>,
+    deferral: Cell<Option<CaptureDeferral>>,
 }
 #[derive(Clone, Copy)]
 struct Call {
@@ -145,7 +213,10 @@ fn fixed_context_initializer(input: &TensorRef) -> bool {
 
 /// Keep genuine owned and certified context initializers constant. Every other
 /// external binding is parameterized so Parent's name cache cannot shadow it.
-fn parameterized(nodes: &[NodeDesc]) -> (Vec<NodeDesc>, Vec<TensorRef>, Vec<TensorRef>) {
+fn parameterized(
+    nodes: &[NodeDesc],
+    gpu_lazy: &[bool],
+) -> (Vec<NodeDesc>, Vec<TensorRef>, Vec<TensorRef>) {
     let produced: HashSet<_> = nodes
         .iter()
         .flat_map(|n| n.outputs.iter().map(|o| o.name.as_str()))
@@ -154,19 +225,19 @@ fn parameterized(nodes: &[NodeDesc]) -> (Vec<NodeDesc>, Vec<TensorRef>, Vec<Tens
     let mut args = Vec::new();
     let mut fixed = Vec::new();
     let mut template = nodes.to_vec();
-    for node in &mut template {
-        for input in &mut node.inputs {
+    for (index, node) in template.iter_mut().enumerate() {
+        node.visit_runtime_dependencies_mut(&mut |input| {
             if input.source == Src::Absent
                 || owned_initializer(input)
                 || produced.contains(input.name.as_str())
             {
-                continue;
+                return;
             }
             if fixed_context_initializer(input) {
                 if seen.insert(input.name.clone()) {
                     fixed.push(input.clone());
                 }
-                continue;
+                return;
             }
             if seen.insert(input.name.clone()) {
                 let mut argument = input.clone();
@@ -182,73 +253,229 @@ fn parameterized(nodes: &[NodeDesc]) -> (Vec<NodeDesc>, Vec<TensorRef>, Vec<Tens
             input.constant = false;
             input.shape_const = false;
             input.init = None;
+        });
+        // Only the independent template gains this capability. The original
+        // whole-plan descriptor remains EagerOnly and keeps its atomic proof.
+        if gpu_lazy.get(index).copied().unwrap_or(false) {
+            node.compile_shape_safety = crate::registry::CompileShapeSafety::ShapeKeyedOnly {
+                reason: "exclusive GPU-lazy packed producer cannot escape this exact-shape template",
+            };
+        } else if packed_capture_candidate(node) {
+            node.compile_shape_safety = crate::registry::CompileShapeSafety::ShapeKeyedOnly {
+                reason: "packed Metal dispatch metadata is specialized to the full input shapes",
+            };
         }
     }
     (template, args, fixed)
 }
 
+fn packed_capture_candidate(node: &NodeDesc) -> bool {
+    node.qdq.is_none()
+        && node.lut4.is_none()
+        && node
+            .packed_weight
+            .as_ref()
+            .is_some_and(|pattern| pattern.supports_regional_capture(node))
+}
+
 fn opaque_inputs(node: &NodeDesc) -> bool {
     node.qdq.is_some() || node.lut4.is_some() || node.packed_weight.is_some()
 }
-fn opaque_tree(node: &NodeDesc) -> bool {
-    opaque_inputs(node)
-        || node
-            .subgraphs
-            .iter()
-            .any(|body| body.nodes.iter().any(opaque_tree))
-}
-
 // Inspect borrowed structure BEFORE cloning. Constant tensor attributes own
 // Vec payloads, and nested bodies can contain arbitrarily large literals.
 // They remain eager boundaries; genuine InitData owners use Arc instead.
-fn structurally_eligible(node: &NodeDesc) -> bool {
+fn structurally_eligible(node: &NodeDesc, gpu_lazy: bool) -> bool {
     node.subgraphs.is_empty()
         && node.tensors.is_empty()
-        && !opaque_inputs(node)
+        && (!opaque_inputs(node) || packed_capture_candidate(node))
         && crate::registry::semantic_state(node) == SemanticState::Stateless
-        && node.compile_shape_safety.allows_shape_keyed()
+        && (node.compile_shape_safety.allows_shape_keyed()
+            || packed_capture_candidate(node)
+            || gpu_lazy)
 }
 fn eligible(node: &NodeDesc) -> bool {
-    structurally_eligible(node)
+    structurally_eligible(node, false)
         && crate::compiled::general_enabled(false, std::slice::from_ref(node))
 }
 fn uses(nodes: &[NodeDesc], names: &mut HashSet<String>) {
     for node in nodes {
-        names.extend(
-            node.inputs
-                .iter()
-                .filter(|i| i.source != Src::Absent)
-                .map(|i| i.name.clone()),
-        );
+        node.visit_runtime_dependencies(&mut |input| {
+            names.insert(input.name.clone());
+        });
         for body in &node.subgraphs {
-            // An empty branch/body may return a lexical capture directly,
-            // without any node input referencing that outer value.
-            names.extend(body.output_names.iter().cloned());
-            uses(&body.nodes, names);
+            // Only lexical captures escape a body scope. Local formals,
+            // produced values and initializers can shadow outer names, even
+            // inside private descriptors or a deeper nested body.
+            let mut captures: HashSet<_> = body.output_names.iter().cloned().collect();
+            uses(&body.nodes, &mut captures);
+            for name in body.input_names.iter().chain(&body.local_initializer_names) {
+                captures.remove(name);
+            }
+            for inner in &body.nodes {
+                for output in &inner.outputs {
+                    captures.remove(&output.name);
+                }
+                inner.visit_runtime_dependencies(&mut |input| {
+                    if input.source == Src::Initializer {
+                        captures.remove(&input.name);
+                    }
+                });
+            }
+            names.extend(captures);
         }
     }
 }
 
 impl Schedule {
-    pub(crate) fn build(nodes: &[NodeDesc]) -> Option<Self> {
-        // Private composite descriptors contain additional operand references.
-        // Until those expose a canonical visitor, keep such plans on their
-        // existing path rather than invent incomplete live-in/liveness facts.
-        if nodes.iter().any(opaque_tree) {
-            return None;
-        }
-        let safe: Vec<_> = nodes
+    #[cfg(test)]
+    pub(crate) fn captured_outputs(&self) -> Vec<&str> {
+        self.regions
             .iter()
-            .map(|node| {
-                if !structurally_eligible(node) {
-                    return false;
-                }
-                let (template, _, _) = parameterized(std::slice::from_ref(node));
-                eligible(&template[0])
+            .flat_map(|region| region.schema.outputs.iter().map(String::as_str))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn captured_packed_nodes(&self) -> usize {
+        self.regions
+            .iter()
+            .map(|region| region.schema.packed_nodes)
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn captured_gpu_lazy_decodes(&self) -> usize {
+        self.regions
+            .iter()
+            .filter(|region| region.schema.gpu_lazy.is_some())
+            .map(|region| {
+                region
+                    .state
+                    .template
+                    .plan
+                    .borrow()
+                    .nodes
+                    .iter()
+                    .filter(|node| node.op_type == "DequantizePacked")
+                    .count()
+            })
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn packed_native_families(&self) -> usize {
+        self.regions
+            .iter()
+            .filter(|region| {
+                region.state.closure.is_some()
+                    && region
+                        .state
+                        .template
+                        .plan
+                        .borrow()
+                        .nodes
+                        .iter()
+                        .any(|node| node.packed_weight.is_some())
+            })
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trace_counts(&self) -> Vec<u64> {
+        self.regions
+            .iter()
+            .map(|region| region.state.template.traces.get())
+            .collect()
+    }
+
+    pub(crate) fn build(nodes: &[NodeDesc]) -> Option<Self> {
+        let policy = match RegionPolicy::from_environment() {
+            Ok(policy) => policy,
+            Err(error) => {
+                log::warn!("MLX regional capture disabled: {error}");
+                return None;
+            }
+        };
+        Self::build_with_policy(nodes, policy)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_for_test(nodes: &[NodeDesc]) -> Option<Self> {
+        Self::build_with_policy(nodes, RegionPolicy::default())
+    }
+
+    fn build_with_policy(nodes: &[NodeDesc], policy: RegionPolicy) -> Option<Self> {
+        // Leave recognized decoded roots and their views lazy in the parent.
+        // A compiled region output would evaluate a complete decoded bank even
+        // though the strict grouped consumer only needs its encoded source.
+        let producers: HashMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .flat_map(|(index, node)| {
+                node.outputs
+                    .iter()
+                    .map(move |out| (out.name.as_str(), index))
             })
             .collect();
-        // Preserve existing whole-compiled or wholly-eager plans unchanged.
-        if safe.iter().all(|v| *v) || safe.iter().all(|v| !*v) {
+        let mut deferred = HashSet::new();
+        for node in nodes {
+            if let Some(pattern) = &node.packed_weight {
+                let (root, mut value) = pattern.deferred_weight(node);
+                let mut remaining = nodes.len() + 1;
+                loop {
+                    if remaining == 0 {
+                        return None;
+                    }
+                    remaining -= 1;
+                    let &index = producers.get(value)?;
+                    deferred.insert(index);
+                    if value == root {
+                        break;
+                    }
+                    // Recognition certifies a data-view chain: the first input
+                    // carries the weight; shape/axes operands remain normal refs.
+                    value = &nodes[index].inputs.first()?.name;
+                }
+            }
+        }
+        let mut lazy = crate::ops::packed::LazyPackedProducers::certify(nodes);
+        let (safe, gpu_lazy) = loop {
+            let gpu_lazy = lazy.mask(nodes.len());
+            let safe: Vec<_> = nodes
+                .iter()
+                .enumerate()
+                .map(|(index, node)| {
+                    if (deferred.contains(&index) && !gpu_lazy[index])
+                        || !structurally_eligible(node, gpu_lazy[index])
+                    {
+                        return false;
+                    }
+                    let (template, _, _) =
+                        parameterized(std::slice::from_ref(node), &gpu_lazy[index..=index]);
+                    eligible(&template[0])
+                })
+                .collect();
+            let mut span = 0;
+            let mut previous = false;
+            let spans: Vec<_> = safe
+                .iter()
+                .map(|&eligible| {
+                    if eligible && !previous {
+                        span += 1;
+                    }
+                    previous = eligible;
+                    eligible.then_some(span)
+                })
+                .collect();
+            // Revoking one chain can split another chain's span, so repeat
+            // monotonically until every authorized producer shares its consumer.
+            if !lazy.retain_same_span(&spans) {
+                break (safe, gpu_lazy);
+            }
+        };
+        // Keep ordinary whole-compiled graphs unchanged. A certified all-safe
+        // packed graph still needs this internal route: whole-General stays off.
+        if safe.iter().all(|v| !*v) || (safe.iter().all(|v| *v) && !gpu_lazy.iter().any(|v| *v)) {
             return None;
         }
         let mut regions = Vec::new();
@@ -262,7 +489,12 @@ impl Schedule {
             while end < nodes.len() && safe[end] {
                 end += 1;
             }
-            let (template, arguments, fixed_initializers) = parameterized(&nodes[start..end]);
+            if end - start < policy.minimum_nodes {
+                start = end;
+                continue;
+            }
+            let (template, arguments, fixed_initializers) =
+                parameterized(&nodes[start..end], &gpu_lazy[start..end]);
             // Recheck the entire parameterized region: outside values must not
             // inherit a host-parameter guard from a former CtxInput/constant.
             if !template.iter().all(eligible) {
@@ -277,7 +509,16 @@ impl Schedule {
                 .filter(|o| o.external || live.contains(&o.name))
                 .map(|o| o.name.clone())
                 .collect();
+            if !lazy.allows_outputs(start..end, &outputs) {
+                // A proof/liveness disagreement must never export a decoded bank.
+                return None;
+            }
             if !outputs.is_empty() {
+                let gpu_lazy = lazy.requirement(start..end);
+                let packed_nodes = template
+                    .iter()
+                    .filter(|node| node.packed_weight.is_some())
+                    .count();
                 let input_names = arguments.iter().map(|i| i.name.clone()).collect();
                 let owner = Rc::new(Template {
                     plan: RefCell::new(Plan::new(template)),
@@ -287,6 +528,7 @@ impl Schedule {
                     traces: Cell::new(0),
                     guards: Cell::new(0),
                     last_error: RefCell::new(None),
+                    deferral: Cell::new(None),
                 });
                 regions.push(Region {
                     schema: Schema {
@@ -294,6 +536,8 @@ impl Schedule {
                         arguments,
                         fixed_initializers,
                         outputs,
+                        packed_nodes,
+                        gpu_lazy,
                     },
                     needs_preflight: nodes[start..end]
                         .iter()
@@ -340,6 +584,16 @@ impl Region {
     ) -> Result<bool, MlxError> {
         if let Some(reason) = self.state.disabled.as_deref() {
             crate::trace::tracer().record_region(partition, id, original.len(), "NA", Some(reason));
+            return Ok(false);
+        }
+        if self.schema.gpu_lazy.is_some() && !crate::mlx::metal::is_gpu(parent)? {
+            crate::trace::tracer().record_region(
+                partition,
+                id,
+                original.len(),
+                "NA",
+                Some("GPU-lazy packed producers require the actual GPU execution stream"),
+            );
             return Ok(false);
         }
         if self.needs_preflight && !crate::compiled::validate_preflight(parent, original)? {
@@ -395,19 +649,23 @@ impl Region {
         // Initial regional capture is explicitly shape-keyed, not shapeless.
         // Key only shape+dtype, never contents/owner/expert identity. The native
         // closure only sees admitted signatures; old shapes remain reusable.
-        let signature = (0..input.size())
+        let signature: ShapeSignature = (0..input.size())
             .map(|i| {
                 let array = input.get(i);
                 (array.dtype(), array.shape())
             })
             .collect();
-        if !self.state.shapes.admit(signature) {
+        if !self.state.shapes.admit(&signature) {
             crate::trace::tracer().record_region(
                 partition,
                 id,
                 original.len(),
                 "NA",
-                Some("shape specialization limit"),
+                Some(if self.state.shapes.is_declined(&signature) {
+                    "this shape requires eager Host data"
+                } else {
+                    "shape specialization limit"
+                }),
             );
             return Ok(false);
         }
@@ -424,6 +682,7 @@ impl Region {
         }));
         let live = ActiveCall(&template.active);
         *template.last_error.borrow_mut() = None;
+        template.deferral.set(None);
         if self.state.closure.is_none() {
             let base = Closure::new_func_payload(trace, Rc::as_ptr(&template).cast_mut().cast());
             match Closure::compile(&base, false) {
@@ -459,18 +718,38 @@ impl Region {
         let arrays = match result {
             Ok(arrays) => arrays,
             Err(error) => {
-                self.state.disabled = Some(failure_reason(
+                let reason = failure_reason(
                     "application",
                     error,
                     template.last_error.borrow_mut().take(),
-                ));
-                crate::trace::tracer().record_region(
-                    partition,
-                    id,
-                    original.len(),
-                    "NA",
-                    self.state.disabled.as_deref(),
                 );
+                if template.deferral.take() == Some(CaptureDeferral::HostData)
+                    && template.guards.get() == 0
+                {
+                    self.state.shapes.decline(&signature);
+                    // apply() and its synchronous trace have ended, and the
+                    // ActiveCall was cleared above. Public MLX Closure teardown
+                    // erases this family's fun_id, including its empty failed
+                    // cache entry; never clear another region's native cache.
+                    drop(self.state.closure.take());
+                    self.state.shapes.retire_native_signatures();
+                    crate::trace::tracer().record_region(
+                        partition,
+                        id,
+                        original.len(),
+                        "NA",
+                        Some(&reason),
+                    );
+                } else {
+                    self.state.disabled = Some(reason);
+                    crate::trace::tracer().record_region(
+                        partition,
+                        id,
+                        original.len(),
+                        "NA",
+                        self.state.disabled.as_deref(),
+                    );
+                }
                 return Ok(false);
             }
         };
@@ -504,7 +783,9 @@ impl Region {
             let raw = parent.keep(arrays.get(index));
             parent.seed(name.clone(), raw);
         }
-        crate::trace::tracer().record_region(partition, id, original.len(), cache, None);
+        crate::trace::tracer().record_region_success(partition, id, original.len(), cache, || {
+            self.schema.packed_nodes
+        });
         Ok(true)
     }
 }
@@ -552,11 +833,12 @@ unsafe extern "C" fn trace(
                 let raw = context.keep(input.get(index));
                 context.seed(name.clone(), raw);
             }
-            let arrays = context.run_array_trace(&template.outputs)?;
+            let arrays = context.run_array_trace(&template.outputs);
+            template.deferral.set(context.capture_deferral());
             template
                 .guards
                 .set(context.compiled_workspace_guard_count());
-            Ok(arrays)
+            arrays
         })
     }));
     match result {
@@ -653,6 +935,34 @@ mod tests {
     }
 
     #[test]
+    fn regional_cost_policy_is_bounded_and_keeps_unsupported_work_eager() {
+        for invalid in [
+            "",
+            "0",
+            "-1",
+            "4097",
+            "999999999999999999999999999999",
+            "16.0",
+            " 16",
+        ] {
+            assert!(RegionPolicy::parse_minimum(invalid).is_err(), "{invalid:?}");
+        }
+        for count in [1, 8, 16, 32, 4096] {
+            assert_eq!(
+                RegionPolicy::parse_minimum(&count.to_string())
+                    .unwrap()
+                    .minimum_nodes,
+                count
+            );
+        }
+        assert_eq!(RegionPolicy::default().minimum_nodes, 1);
+        let nodes = mixed();
+        let keep = Schedule::build_with_policy(&nodes, RegionPolicy { minimum_nodes: 3 }).unwrap();
+        assert_eq!(keep.regions[0].schema.range, 1..4);
+        assert!(Schedule::build_with_policy(&nodes, RegionPolicy { minimum_nodes: 4 }).is_none());
+    }
+
+    #[test]
     fn regional_schema_retains_intermediate_weight_arguments_and_residual_liveouts() {
         let mut nodes = mixed();
         nodes.push(node(
@@ -660,7 +970,7 @@ mod tests {
             vec![input("M", Src::Intermediate, 0)],
             &[("Z", true)],
         ));
-        let schedule = Schedule::build(&nodes)
+        let schedule = Schedule::build_for_test(&nodes)
             .expect("pure mathematical suffix should form an internal region");
         assert_eq!(schedule.regions.len(), 1);
         let region = &schedule.regions[0];
@@ -691,13 +1001,14 @@ mod tests {
             &[("Z", true)],
         );
         branch.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "then_branch".into(),
             input_names: vec![],
             output_names: vec!["M".into()],
             nodes: vec![],
         });
         nodes.push(branch);
-        let schedule = Schedule::build(&nodes).unwrap();
+        let schedule = Schedule::build_for_test(&nodes).unwrap();
         assert_eq!(
             schedule.regions[0].schema.outputs,
             ["M", "Y"],
@@ -706,8 +1017,99 @@ mod tests {
     }
 
     #[test]
+    fn regional_nested_lexical_captures_respect_each_scope_shadowing() {
+        let mut nodes = mixed();
+        let mut outer = node("If", vec![], &[("Z", true)]);
+        let mut inner = node("If", vec![], &[("local_return", false)]);
+        inner.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
+            attr_name: "then_branch".into(),
+            input_names: vec![],
+            output_names: vec!["M".into()],
+            nodes: vec![],
+        });
+        outer.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
+            attr_name: "then_branch".into(),
+            input_names: vec![],
+            output_names: vec!["local_return".into()],
+            nodes: vec![inner],
+        });
+        nodes.push(outer);
+        assert!(
+            Schedule::build_for_test(&nodes)
+                .unwrap()
+                .captured_outputs()
+                .contains(&"M")
+        );
+        nodes.last_mut().unwrap().subgraphs[0]
+            .input_names
+            .push("M".into());
+        assert!(
+            !Schedule::build_for_test(&nodes)
+                .unwrap()
+                .captured_outputs()
+                .contains(&"M")
+        );
+        let body = &mut nodes.last_mut().unwrap().subgraphs[0];
+        body.input_names.clear();
+        body.nodes.insert(
+            0,
+            node(
+                "Identity",
+                vec![input("local_input", Src::CtxInput, 0)],
+                &[("M", false)],
+            ),
+        );
+        assert!(
+            !Schedule::build_for_test(&nodes)
+                .unwrap()
+                .captured_outputs()
+                .contains(&"M")
+        );
+        let body = &mut nodes.last_mut().unwrap().subgraphs[0];
+        body.nodes.remove(0);
+        body.local_initializer_names.push("M".into());
+        assert!(
+            !Schedule::build_for_test(&nodes)
+                .unwrap()
+                .captured_outputs()
+                .contains(&"M")
+        );
+    }
+
+    #[test]
+    fn regional_direct_initializer_return_does_not_capture_same_named_outer_value() {
+        let mut nodes = mixed();
+        let mut branch = node("If", vec![], &[("Z", true)]);
+        branch.subgraphs.push(crate::engine::SubgraphDesc {
+            attr_name: "then_branch".into(),
+            input_names: vec![],
+            local_initializer_names: vec!["M".into()],
+            output_names: vec!["M".into()],
+            nodes: vec![],
+        });
+        nodes.push(branch);
+        assert!(
+            !Schedule::build_for_test(&nodes)
+                .unwrap()
+                .captured_outputs()
+                .contains(&"M")
+        );
+        nodes.last_mut().unwrap().subgraphs[0]
+            .local_initializer_names
+            .clear();
+        assert!(
+            Schedule::build_for_test(&nodes)
+                .unwrap()
+                .captured_outputs()
+                .contains(&"M")
+        );
+    }
+
+    #[test]
     fn regional_bindings_use_current_same_shape_x_weights_and_empty_arrays() {
-        let schedule = Schedule::build(&mixed()).unwrap();
+        let schedule = Schedule::build_for_test(&mixed()).unwrap();
         let region = &schedule.regions[0];
         for (x, weight) in [
             (vec![1., 2.], vec![3., 4.]),
@@ -747,7 +1149,7 @@ mod tests {
         // A runtime bank may have immutable bytes, but unlike a Graph
         // initializer its binding has not been certified constant by parsing.
         assert!(!nodes[1].inputs[1].constant);
-        let schedule = Schedule::build(&nodes).unwrap();
+        let schedule = Schedule::build_for_test(&nodes).unwrap();
         assert!(!schedule.regions[0].schema.arguments[1].constant);
         let template = schedule.regions[0].state.template.plan.borrow();
         let weight = &template.nodes[0].inputs[1];
@@ -772,7 +1174,7 @@ mod tests {
     fn regional_fixed_graph_initializer_is_constant_without_copying_large_payload() {
         let mut nodes = mixed();
         fixed_metadata(&mut nodes[1].inputs[1]);
-        let schedule = Schedule::build(&nodes).unwrap();
+        let schedule = Schedule::build_for_test(&nodes).unwrap();
         let region = &schedule.regions[0];
         assert_eq!(region.schema.arguments.len(), 1);
         assert_eq!(region.schema.arguments[0].name, "U");
@@ -798,7 +1200,7 @@ mod tests {
         // Metadata and an immutable source view are insufficient: only the
         // parser's constant-initializer certification makes the binding fixed.
         nodes[1].inputs[1].constant = false;
-        let schedule = Schedule::build(&nodes).unwrap();
+        let schedule = Schedule::build_for_test(&nodes).unwrap();
         let region = &schedule.regions[0];
         assert!(region.schema.fixed_initializers.is_empty());
         assert_eq!(region.schema.arguments.len(), 2);
@@ -819,7 +1221,7 @@ mod tests {
         second.name = "V".into();
         second.ctx_index = 2;
         nodes[3].inputs[1] = second;
-        let schedule = Schedule::build(&nodes).unwrap();
+        let schedule = Schedule::build_for_test(&nodes).unwrap();
         let region = &schedule.regions[0];
         let parent_owner = Arc::new(vec![7u8, 8, 9]);
         let weak = Arc::downgrade(&parent_owner);
@@ -865,7 +1267,7 @@ mod tests {
         metadata.shape = vec![16];
         metadata.dtype = 2;
         metadata.count = 16;
-        let schedule = Schedule::build(&nodes).unwrap();
+        let schedule = Schedule::build_for_test(&nodes).unwrap();
         let schema = &schedule.regions[0].schema;
         let storage = Arc::new(crate::host_bytes::HostBytes::from(vec![11u8; 16]));
         let weak = Arc::downgrade(&storage);
@@ -903,7 +1305,7 @@ mod tests {
             },
         );
         assert!(
-            !structurally_eligible(&literal),
+            !structurally_eligible(&literal, false),
             "tensor payload is rejected before parameterized calls nodes.to_vec"
         );
         let matmul = node(
@@ -915,7 +1317,7 @@ mod tests {
             &[("Y", true)],
         );
         let nodes = vec![literal, matmul];
-        let schedule = Schedule::build(&nodes).unwrap();
+        let schedule = Schedule::build_for_test(&nodes).unwrap();
         let region = &schedule.regions[0];
         assert_eq!(region.schema.range, 1..2);
         assert_eq!(
@@ -956,7 +1358,7 @@ mod tests {
 
     #[test]
     fn regional_guard_decline_is_permanent_and_precedes_output_publication() {
-        let mut schedule = Schedule::build(&mixed()).unwrap();
+        let mut schedule = Schedule::build_for_test(&mixed()).unwrap();
         let state = &mut schedule.regions[0].state;
         assert!(
             state.accept_outputs(1, 3, 1).is_err(),
@@ -994,7 +1396,7 @@ mod tests {
             count: 4,
             owned: Some(storage.clone()),
         });
-        let schedule = Schedule::build(&nodes).unwrap();
+        let schedule = Schedule::build_for_test(&nodes).unwrap();
         let region = &schedule.regions[0];
         assert_eq!(
             region.schema.arguments.len(),
@@ -1015,6 +1417,37 @@ mod tests {
     }
 
     #[test]
+    fn regional_host_data_deferrals_retire_native_signatures_and_leave_decode_eligible() {
+        let key = |rows| vec![(mlxsys::mlx_dtype__MLX_FLOAT32, vec![rows, 8])];
+        let mut cache = ShapeCache::default();
+        for rows in 5..100 {
+            assert!(cache.admit(&key(1)));
+            assert!(cache.admit(&key(rows)));
+            cache.decline(&key(rows));
+            cache.retire_native_signatures();
+            assert!(
+                !cache.admit(&key(rows)),
+                "known rejection stays eager without another native attempt"
+            );
+            assert!(
+                !cache
+                    .signatures
+                    .iter()
+                    .any(|entry| entry.signature == key(1)),
+                "a dropped native family cannot retain a fictitious executable key"
+            );
+        }
+        assert!(
+            cache.admit(&key(1)),
+            "rejected prefill signatures cannot exhaust decode capture eligibility"
+        );
+        assert_eq!(
+            cache.signatures.len(),
+            crate::compiled::MAX_COMPILED_SPECIALIZATIONS
+        );
+    }
+
+    #[test]
     fn regional_shape_specializations_are_bounded_and_old_shapes_remain_usable() {
         let mut cache = ShapeCache::default();
         let key = |rows| {
@@ -1025,15 +1458,15 @@ mod tests {
         };
         // Zero extent is an ordinary shape, not an omitted/bogus argument.
         for rows in 0..crate::compiled::MAX_COMPILED_SPECIALIZATIONS {
-            assert!(cache.admit(key(rows as i64)));
+            assert!(cache.admit(&key(rows as i64)));
         }
         assert_eq!(cache.signatures.len(), 16);
         assert!(
-            !cache.admit(key(16)),
+            !cache.admit(&key(16)),
             "17th shape declines before closure.apply"
         );
         assert!(
-            cache.admit(key(0)) && cache.admit(key(7)),
+            cache.admit(&key(0)) && cache.admit(&key(7)),
             "existing shapes remain reusable after the cap"
         );
         assert_eq!(
@@ -1042,7 +1475,7 @@ mod tests {
             "same shape with new X/W contents has no new key component"
         );
         assert!(
-            !cache.admit(vec![(mlxsys::mlx_dtype__MLX_FLOAT16, vec![0, 8])]),
+            !cache.admit(&vec![(mlxsys::mlx_dtype__MLX_FLOAT16, vec![0, 8])]),
             "dtype is a genuine specialization input"
         );
     }
@@ -1059,15 +1492,16 @@ mod tests {
             &[("reshaped", true)],
         );
         nodes.push(reshape);
-        let schedule = Schedule::build(&nodes).unwrap();
+        let schedule = Schedule::build_for_test(&nodes).unwrap();
         assert!(schedule.regions.iter().all(|r| r.schema.range.end <= 4));
-        assert!(Schedule::build(&[nodes[0].clone()]).is_none());
+        assert!(Schedule::build_for_test(&[nodes[0].clone()]).is_none());
         assert!(
-            Schedule::build(&nodes[1..4]).is_none(),
+            Schedule::build_for_test(&nodes[1..4]).is_none(),
             "whole-safe graphs keep existing whole compilation"
         );
         let mut nested = nodes[1].clone();
         nested.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "body".into(),
             input_names: vec![],
             output_names: vec![],

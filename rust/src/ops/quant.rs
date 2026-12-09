@@ -4321,6 +4321,7 @@ mod compile_shape_safety_tests {
             CompileShapeSafety::Shapeless,
         );
         parent.subgraphs.push(SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "then_branch".into(),
             input_names: vec![],
             output_names: vec![],

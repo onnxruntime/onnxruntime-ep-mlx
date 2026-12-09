@@ -616,6 +616,7 @@ mod tests {
         }
         let mut outer = semantic_node("If");
         outer.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "then_branch".into(),
             input_names: vec![],
             output_names: vec![],
@@ -626,6 +627,7 @@ mod tests {
         assert!(cause.contains("Bernoulli"));
         let mut pure_outer = semantic_node("Scan");
         pure_outer.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "body".into(),
             input_names: vec![],
             output_names: vec![],
@@ -657,6 +659,7 @@ mod tests {
     fn semantic_if_and_loop_audit_all_nested_bodies() {
         use crate::registry::SemanticState;
         let branch = |name: &str, op: &str| crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: name.into(),
             input_names: vec![],
             output_names: vec!["result".into()],
@@ -675,6 +678,7 @@ mod tests {
         assert!(cause.contains("RandomNormalLike"));
         let mut loop_node = semantic_node("Loop");
         loop_node.subgraphs = vec![crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "body".into(),
             input_names: vec!["iteration".into(), "condition".into(), "state".into()],
             output_names: vec!["condition".into(), "next_state".into()],

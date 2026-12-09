@@ -24,6 +24,28 @@ pub(crate) struct QuantizedMatMul {
     weight_transposed: bool,
 }
 
+impl QuantizedMatMul {
+    pub(crate) fn visit_dependencies_mut(
+        &mut self,
+        visit: &mut dyn FnMut(&mut crate::engine::TensorRef),
+    ) {
+        self.w.visit_runtime_dependencies_mut(visit);
+        if let Some(x) = &mut self.x {
+            x.visit_runtime_dependencies_mut(visit);
+        }
+    }
+
+    pub(crate) fn visit_dependencies<'a>(
+        &'a self,
+        visit: &mut dyn FnMut(&'a crate::engine::TensorRef),
+    ) {
+        self.w.visit_runtime_dependencies(visit);
+        if let Some(x) = &self.x {
+            x.visit_runtime_dependencies(visit);
+        }
+    }
+}
+
 fn dq_signature(
     domain: &str,
     op: &str,
@@ -1214,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn regional_schedule_declines_private_descriptors_inside_nested_bodies() {
+    fn regional_schedule_retains_private_dependencies_inside_nested_bodies() {
         let mut unique = NodeDesc::new(
             "Unique".into(),
             String::new(),
@@ -1264,20 +1286,40 @@ mod tests {
             ..output("Y")
         }];
         branch.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "then_branch".into(),
             input_names: vec![],
-            output_names: vec!["M".into()],
+            output_names: vec!["Z".into()],
             nodes: vec![hidden],
         });
         let mut nodes = vec![unique, math, branch];
+        let schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+        assert_eq!(
+            schedule.captured_outputs(),
+            ["M"],
+            "body-private DQ operands retain a prefix value without an explicit node input or body return"
+        );
+        nodes[2].subgraphs[0].input_names.push("M".into());
         assert!(
-            crate::regional::Schedule::build(&nodes).is_none(),
-            "nested hidden operands have no canonical liveness visitor; preserve old eager behavior"
+            crate::regional::Schedule::build_for_test(&nodes).is_none(),
+            "a body-local formal shadows the private dependency's outer spelling"
+        );
+        nodes[2].subgraphs[0].input_names.clear();
+        nodes[2].subgraphs[0].nodes[0]
+            .qdq
+            .as_mut()
+            .unwrap()
+            .w
+            .inputs[0]
+            .source = Src::Initializer;
+        assert!(
+            crate::regional::Schedule::build_for_test(&nodes).is_none(),
+            "private initializer refs never capture a same-named outer intermediate"
         );
         nodes[2].subgraphs[0].nodes[0].qdq = None;
         assert!(
-            crate::regional::Schedule::build(&nodes).is_some(),
-            "without opaque descriptors the explicit lexical output is a complete dependency"
+            crate::regional::Schedule::build_for_test(&nodes).is_none(),
+            "removing the private reference leaves no live prefix output"
         );
     }
 

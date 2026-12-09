@@ -35,6 +35,18 @@ pub(crate) struct LookupMatMul {
     output_type: ort::ONNXTensorElementDataType,
 }
 
+impl LookupMatMul {
+    pub(crate) fn visit_dependencies_mut(&mut self, visit: &mut dyn FnMut(&mut TensorRef)) {
+        visit(&mut self.packed);
+        visit(&mut self.scales);
+    }
+
+    pub(crate) fn visit_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
+        visit(&self.packed);
+        visit(&self.scales);
+    }
+}
+
 fn constant_metadata(input: &TensorRef, require_payload: bool) -> Option<&InitData> {
     if !input.is_constant_initializer() {
         return None;

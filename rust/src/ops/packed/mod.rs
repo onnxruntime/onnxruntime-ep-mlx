@@ -22,8 +22,8 @@ mod qmm;
 
 pub(super) use fusion::execute;
 pub(crate) use fusion::{
-    FusedWeight, body_region_rejection, fusion_enabled, partition_regions,
-    protected_grouped_regions, recognize,
+    FusedWeight, GpuLazyRegion, LazyPackedProducers, body_region_rejection, fusion_enabled,
+    partition_regions, protected_grouped_regions, recognize,
 };
 
 const UINT8: ort::ONNXTensorElementDataType =
