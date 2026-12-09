@@ -125,15 +125,16 @@
     "hybrid": {
       "min_free_percent": 77,
       "sampled_pressure_levels": {
-        "1": 214
+        "1": 212
       },
-      "elapsed_s": 217.66553370899055
+      "elapsed_s": 215.65430858299078
     }
   },
   "qualification": "complete-logit correctness and actual target capture; no measured CPU-expert route count, throughput gain or physical residency ceiling",
-  "plugin_sha256": "01aed8182bf3149420e9120092f34026930bc5b759f17a2fb1a806d06c995e41",
+  "plugin_sha256": "4e3388906ad779f714ba252e6ed6697aeb5e93fdc3395376ba8675df3b1011db",
   "probe_sha256": "578dfe991fff29e1fc9e00bb67d8cf63eb86f6d020fb44ff999c9b214a495055",
   "model_revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+  "plugin_source_commit": "0a1d88ff101c3ddd751e1816a9dd4e956dafc1ee",
   "baseline_evidence": "https://github.com/justinchuby/onnx-genai/pull/3200",
   "same_output_as_previous_mlx": true
 }
