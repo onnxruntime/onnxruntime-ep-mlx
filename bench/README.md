@@ -817,6 +817,16 @@ arrays that could have other owners.
 For same-binary diagnostics, `ONNXRUNTIME_EP_MLX_NO_PAGED_DIRECT=1` and
 `ONNXRUNTIME_EP_MLX_NO_PAGED_PATCHES=1` independently disable these changes.
 
+For FP16 causal paged decode, `ONNXRUNTIME_EP_MLX_PAGED_DECODE_NO_OVERLAY=1`
+can skip the overlay scan when the cache being read already includes updates
+or when normal writes cannot alias cached pages. Explicit slot remaps and
+aliased pages retain overlay handling when reading the original cache.
+With overlay handling out of the way, opt in to
+`ONNXRUNTIME_EP_MLX_PAGED_DECODE_PAIRED_HEADS=1` to reuse KV reads across two
+query heads on the GPU's `s` subarchitecture for two-pass decode with 24
+query heads, 4 KV heads, 256 channels per head and 256 tokens per page.
+Partitioning and the FP32 reduction are unchanged.
+
 MRotaryEmbedding shares per-column position indices and gathers only the
 selected cosine/sine cache values, rather than gathering all three full streams
 and assembling them with per-column Slice/Concat chains. Position validation,

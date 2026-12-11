@@ -46,13 +46,13 @@ const VECTOR_BODY: &str = r#"
     for (int i = partition; i < total; i += PARTITIONS) {
         size_t offset = 0;
         if (i < past) {
-            int physical = table[B * MAX_BLOCKS + i / BLOCK];
+            int physical = table[size_t(position[1]) * table_shape[1] + i / BLOCK];
             offset = ((size_t(physical) * BLOCK + i % BLOCK) * KV + kh) * D;
         }
         int source_row = i - past;
-        if (i < past)
+        if (CHECK_OVERLAY && i < past)
             for (int j = 0; j < NQ; ++j)
-                if (position[j + 1] >= 0 && int(offset / (KV * D)) == position[j + 1])
+                if (position[j + 2] >= 0 && int(offset / (KV * D)) == position[j + 2])
                     source_row = j;
         bool patched = source_row >= 0;
         float score = 0.0f;
@@ -105,6 +105,58 @@ const VECTOR_PARTIALS: &str = r#"
     }
     for (int j = 0; j < E; ++j)
         output[index * D + lane * E + j] = o[j];
+"#;
+
+const PAIRED_HEADS_PARTIALS: &str = r#"
+    constexpr int E = D / 32;
+    uint head = threadgroup_position_in_grid.x * 2;
+    uint row = thread_position_in_threadgroup.y;
+    uint partition = threadgroup_position_in_grid.z;
+    uint lane = thread_index_in_simdgroup;
+    uint kh = head / (H / KV);
+    int past = position[0], total = past + int(row) + 1;
+    float q[2][E], o[2][E] = {};
+    float maximum[2] = {-FLT_MAX, -FLT_MAX}, sum[2] = {};
+    #pragma unroll
+    for (uint r = 0; r < 2; ++r)
+        for (int j = 0; j < E; ++j)
+            q[r][j] = as_type<float>(SCALE_BITS) *
+                float(query[((head + r) * NQ + row) * D + lane * E + j]);
+    for (int i = int(partition); i < total; i += PARTITIONS) {
+        int source_row = i - past;
+        size_t offset = source_row < 0
+            ? ((size_t(table[size_t(position[1]) * table_shape[1] + i / BLOCK]) *
+                BLOCK + i % BLOCK) * KV + kh) * D
+            : (kh * NQ + source_row) * D;
+        float score[2] = {}, v[E];
+        for (int j = 0; j < E; ++j) {
+            uint d = lane * E + j;
+            float k = source_row < 0 ? float(keys[offset + d]) : float(new_key[offset + d]);
+            v[j] = source_row < 0 ? float(values[offset + d]) : float(new_value[offset + d]);
+            score[0] += q[0][j] * k;
+            score[1] += q[1][j] * k;
+        }
+        #pragma unroll
+        for (uint r = 0; r < 2; ++r) {
+            float dot = simd_sum(score[r]);
+            float next = max(maximum[r], dot);
+            float factor = fast::exp(maximum[r] - next), weight = fast::exp(dot - next);
+            maximum[r] = next;
+            sum[r] = sum[r] * factor + weight;
+            for (int j = 0; j < E; ++j)
+                o[r][j] = o[r][j] * factor + weight * v[j];
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < 2; ++r) {
+        size_t index = ((head + r) * NQ + row) * PARTITIONS + partition;
+        if (lane == 0) {
+            partial_sums[index] = sum[r];
+            partial_maxima[index] = maximum[r];
+        }
+        for (int j = 0; j < E; ++j)
+            output[index * D + lane * E + j] = o[r][j];
+    }
 "#;
 
 const PARTIALS_REDUCE: &str = r#"
@@ -233,28 +285,30 @@ pub(super) fn vector(
     kv_heads: i32,
     head: i32,
     block: i32,
-    max_blocks: i32,
-    batch: i32,
     queries: i32,
     length: i32,
     causal: bool,
+    check_overlay: bool,
     scale: f32,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let partitions = if length < 1024 {
-        0
-    } else {
-        partitions(architecture(ctx)?, length, queries)
-    };
+    let device_arch = if length < 1024 { 0 } else { architecture(ctx)? };
+    let partitions = partitions(device_arch, length, queries);
     let two_pass = partitions > 0;
+    let paired_heads = two_pass
+        && device_arch == b's'
+        && causal
+        && !check_overlay
+        && (heads, kv_heads, head, block) == (24, 4, 256, 256)
+        && std::env::var_os("ONNXRUNTIME_EP_MLX_PAGED_DECODE_PAIRED_HEADS")
+            .is_some_and(|v| v == "1");
     let templates = [
         (c"H", heads),
         (c"KV", kv_heads),
         (c"D", head),
         (c"BLOCK", block),
-        (c"MAX_BLOCKS", max_blocks),
-        (c"B", batch),
         (c"NQ", queries),
         (c"CAUSAL", i32::from(causal)),
+        (c"CHECK_OVERLAY", i32::from(check_overlay)),
         (c"TWO_PASS", i32::from(two_pass)),
         (c"PARTITIONS", if two_pass { partitions } else { 32 }),
         (c"SCALE_BITS", scale.to_bits() as i32),
@@ -289,24 +343,33 @@ pub(super) fn vector(
             ),
         ];
     }
-    let source = format!(
-        "{VECTOR_BODY}{}",
-        if two_pass {
+    let stock;
+    let (name, source, grid_heads) = if paired_heads {
+        ctx.mark_fast("paged_decode_paired_heads");
+        (
+            c"onnxrt_mlx_paged_paired_heads",
+            PAIRED_HEADS_PARTIALS,
+            heads / 2,
+        )
+    } else {
+        let output = if two_pass {
             VECTOR_PARTIALS
         } else {
             VECTOR_REDUCE
-        }
-    );
+        };
+        stock = format!("{VECTOR_BODY}{output}");
+        (c"onnxrt_mlx_paged_vector", stock.as_str(), heads)
+    };
     let results = dispatch(
         ctx,
-        c"onnxrt_mlx_paged_vector",
-        &source,
+        name,
+        source,
         &names,
         arrays,
         &templates,
         &specs,
         [
-            heads * if two_pass { 32 } else { 1024 },
+            grid_heads * if two_pass { 32 } else { 1024 },
             queries,
             if two_pass { partitions } else { 1 },
         ],
@@ -325,7 +388,7 @@ pub(super) fn vector(
         PARTIALS_REDUCE,
         &["partials", "sums", "maxima"],
         &results,
-        &templates,
+        &[(c"D", head), (c"NQ", queries), (c"PARTITIONS", partitions)],
         &[("output", shape, mlx::mlx_dtype__MLX_FLOAT16)],
         [heads * 1024, queries, 1],
         [1024, 1, 1],

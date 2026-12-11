@@ -4478,18 +4478,30 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 .is_some_and(|v| v != "0" && !v.is_empty())
             && super::paged_attention::gpu_stream(ctx)?
         {
-            let mut positions = vec![pastb];
-            for row in 0..nq as usize {
-                let slot = if !cache_patches {
-                    -1
-                } else if let Some(mapping) = &slot_mapping {
-                    mapping[cum[b] as usize + row] as i32
-                } else {
-                    let logical = pastb as usize + row;
-                    let physical = bt[b * max_blocks + logical / block_size as usize] as i32;
-                    physical * block_size + (logical % block_size as usize) as i32
-                };
-                positions.push(slot);
+            let skip_overlay = std::env::var_os("ONNXRUNTIME_EP_MLX_PAGED_DECODE_NO_OVERLAY")
+                .is_some_and(|v| v == "1")
+                && (!cache_patches
+                    || (slot_mapping.is_none() && {
+                        let used = (total as usize).div_ceil(block_size as usize);
+                        let mut seen = std::collections::HashSet::with_capacity(used);
+                        bt[b * max_blocks..][..used]
+                            .iter()
+                            .all(|page| seen.insert(page))
+                    }));
+            let mut positions = vec![pastb, b as i32];
+            if !skip_overlay {
+                for row in 0..nq as usize {
+                    let slot = if !cache_patches {
+                        -1
+                    } else if let Some(mapping) = &slot_mapping {
+                        mapping[cum[b] as usize + row] as i32
+                    } else {
+                        let logical = pastb as usize + row;
+                        let physical = bt[b * max_blocks + logical / block_size as usize] as i32;
+                        physical * block_size + (logical % block_size as usize) as i32
+                    };
+                    positions.push(slot);
+                }
             }
             let position = i32_host_array(ctx, &positions);
             let (read_k, read_v) = if cache_patches {
@@ -4504,11 +4516,10 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 kv_heads,
                 head,
                 block_size,
-                max_blocks as i32,
-                b as i32,
                 nq,
                 total,
                 attr_int(n, "is_causal", 1) != 0,
+                !skip_overlay,
                 scale,
             )?;
             let o = ctx.transpose(o, &[0, 2, 1, 3])?;

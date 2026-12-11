@@ -13,9 +13,13 @@ softcap, per-head sinks, and optional RoPE using supplied cos/sin cache values.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
+from pathlib import Path
+import subprocess
+import sys
 
 import _models as m
 import numpy as np
@@ -288,7 +292,9 @@ def test_paged_attention_multiblock(blk):
 
 @pytest.mark.parametrize("past", [4095, 16383])
 @pytest.mark.parametrize("queries", [1, 5, 8])
-def test_paged_vector_long_context(past, queries, monkeypatch):
+@pytest.mark.parametrize("skip_overlay", ["0", "1"])
+def test_paged_vector_long_context(past, queries, skip_overlay, monkeypatch):
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_PAGED_DECODE_NO_OVERLAY", skip_overlay)
     heads, kv_heads, width, block = 24, 4, 256, 256
     blocks = (past + queries + block - 1) // block
     geometry = (heads, kv_heads, width, blocks, block, 1)
@@ -318,8 +324,126 @@ def test_paged_vector_long_context(past, queries, monkeypatch):
     np.testing.assert_array_equal(results[0], results[1])
 
 
+@pytest.mark.parametrize("past,queries,alias", [(4095, 2, False), (16383, 7, False), (4095, 2, True)])
+def test_paged_vector_paired_heads(past, queries, alias, monkeypatch):
+    heads, kv_heads, width, page = 24, 4, 256, 256
+    blocks = (past + queries + page - 1) // page
+    geometry = (heads, kv_heads, width, blocks, page, 1)
+    proto = onnx.load_from_string(_model(*geometry, 0, 0))
+    for name in ("present.key", "present.value"):
+        proto.graph.node[0].output.append(name)
+        proto.graph.output.append(onnx.helper.make_tensor_value_info(
+            name, onnx.TensorProto.FLOAT16, [blocks, page, kv_heads, width]
+        ))
+    feeds, _ = _inputs(*geometry, 0, 0, 562)
+    rng = np.random.default_rng(563)
+    for name, count in (("query", heads), ("key", kv_heads), ("value", kv_heads)):
+        feeds[name] = (rng.standard_normal((queries, count * width)) * 0.3).astype(np.float16)
+    feeds["cumulative_sequence_length"] = np.array([0, queries], dtype=np.int32)
+    feeds["past_seqlens"] = np.array([past], dtype=np.int32)
+    if alias:
+        feeds["block_table"][0, -1] = feeds["block_table"][0, 0]
+    reference = _paged_ref(
+        *(feeds[name] for name in (
+            "query", "key", "value", "key_cache", "value_cache",
+            "cumulative_sequence_length", "past_seqlens", "block_table",
+        )),
+        heads, kv_heads, width, return_cache=True,
+    )
+    opts = ort.SessionOptions()
+    opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_PAGED_DIRECT", "0")
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_PAGED_PATCHES", "0")
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_PAGED_DECODE_NO_OVERLAY", "1")
+    monkeypatch.delenv("MLX_SDPA_BLOCKS", raising=False)
+    outputs = []
+    for paired in ("0", "1"):
+        monkeypatch.setenv("ONNXRUNTIME_EP_MLX_PAGED_DECODE_PAIRED_HEADS", paired)
+        session = ort.InferenceSession(proto.SerializeToString(), opts, providers=["MLXExecutionProvider"])
+        actual = session.run(None, {name: value.copy() for name, value in feeds.items()})
+        np.testing.assert_allclose(actual[0], reference[0], rtol=3e-3, atol=2e-4)
+        for result, expected in zip(actual[1:], reference[1:], strict=True):
+            np.testing.assert_array_equal(result, expected)
+        outputs.append(actual[0])
+    np.testing.assert_array_equal(outputs[0].view(np.uint16), outputs[1].view(np.uint16))
+
+
+def _gpu_architecture():
+    # Query the MLX library linked to the tested EP without requiring the MLX Python package.
+    class Handle(ctypes.Structure):
+        _fields_ = [("ctx", ctypes.c_void_p)]
+
+    mlx = ctypes.CDLL(os.environ["ONNXRUNTIME_MLX_EP_LIB"])
+    mlx.mlx_device_new_type.argtypes = [ctypes.c_int, ctypes.c_int]
+    mlx.mlx_device_new_type.restype = Handle
+    mlx.mlx_device_info_new.restype = Handle
+    mlx.mlx_device_info_get.argtypes = [ctypes.POINTER(Handle), Handle]
+    mlx.mlx_device_info_get_string.argtypes = [ctypes.POINTER(ctypes.c_char_p), Handle, ctypes.c_char_p]
+    mlx.mlx_device_info_free.argtypes = [Handle]
+    mlx.mlx_device_free.argtypes = [Handle]
+    device = mlx.mlx_device_new_type(1, 0)  # MLX_GPU
+    info = mlx.mlx_device_info_new()
+    try:
+        arch = ctypes.c_char_p()
+        assert mlx.mlx_device_info_get(ctypes.byref(info), device) == 0
+        assert mlx.mlx_device_info_get_string(ctypes.byref(arch), info, b"architecture") == 0
+        assert arch.value
+        return arch.value.decode("ascii")
+    finally:
+        mlx.mlx_device_info_free(info)
+        mlx.mlx_device_free(device)
+
+
+def test_paged_vector_paired_dispatch(tmp_path):
+    if sys.platform != "darwin" or not _gpu_architecture().endswith("s"):
+        pytest.skip("paired dispatch requires an Apple GPU with an s-class architecture")
+    for selected, expected in (("4095-2-False", 1), ("4095-2-True", 0)):
+        trace = tmp_path / f"paired-{selected}.json"
+        subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+             f"{Path(__file__).name}::test_paged_vector_paired_heads[{selected}]"],
+            cwd=Path(__file__).parent,
+            env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace)},
+            check=True,
+            timeout=120,
+        )
+        events = json.loads(trace.read_text())
+        assert sum(event.get("args", {}).get("kernel") == "paged_decode_paired_heads"
+                   for event in events if event.get("cat") == "op.fast") == expected
+
+
+def test_paged_vector_runtime_table_width():
+    heads, kv_heads, width, blocks, page, batch = 4, 2, 64, 16, 256, 2
+    geometry = (heads, kv_heads, width, blocks, page, batch)
+    proto = onnx.load_from_string(_model(*geometry, 0, 0))
+    table = next(x for x in proto.graph.input if x.name == "block_table")
+    table.type.tensor_type.shape.dim[1].dim_param = "table_columns"
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    session = ort.InferenceSession(
+        proto.SerializeToString(), options, providers=["MLXExecutionProvider"]
+    )
+    rng = np.random.default_rng(433)
+    for columns in (5, 8, 6, 5):
+        feeds, _ = _inputs(*geometry, 0, 0, 432)
+        feeds["block_table"] = feeds["block_table"][:, :columns].copy()
+        feeds["past_seqlens"] = np.array([1030, 1040], dtype=np.int32)
+        feeds["cumulative_sequence_length"] = np.array([0, 2, 4], dtype=np.int32)
+        for name, count in (("query", heads), ("key", kv_heads), ("value", kv_heads)):
+            feeds[name] = (rng.standard_normal((4, count * width)) * 0.3).astype(np.float16)
+        reference = _paged_ref(
+            *(feeds[name] for name in (
+                "query", "key", "value", "key_cache", "value_cache",
+                "cumulative_sequence_length", "past_seqlens", "block_table",
+            )),
+            heads, kv_heads, width,
+        )
+        actual = session.run(None, feeds)[0]
+        np.testing.assert_allclose(actual, reference, rtol=3e-3, atol=2e-4)
+
+
 @pytest.mark.parametrize("causal", [True, False])
-@pytest.mark.parametrize("mapping", ["normal", "overwrite", "skip"])
+@pytest.mark.parametrize("mapping", ["normal", "overwrite", "skip", "duplicate-page"])
 def test_paged_vector_multiquery_cache_overlay(causal, mapping, monkeypatch):
     geometry = (4, 2, 64, 8, 256, 1)
     proto = onnx.load_from_string(_model(*geometry, 0, 0))
@@ -332,7 +456,9 @@ def test_paged_vector_multiquery_cache_overlay(causal, mapping, monkeypatch):
     feeds["cumulative_sequence_length"] = np.array([0, queries], dtype=np.int32)
     feeds["past_seqlens"] = np.array([past], dtype=np.int32)
     slots = None
-    if mapping != "normal":
+    if mapping == "duplicate-page":
+        feeds["block_table"][0, 4] = feeds["block_table"][0, 0]
+    elif mapping != "normal":
         slots = np.full(queries, -1, dtype=np.int32)
         if mapping == "overwrite":
             # Future query rows overwrite cached-prefix slots visible to earlier causal rows.
@@ -348,6 +474,7 @@ def test_paged_vector_multiquery_cache_overlay(causal, mapping, monkeypatch):
         4, 2, 64, slot_mapping=slots, is_causal=causal, return_cache=True,
     )
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_PAGED_DIRECT", "0")
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_PAGED_DECODE_NO_OVERLAY", "1")
     options = ort.SessionOptions()
     options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     session = ort.InferenceSession(proto.SerializeToString(), options, providers=["MLXExecutionProvider"])
