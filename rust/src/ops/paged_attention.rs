@@ -194,8 +194,8 @@ const PARTIALS_REDUCE: &str = r#"
             output[(h * NQ + row) * D + sg * E + j] = T(o[j]);
 "#;
 
-fn architecture(ctx: &TranslationContext) -> Result<u8, MlxError> {
-    static ARCHITECTURE: OnceLock<Result<u8, MlxError>> = OnceLock::new();
+fn architecture(ctx: &TranslationContext) -> Result<&'static [u8], MlxError> {
+    static ARCHITECTURE: OnceLock<Result<Vec<u8>, MlxError>> = OnceLock::new();
     ARCHITECTURE
         .get_or_init(|| {
             let mut device = unsafe { mlx::mlx_device_new() };
@@ -211,11 +211,12 @@ fn architecture(ctx: &TranslationContext) -> Result<u8, MlxError> {
                 };
             }
             let result = if rc == 0 && !value.is_null() {
-                unsafe { CStr::from_ptr(value) }
-                    .to_bytes()
-                    .last()
-                    .copied()
-                    .ok_or_else(|| "PagedAttention: empty GPU architecture; verify MLX device support".into())
+                let name = unsafe { CStr::from_ptr(value) }.to_bytes();
+                if name.is_empty() {
+                    Err("PagedAttention: empty GPU architecture; verify MLX device support".into())
+                } else {
+                    Ok(name.to_vec())
+                }
             } else {
                 Err(format!(
                     "PagedAttention: cannot read GPU architecture (status {rc}); verify MLX device support"
@@ -227,7 +228,8 @@ fn architecture(ctx: &TranslationContext) -> Result<u8, MlxError> {
             }
             result
         })
-        .clone()
+        .as_deref()
+        .map_err(Clone::clone)
 }
 
 fn partitions(architecture: u8, length: i32, queries: i32) -> i32 {
@@ -291,15 +293,26 @@ pub(super) fn vector(
     check_overlay: bool,
     scale: f32,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let device_arch = if length < 1024 { 0 } else { architecture(ctx)? };
-    let partitions = partitions(device_arch, length, queries);
+    let device_arch = if length < 1024 {
+        &[][..]
+    } else {
+        architecture(ctx)?
+    };
+    let family = device_arch.last().copied().unwrap_or_default();
+    let partitions = partitions(family, length, queries);
     let two_pass = partitions > 0;
     let paired_heads = two_pass
-        && device_arch == b's'
+        && family == b's'
         && causal
         && !check_overlay
         && (heads, kv_heads, head, block) == (24, 4, 256, 256)
         && std::env::var_os("ONNXRUNTIME_EP_MLX_PAGED_DECODE_PAIRED_HEADS")
+            .is_some_and(|v| v == "1");
+    let staged_kv = paired_heads
+        && device_arch == b"applegpu_g17s"
+        && queries == 8
+        && (16384..=34816).contains(&length)
+        && std::env::var_os("ONNXRUNTIME_EP_MLX_PAGED_DECODE_STAGED_KV_8")
             .is_some_and(|v| v == "1");
     let templates = [
         (c"H", heads),
@@ -344,7 +357,14 @@ pub(super) fn vector(
         ];
     }
     let stock;
-    let (name, source, grid_heads) = if paired_heads {
+    let (name, source, grid_heads) = if staged_kv {
+        ctx.mark_fast("paged_decode_staged_kv");
+        (
+            c"onnxrt_mlx_paged_staged_kv",
+            include_str!("paged_attention_staged.metal"),
+            heads / 2,
+        )
+    } else if paired_heads {
         ctx.mark_fast("paged_decode_paired_heads");
         (
             c"onnxrt_mlx_paged_paired_heads",
