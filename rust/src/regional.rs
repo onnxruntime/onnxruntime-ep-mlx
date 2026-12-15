@@ -181,6 +181,7 @@ struct Template {
     active: Cell<Option<Call>>,
     traces: Cell<u64>,
     guards: Cell<usize>,
+    used_fast_topk: Cell<bool>,
     last_error: RefCell<Option<String>>,
     deferral: Cell<Option<CaptureDeferral>>,
 }
@@ -556,6 +557,7 @@ impl Schedule {
                     active: Cell::new(None),
                     traces: Cell::new(0),
                     guards: Cell::new(0),
+                    used_fast_topk: Cell::new(false),
                     last_error: RefCell::new(None),
                     deferral: Cell::new(None),
                 });
@@ -812,6 +814,9 @@ impl Region {
             let raw = parent.keep(arrays.get(index));
             parent.seed(name.clone(), raw);
         }
+        if template.used_fast_topk.get() {
+            parent.mark_used_fast_topk();
+        }
         crate::trace::tracer().record_region_success(partition, id, original.len(), cache, || {
             self.schema.packed_nodes
         });
@@ -867,6 +872,9 @@ unsafe extern "C" fn trace(
             template
                 .guards
                 .set(context.compiled_workspace_guard_count());
+            if context.used_fast_topk() {
+                template.used_fast_topk.set(true);
+            }
             arrays
         })
     }));

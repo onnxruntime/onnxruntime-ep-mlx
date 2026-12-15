@@ -491,6 +491,527 @@ fn hardmax_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError
 
 // ---- TopK (multi-output) -----------------------------------------------------------------------
 
+const TOPK_METAL_HEADER: &str = r#"
+inline uint float_to_ordered_key(float f) {
+  uint u = as_type<uint>(f);
+  uint mag = u & 0x7FFFFFFFu;
+  if (mag > 0x7F800000u) return 1u;
+  if (mag == 0u) u = 0u;
+  return u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+}
+inline uint float_to_ordered_key(half h) {
+  ushort bits = as_type<ushort>(h);
+  ushort mag = bits & (ushort)0x7FFFu;
+  if (mag > (ushort)0x7C00u) return 1u;
+  if (mag == (ushort)0u) bits = (ushort)0u;
+  uint u = (uint)bits;
+  return (u ^ ((u & 0x8000u) ? 0xFFFFu : 0x8000u)) + 2u;
+}
+"#;
+
+const TOPK_STAGE1_METAL: &str = r#"
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint part = threadgroup_position_in_grid.x;
+  const uint row = threadgroup_position_in_grid.y;
+  const uint lane = tid & 31u;
+  const uint sg = tid >> 5u;
+
+  const uint N = (uint)x_shape[1];
+  const uint P = (uint)NUM_PARTS;
+  const uint chunk = (N + P - 1u) / P;
+  const uint start = part * chunk;
+  const uint end = min(start + chunk, N);
+  const size_t row_base = (size_t)row * (size_t)N;
+
+  uint keys[PER_THREAD];
+  uint idxs[PER_THREAD];
+  #pragma unroll
+  for (int j = 0; j < PER_THREAD; ++j) {
+    uint c = start + (uint)j * 256u + tid;
+    if (c < end) {
+      keys[j] = float_to_ordered_key(x[row_base + (size_t)c]);
+      idxs[j] = c;
+    } else {
+      keys[j] = 0u;
+      idxs[j] = 0xFFFFFFFFu;
+    }
+  }
+
+  threadgroup uint tg_keys[8];
+  threadgroup uint tg_idxs[8];
+  threadgroup uint tg_win_idx;
+
+  const size_t out_base = ((size_t)row * (size_t)P + (size_t)part) * (size_t)K;
+  for (uint r = 0; r < (uint)K; ++r) {
+    uint best_k = 0u;
+    uint best_i = 0xFFFFFFFFu;
+    int best_j = 0;
+    #pragma unroll
+    for (int j = 0; j < PER_THREAD; ++j) {
+      uint kj = keys[j];
+      uint ij = idxs[j];
+      if (kj > best_k || (kj == best_k && ij < best_i)) {
+        best_k = kj;
+        best_i = ij;
+        best_j = j;
+      }
+    }
+    uint sg_k = simd_max(best_k);
+    uint sg_i = simd_min(best_k == sg_k ? best_i : 0xFFFFFFFFu);
+    if (lane == 0u) {
+      tg_keys[sg] = sg_k;
+      tg_idxs[sg] = sg_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      uint k8 = lane < 8u ? tg_keys[lane] : 0u;
+      uint i8 = lane < 8u ? tg_idxs[lane] : 0xFFFFFFFFu;
+      uint wk = simd_max(k8);
+      uint wi = simd_min(k8 == wk ? i8 : 0xFFFFFFFFu);
+      if (lane == 0u) {
+        tg_win_idx = wi;
+        part_keys[out_base + (size_t)r] = wk;
+        part_idxs[out_base + (size_t)r] = wi;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (best_i == tg_win_idx && best_k != 0u) {
+      keys[best_j] = 0u;
+      idxs[best_j] = 0xFFFFFFFFu;
+    }
+  }
+"#;
+
+const TOPK_STAGE2_METAL: &str = r#"
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint row = threadgroup_position_in_grid.y;
+  const uint lane = tid & 31u;
+  const uint sg = tid >> 5u;
+
+  const uint N = (uint)x_shape[1];
+  const uint total = (uint)NUM_PARTS * (uint)K;
+  const size_t in_base = (size_t)row * (size_t)total;
+  const size_t row_base = (size_t)row * (size_t)N;
+
+  uint keys[S2_PER_THREAD];
+  uint idxs[S2_PER_THREAD];
+  #pragma unroll
+  for (int j = 0; j < S2_PER_THREAD; ++j) {
+    uint c = (uint)j * 256u + tid;
+    if (c < total) {
+      keys[j] = part_keys[in_base + (size_t)c];
+      idxs[j] = part_idxs[in_base + (size_t)c];
+    } else {
+      keys[j] = 0u;
+      idxs[j] = 0xFFFFFFFFu;
+    }
+  }
+
+  threadgroup uint tg_keys[8];
+  threadgroup uint tg_idxs[8];
+  threadgroup uint tg_win_idx;
+
+  const size_t out_base = (size_t)row * (size_t)K;
+  for (uint r = 0; r < (uint)K; ++r) {
+    uint best_k = 0u;
+    uint best_i = 0xFFFFFFFFu;
+    int best_j = 0;
+    #pragma unroll
+    for (int j = 0; j < S2_PER_THREAD; ++j) {
+      uint kj = keys[j];
+      uint ij = idxs[j];
+      if (kj > best_k || (kj == best_k && ij < best_i)) {
+        best_k = kj;
+        best_i = ij;
+        best_j = j;
+      }
+    }
+    uint sg_k = simd_max(best_k);
+    uint sg_i = simd_min(best_k == sg_k ? best_i : 0xFFFFFFFFu);
+    if (lane == 0u) {
+      tg_keys[sg] = sg_k;
+      tg_idxs[sg] = sg_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+      uint k8 = lane < 8u ? tg_keys[lane] : 0u;
+      uint i8 = lane < 8u ? tg_idxs[lane] : 0xFFFFFFFFu;
+      uint wk = simd_max(k8);
+      uint wi = simd_min(k8 == wk ? i8 : 0xFFFFFFFFu);
+      if (lane == 0u) {
+        tg_win_idx = wi;
+        out_vals[out_base + (size_t)r] = x[row_base + (size_t)wi];
+        out_idxs[out_base + (size_t)r] = (int64_t)wi;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (best_i == tg_win_idx && best_k != 0u) {
+      keys[best_j] = 0u;
+      idxs[best_j] = 0xFFFFFFFFu;
+    }
+  }
+"#;
+
+struct CachedTopkKernel(mlx::mlx_fast_metal_kernel);
+unsafe impl Send for CachedTopkKernel {}
+unsafe impl Sync for CachedTopkKernel {}
+
+struct TopkConfigGuard(mlx::mlx_fast_metal_kernel_config);
+
+impl Drop for TopkConfigGuard {
+    fn drop(&mut self) {
+        if !self.0.ctx.is_null() {
+            unsafe { mlx::mlx_fast_metal_kernel_config_free(self.0) };
+        }
+    }
+}
+
+fn fast_topk_enabled() -> bool {
+    !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_FAST_TOPK").is_some_and(|v| v != "0")
+}
+
+fn make_topk_kernel(
+    name: &'static std::ffi::CStr,
+    inputs: &[&str],
+    outputs: &[&str],
+    source: &'static str,
+    header: &'static str,
+) -> Result<mlx::mlx_fast_metal_kernel, MlxError> {
+    let in_vs = crate::mlx::metal::VectorString::new(inputs)?;
+    let out_vs = crate::mlx::metal::VectorString::new(outputs)?;
+    let src_c = std::ffi::CString::new(source).expect("static shader has no NUL");
+    let hdr_c = std::ffi::CString::new(header).expect("static header has no NUL");
+    let raw = unsafe {
+        mlx::mlx_fast_metal_kernel_new(
+            name.as_ptr(),
+            in_vs.as_raw(),
+            out_vs.as_raw(),
+            src_c.as_ptr(),
+            hdr_c.as_ptr(),
+            true,
+            false,
+        )
+    };
+    if raw.ctx.is_null() {
+        return Err("TopK: mlx_fast_metal_kernel_new failed".into());
+    }
+    Ok(raw)
+}
+
+/// Minimum last-axis length for the two-stage Metal TopK kernel.
+///
+/// Stage 1 dispatches 64 threadgroups of 256 threads per row (16,384 lanes) and runs `K` serial
+/// reductions per stage, so smaller axes leave lanes idle or spend more time in barrier/stage-2
+/// overhead than MLX's native argsort (e.g., `[16, 4096], K=32` regresses on M5 Pro). Requiring
+/// `dim >= 32_768` ensures full lane occupancy and at least a 16x reduction into stage 2 even at
+/// `K = 32`.
+const FAST_TOPK_MIN_DIM: i32 = 32_768;
+
+fn get_or_init_topk_kernel(
+    slot: &std::sync::Mutex<Option<CachedTopkKernel>>,
+    name: &'static std::ffi::CStr,
+    inputs: &[&str],
+    outputs: &[&str],
+    source: &'static str,
+    header: &'static str,
+) -> Option<mlx::mlx_fast_metal_kernel> {
+    {
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return Some(cached.0);
+        }
+    }
+    let created = make_topk_kernel(name, inputs, outputs, source, header).ok()?;
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref() {
+        unsafe { mlx::mlx_fast_metal_kernel_free(created) };
+        return Some(cached.0);
+    }
+    *guard = Some(CachedTopkKernel(created));
+    Some(created)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForcedTopkFailure {
+    Stage1,
+    Stage2,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FORCED_TOPK_FAILURE: std::cell::Cell<Option<ForcedTopkFailure>> =
+        const { std::cell::Cell::new(None) };
+    static FAST_TOPK_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn try_fast_metal_topk(
+    ctx: &mut TranslationContext,
+    x: mlx::mlx_array,
+    shape: &[i32],
+    axis: i32,
+    k: i32,
+    largest: bool,
+) -> Result<Option<(mlx::mlx_array, mlx::mlx_array)>, MlxError> {
+    if ctx.fast_topk_disabled()
+        || ctx.shapeless_compile()
+        || !fast_topk_enabled()
+        || !largest
+        || axis as usize + 1 != shape.len()
+    {
+        return Ok(None);
+    }
+    let dtype = ctx.dtype_of(x);
+    if dtype != mlx::mlx_dtype__MLX_FLOAT16 && dtype != mlx::mlx_dtype__MLX_FLOAT32 {
+        return Ok(None);
+    }
+    let dim = shape[axis as usize];
+    if !(1..=32).contains(&k) || !(FAST_TOPK_MIN_DIM..=524_288).contains(&dim) {
+        return Ok(None);
+    }
+    let rows64: i64 = shape[..shape.len() - 1].iter().map(|&d| d as i64).product();
+    if rows64 <= 0 || rows64 > 65_535 {
+        return Ok(None);
+    }
+    if !crate::mlx::metal::is_gpu(ctx)? {
+        return Ok(None);
+    }
+    let rows = rows64 as i32;
+    let num_parts = 64i32;
+    let chunk = (dim + num_parts - 1) / num_parts;
+    let pt1 = (chunk + 255) / 256;
+    let pt2 = (num_parts * k + 255) / 256;
+    if pt1 > 32 || pt2 > 16 {
+        return Ok(None);
+    }
+
+    static K1: std::sync::Mutex<Option<CachedTopkKernel>> = std::sync::Mutex::new(None);
+    static K2: std::sync::Mutex<Option<CachedTopkKernel>> = std::sync::Mutex::new(None);
+    #[cfg(test)]
+    let forced_failure = {
+        FAST_TOPK_ATTEMPTS.with(|c| c.set(c.get() + 1));
+        FORCED_TOPK_FAILURE.with(std::cell::Cell::get)
+    };
+    #[cfg(test)]
+    let Some(k1) = (if forced_failure == Some(ForcedTopkFailure::Stage1) {
+        static BROKEN_K1: std::sync::Mutex<Option<CachedTopkKernel>> = std::sync::Mutex::new(None);
+        get_or_init_topk_kernel(
+            &BROKEN_K1,
+            c"ort_mlx_topk_s1_forced_fail_test",
+            &["x"],
+            &["part_keys", "part_idxs"],
+            "broken_topk_stage1_metal_syntax;",
+            "",
+        )
+    } else {
+        get_or_init_topk_kernel(
+            &K1,
+            c"ort_mlx_topk_s1",
+            &["x"],
+            &["part_keys", "part_idxs"],
+            TOPK_STAGE1_METAL,
+            TOPK_METAL_HEADER,
+        )
+    }) else {
+        return Ok(None);
+    };
+    #[cfg(not(test))]
+    let Some(k1) = get_or_init_topk_kernel(
+        &K1,
+        c"ort_mlx_topk_s1",
+        &["x"],
+        &["part_keys", "part_idxs"],
+        TOPK_STAGE1_METAL,
+        TOPK_METAL_HEADER,
+    ) else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    let Some(k2) = (if forced_failure == Some(ForcedTopkFailure::Stage2) {
+        static BROKEN_K2: std::sync::Mutex<Option<CachedTopkKernel>> = std::sync::Mutex::new(None);
+        get_or_init_topk_kernel(
+            &BROKEN_K2,
+            c"ort_mlx_topk_s2_forced_fail_test",
+            &["x", "part_keys", "part_idxs"],
+            &["out_vals", "out_idxs"],
+            "broken_topk_stage2_metal_syntax;",
+            "",
+        )
+    } else {
+        get_or_init_topk_kernel(
+            &K2,
+            c"ort_mlx_topk_s2",
+            &["x", "part_keys", "part_idxs"],
+            &["out_vals", "out_idxs"],
+            TOPK_STAGE2_METAL,
+            "",
+        )
+    }) else {
+        return Ok(None);
+    };
+    #[cfg(not(test))]
+    let Some(k2) = get_or_init_topk_kernel(
+        &K2,
+        c"ort_mlx_topk_s2",
+        &["x", "part_keys", "part_idxs"],
+        &["out_vals", "out_idxs"],
+        TOPK_STAGE2_METAL,
+        "",
+    ) else {
+        return Ok(None);
+    };
+
+    // Materialize a row-major contiguous view once before reshaping so non-contiguous inputs are
+    // not copied separately by both stages.
+    let x_contig = ctx.contiguous(x)?;
+    let x2d = ctx.reshape(x_contig, &[rows, dim])?;
+
+    // Stage 1: [rows, dim] -> part_keys[rows, P, K], part_idxs[rows, P, K]
+    let s1_cfg = TopkConfigGuard(unsafe { mlx::mlx_fast_metal_kernel_config_new() });
+    if s1_cfg.0.ctx.is_null() {
+        return Ok(None);
+    }
+    let s1_shape = [rows, num_parts, k];
+    let mut rc = unsafe {
+        mlx::mlx_fast_metal_kernel_config_add_template_arg_int(
+            s1_cfg.0,
+            c"NUM_PARTS".as_ptr(),
+            num_parts,
+        ) | mlx::mlx_fast_metal_kernel_config_add_template_arg_int(s1_cfg.0, c"K".as_ptr(), k)
+            | mlx::mlx_fast_metal_kernel_config_add_template_arg_int(
+                s1_cfg.0,
+                c"PER_THREAD".as_ptr(),
+                pt1,
+            )
+            | mlx::mlx_fast_metal_kernel_config_add_output_arg(
+                s1_cfg.0,
+                s1_shape.as_ptr(),
+                s1_shape.len(),
+                mlx::mlx_dtype__MLX_UINT32,
+            )
+            | mlx::mlx_fast_metal_kernel_config_add_output_arg(
+                s1_cfg.0,
+                s1_shape.as_ptr(),
+                s1_shape.len(),
+                mlx::mlx_dtype__MLX_UINT32,
+            )
+            | mlx::mlx_fast_metal_kernel_config_set_grid(s1_cfg.0, num_parts * 256, rows, 1)
+            | mlx::mlx_fast_metal_kernel_config_set_thread_group(s1_cfg.0, 256, 1, 1)
+    };
+    let mut s1_in = crate::mlx::VectorArray::new();
+    s1_in.append(x2d);
+    let mut s1_out = crate::mlx::VectorArray::new();
+    if rc == 0 {
+        rc = unsafe {
+            mlx::mlx_fast_metal_kernel_apply(
+                s1_out.as_mut_ptr(),
+                k1,
+                s1_in.as_raw(),
+                s1_cfg.0,
+                ctx.stream(),
+            )
+        };
+    }
+    if rc != 0 || s1_out.size() != 2 {
+        return Ok(None);
+    }
+    let part_keys = ctx.keep(s1_out.get(0));
+    let part_idxs = ctx.keep(s1_out.get(1));
+
+    // Stage 2: (x2d, part_keys, part_idxs) -> out_vals[rows, K], out_idxs[rows, K]
+    let s2_cfg = TopkConfigGuard(unsafe { mlx::mlx_fast_metal_kernel_config_new() });
+    if s2_cfg.0.ctx.is_null() {
+        return Ok(None);
+    }
+    let s2_shape = [rows, k];
+    let mut rc2 = unsafe {
+        mlx::mlx_fast_metal_kernel_config_add_template_arg_int(
+            s2_cfg.0,
+            c"NUM_PARTS".as_ptr(),
+            num_parts,
+        ) | mlx::mlx_fast_metal_kernel_config_add_template_arg_int(s2_cfg.0, c"K".as_ptr(), k)
+            | mlx::mlx_fast_metal_kernel_config_add_template_arg_int(
+                s2_cfg.0,
+                c"S2_PER_THREAD".as_ptr(),
+                pt2,
+            )
+            | mlx::mlx_fast_metal_kernel_config_add_output_arg(
+                s2_cfg.0,
+                s2_shape.as_ptr(),
+                s2_shape.len(),
+                dtype,
+            )
+            | mlx::mlx_fast_metal_kernel_config_add_output_arg(
+                s2_cfg.0,
+                s2_shape.as_ptr(),
+                s2_shape.len(),
+                mlx::mlx_dtype__MLX_INT64,
+            )
+            | mlx::mlx_fast_metal_kernel_config_set_grid(s2_cfg.0, 256, rows, 1)
+            | mlx::mlx_fast_metal_kernel_config_set_thread_group(s2_cfg.0, 256, 1, 1)
+    };
+    let mut s2_in = crate::mlx::VectorArray::new();
+    s2_in.append(x2d);
+    s2_in.append(part_keys);
+    s2_in.append(part_idxs);
+    let mut s2_out = crate::mlx::VectorArray::new();
+    if rc2 == 0 {
+        rc2 = unsafe {
+            mlx::mlx_fast_metal_kernel_apply(
+                s2_out.as_mut_ptr(),
+                k2,
+                s2_in.as_raw(),
+                s2_cfg.0,
+                ctx.stream(),
+            )
+        };
+    }
+    if rc2 != 0 || s2_out.size() != 2 {
+        return Ok(None);
+    }
+    let mut vals = ctx.keep(s2_out.get(0));
+    let mut idxs = ctx.keep(s2_out.get(1));
+    if shape.len() != 2 {
+        let mut out_shape = shape.to_vec();
+        out_shape[axis as usize] = k;
+        vals = ctx.reshape(vals, &out_shape)?;
+        idxs = ctx.reshape(idxs, &out_shape)?;
+    }
+    ctx.mark_used_fast_topk();
+    Ok(Some((vals, idxs)))
+}
+
+fn topk_argsort(
+    ctx: &mut TranslationContext,
+    x: mlx::mlx_array,
+    axis: i32,
+    k: i32,
+    largest: bool,
+) -> Result<(mlx::mlx_array, mlx::mlx_array), MlxError> {
+    let sort_input = if largest && is_mlx_integer_dtype(ctx.dtype_of(x)) {
+        // Integer negation makes MIN sort as the largest value. Bitwise inversion
+        // reverses the total signed and unsigned integer order without overflow.
+        ctx.unary(mlx::mlx_bitwise_invert, x)?
+    } else if largest {
+        ctx.emit(|res, s| unsafe { mlx::mlx_negative(res, x, s) })?
+    } else {
+        x
+    };
+    let sorted_indices =
+        ctx.emit(|res, s| unsafe { mlx::mlx_argsort_axis(res, sort_input, axis, s) })?;
+    let selector = ctx.emit(|res, s| unsafe {
+        mlx::mlx_arange(res, 0.0, k as f64, 1.0, mlx::mlx_dtype__MLX_INT32, s)
+    })?;
+    let top_indices =
+        ctx.emit(|res, s| unsafe { mlx::mlx_take_axis(res, sorted_indices, selector, axis, s) })?;
+    let values =
+        ctx.emit(|res, s| unsafe { mlx::mlx_take_along_axis(res, x, top_indices, axis, s) })?;
+    let cvalues = ctx.contiguous(values)?;
+    let cindices = ctx.contiguous(top_indices)?;
+    let idx64 = ctx.astype(cindices, mlx::mlx_dtype__MLX_INT64)?;
+    Ok((cvalues, idx64))
+}
+
 fn topk_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let x = ctx.resolve(&n.inputs[0])?;
     let shape = ctx.shape_of(x);
@@ -529,28 +1050,15 @@ fn topk_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         return Ok(());
     }
 
-    let sort_input = if largest && is_mlx_integer_dtype(ctx.dtype_of(x)) {
-        // Integer negation makes MIN sort as the largest value. Bitwise inversion
-        // reverses the total signed and unsigned integer order without overflow.
-        ctx.unary(mlx::mlx_bitwise_invert, x)?
-    } else if largest {
-        ctx.emit(|res, s| unsafe { mlx::mlx_negative(res, x, s) })?
-    } else {
-        x
-    };
-    let sorted_indices =
-        ctx.emit(|res, s| unsafe { mlx::mlx_argsort_axis(res, sort_input, axis, s) })?;
-    let selector = ctx.emit(|res, s| unsafe {
-        mlx::mlx_arange(res, 0.0, k as f64, 1.0, mlx::mlx_dtype__MLX_INT32, s)
-    })?;
-    let top_indices =
-        ctx.emit(|res, s| unsafe { mlx::mlx_take_axis(res, sorted_indices, selector, axis, s) })?;
-    let values =
-        ctx.emit(|res, s| unsafe { mlx::mlx_take_along_axis(res, x, top_indices, axis, s) })?;
-    let cvalues = ctx.contiguous(values)?;
-    let cindices = ctx.contiguous(top_indices)?;
+    if let Some((vals, idxs)) = try_fast_metal_topk(ctx, x, &shape, axis, k, largest)? {
+        ctx.mark_fast("ort_mlx_topk_2stage");
+        ctx.bind(&n.outputs[0], vals);
+        ctx.bind(&n.outputs[1], idxs);
+        return Ok(());
+    }
+
+    let (cvalues, idx64) = topk_argsort(ctx, x, axis, k, largest)?;
     ctx.bind(&n.outputs[0], cvalues);
-    let idx64 = ctx.astype(cindices, mlx::mlx_dtype__MLX_INT64)?;
     ctx.bind(&n.outputs[1], idx64);
     Ok(())
 }
@@ -1303,5 +1811,917 @@ mod schema_contract_tests {
                 assert!((actual[2047] - expected).abs() < 0.02);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fast_topk_tests {
+    use super::*;
+    use crate::ops::test_helpers::*;
+
+    fn eval_f32(ctx: &mut TranslationContext, a: mlx::mlx_array) -> Vec<f32> {
+        let f = if ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT32 {
+            a
+        } else {
+            ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT32).unwrap()
+        };
+        let c = ctx.contiguous_eval(f).unwrap();
+        let n = ctx.size_of(c);
+        unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(c), n).to_vec() }
+    }
+
+    fn eval_i64(ctx: &mut TranslationContext, a: mlx::mlx_array) -> Vec<i64> {
+        let c = ctx.contiguous_eval(a).unwrap();
+        let n = ctx.size_of(c);
+        unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_int64(c), n).to_vec() }
+    }
+
+    fn assert_values_match(fast: &[f32], ref_vals: &[f32], label: &str) {
+        assert_eq!(fast.len(), ref_vals.len(), "{label}: length mismatch");
+        for (i, (&a, &b)) in fast.iter().zip(ref_vals).enumerate() {
+            if a.is_nan() && b.is_nan() {
+                continue;
+            }
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{label}[{i}]: fast={a} ({:#010x}) != ref={b} ({:#010x})",
+                a.to_bits(),
+                b.to_bits()
+            );
+        }
+    }
+
+    fn assert_fast_matches_argsort(
+        data: &[f32],
+        shape: &[i32],
+        k: i32,
+        dtype: mlx::mlx_dtype,
+        transpose: Option<&[i32]>,
+        label: &str,
+    ) {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let base = ctx.keep(Array::from_data(
+            data.as_ptr().cast(),
+            shape,
+            mlx::mlx_dtype__MLX_FLOAT32,
+        ));
+        let typed = if dtype == mlx::mlx_dtype__MLX_FLOAT32 {
+            base
+        } else {
+            ctx.astype(base, dtype).unwrap()
+        };
+        let x = if let Some(axes) = transpose {
+            ctx.transpose(typed, axes).unwrap()
+        } else {
+            typed
+        };
+        let x_shape = ctx.shape_of(x);
+        let axis = (x_shape.len() - 1) as i32;
+
+        let (fast_v, fast_i) = try_fast_metal_topk(&mut ctx, x, &x_shape, axis, k, true)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label}: expected fast Metal TopK to trigger"));
+        let (ref_v, ref_i) = topk_argsort(&mut ctx, x, axis, k, true).unwrap();
+
+        let expected_shape = {
+            let mut s = x_shape.clone();
+            s[axis as usize] = k;
+            s
+        };
+        assert_eq!(ctx.shape_of(fast_v), expected_shape, "{label}: vals shape");
+        assert_eq!(ctx.shape_of(fast_i), expected_shape, "{label}: idxs shape");
+        assert_eq!(ctx.dtype_of(fast_v), dtype, "{label}: vals dtype");
+        assert_eq!(
+            ctx.dtype_of(fast_i),
+            mlx::mlx_dtype__MLX_INT64,
+            "{label}: idxs dtype"
+        );
+
+        let fv = eval_f32(&mut ctx, fast_v);
+        let rv = eval_f32(&mut ctx, ref_v);
+        let fi = eval_i64(&mut ctx, fast_i);
+        let ri = eval_i64(&mut ctx, ref_i);
+        assert_eq!(fi, ri, "{label}: indices mismatch");
+        assert_values_match(&fv, &rv, label);
+    }
+
+    fn pseudo_data(len: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..len)
+            .map(|i| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let bucket = ((s >> 33) as i32) % 4096 - 2048;
+                // Introduce controlled ties across partitions as well as distinct values.
+                if i % 97 == 0 {
+                    12.5
+                } else {
+                    bucket as f32 * 0.0625
+                }
+            })
+            .collect()
+    }
+
+    /// Independent CPU reference for largest-K along the last axis of a `[rows, dim]` matrix,
+    /// using standard IEEE-754 float comparison (`+inf > +normal > +subnormal > +0.0 == -0.0 >
+    /// -subnormal > -normal > -inf > NaN`), breaking ties by smaller index and preserving exact
+    /// value bits.
+    fn cpu_topk_largest_f32(
+        data: &[f32],
+        rows: usize,
+        dim: usize,
+        k: usize,
+    ) -> (Vec<f32>, Vec<i64>) {
+        let mut out_v = Vec::with_capacity(rows * k);
+        let mut out_i = Vec::with_capacity(rows * k);
+        for r in 0..rows {
+            let row = &data[r * dim..(r + 1) * dim];
+            let mut pairs: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+            pairs.sort_by(|&(ia, a), &(ib, b)| {
+                let ord = match (a.is_nan(), b.is_nan()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    (false, false) => b.partial_cmp(&a).unwrap(),
+                };
+                ord.then_with(|| ia.cmp(&ib))
+            });
+            for &(idx, val) in pairs.iter().take(k) {
+                out_v.push(val);
+                out_i.push(idx as i64);
+            }
+        }
+        (out_v, out_i)
+    }
+
+    #[test]
+    fn fast_topk_matches_argsort_shapes_dtypes_and_transposed() {
+        for dtype in [mlx::mlx_dtype__MLX_FLOAT32, mlx::mlx_dtype__MLX_FLOAT16] {
+            // Non-power-of-two dim where the final partition has fewer than K elements.
+            let data_32769 = pseudo_data(32_769, 1);
+            assert_fast_matches_argsort(&data_32769, &[32_769], 16, dtype, None, "rank1_32769");
+
+            let data_multi = pseudo_data(4 * 32_801, 2);
+            assert_fast_matches_argsort(
+                &data_multi,
+                &[4, 32_801],
+                32,
+                dtype,
+                None,
+                "multi_4x32801",
+            );
+
+            let data_rank3 = pseudo_data(2 * 3 * 32_769, 3);
+            assert_fast_matches_argsort(
+                &data_rank3,
+                &[2, 3, 32_769],
+                8,
+                dtype,
+                None,
+                "rank3_2x3x32769",
+            );
+
+            // Non-contiguous transposed [32769, 3]^T -> [3, 32769].
+            let data_t = pseudo_data(32_769 * 3, 4);
+            assert_fast_matches_argsort(
+                &data_t,
+                &[32_769, 3],
+                16,
+                dtype,
+                Some(&[1, 0]),
+                "transposed_3x32769",
+            );
+        }
+
+        // Exact threshold dim = FAST_TOPK_MIN_DIM with k = 1 (single-winner path).
+        let data_min = pseudo_data(FAST_TOPK_MIN_DIM as usize, 6);
+        assert_fast_matches_argsort(
+            &data_min,
+            &[FAST_TOPK_MIN_DIM],
+            1,
+            mlx::mlx_dtype__MLX_FLOAT32,
+            None,
+            "threshold_min_k1",
+        );
+
+        // Vocab-scale FP16 case (Qwen3.8 vocab size).
+        let vocab_data = pseudo_data(2 * 248_320, 5);
+        assert_fast_matches_argsort(
+            &vocab_data,
+            &[2, 248_320],
+            16,
+            mlx::mlx_dtype__MLX_FLOAT16,
+            None,
+            "vocab_2x248320_fp16",
+        );
+    }
+
+    #[test]
+    fn fast_topk_matches_cpu_reference_on_subnormals_special_floats_and_ties() {
+        let dim = 32_769usize;
+        // Row 0: FP32 subnormals mixed with +/-0.0 and +/-MIN_POSITIVE across partitions.
+        let mut row0 = vec![-1.0f32; dim];
+        row0[10] = -0.0;
+        row0[500] = 0.0;
+        row0[1025] = -1e-40;
+        row0[2048] = 1e-40;
+        row0[4099] = f32::from_bits(1); // smallest +subnormal
+        row0[8193] = f32::from_bits(0x8000_0001); // smallest-magnitude -subnormal
+        row0[16_384] = f32::MIN_POSITIVE;
+        row0[24_577] = -f32::MIN_POSITIVE;
+        row0[30_000] = -0.0;
+        row0[32_768] = 0.0;
+
+        // Row 1: +inf, -inf, finite, and NaN mixed across partitions.
+        let mut row1 = vec![f32::NEG_INFINITY; dim];
+        row1[0] = f32::NAN;
+        row1[7] = f32::NEG_INFINITY;
+        row1[123] = -1.0;
+        row1[1024] = f32::INFINITY;
+        row1[20_490] = f32::INFINITY;
+        row1[30_000] = f32::NAN;
+        row1[32_767] = 42.0;
+
+        // Row 2: mostly NaNs with a few -inf values (verifies -inf > NaN and all-NaN tail).
+        let mut row2 = vec![f32::NAN; dim];
+        row2[100] = f32::NEG_INFINITY;
+        row2[32_768] = f32::NEG_INFINITY;
+
+        let mut combined = Vec::with_capacity(3 * dim);
+        combined.extend_from_slice(&row0);
+        combined.extend_from_slice(&row1);
+        combined.extend_from_slice(&row2);
+
+        // Verify FP32 directly against independent CPU reference (preserves exact subnormal order
+        // and signed-zero bit patterns).
+        let (cpu_v, cpu_i) = cpu_topk_largest_f32(&combined, 3, dim, 12);
+        {
+            let stream = Stream::new_default_gpu();
+            let mut plan = Plan::new(vec![]);
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            let x = ctx.keep(Array::from_data(
+                combined.as_ptr().cast(),
+                &[3, dim as i32],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let (fast_v, fast_i) = try_fast_metal_topk(&mut ctx, x, &[3, dim as i32], 1, 12, true)
+                .unwrap()
+                .expect("FP32 subnormal case should trigger fast Metal TopK");
+            let fv = eval_f32(&mut ctx, fast_v);
+            let fi = eval_i64(&mut ctx, fast_i);
+            assert_eq!(fi, cpu_i, "FP32 subnormal/special indices vs CPU reference");
+            assert_values_match(
+                &fv,
+                &cpu_v,
+                "FP32 subnormal/special values vs CPU reference",
+            );
+        }
+
+        // Verify FP16 special values, ties, and FP16 subnormals (2^-24..2^-15) against argsort.
+        let mut row_fp16 = vec![-5.0f32; dim];
+        row_fp16[10] = -0.0;
+        row_fp16[500] = 0.0;
+        row_fp16[2048] = 5.960_464_5e-8; // 2^-24 (FP16 min positive subnormal)
+        row_fp16[4096] = -5.960_464_5e-8; // -2^-24 (FP16 negative subnormal)
+        row_fp16[12_345] = 6.103_515_6e-5; // 2^-14 (FP16 min positive normal)
+        row_fp16[20_000] = -0.0;
+        row_fp16[32_768] = 0.0;
+        let mut combined_fp16 = Vec::with_capacity(3 * dim);
+        combined_fp16.extend_from_slice(&row_fp16);
+        combined_fp16.extend_from_slice(&row1);
+        combined_fp16.extend_from_slice(&row2);
+        assert_fast_matches_argsort(
+            &combined_fp16,
+            &[3, dim as i32],
+            10,
+            mlx::mlx_dtype__MLX_FLOAT16,
+            None,
+            "fp16_subnormals_special_floats_and_ties",
+        );
+    }
+
+    #[test]
+    fn fast_topk_declines_unsupported_forms_cleanly() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        // Smaller axes (including [16, 4096], K=32 which regresses against native argsort) decline.
+        let x_small = ctx.zeros(&[16, 4096], mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+        assert!(
+            try_fast_metal_topk(&mut ctx, x_small, &[16, 4096], 1, 32, true)
+                .unwrap()
+                .is_none()
+        );
+        let x_below_min = ctx
+            .zeros(&[2, FAST_TOPK_MIN_DIM - 1], mlx::mlx_dtype__MLX_FLOAT32)
+            .unwrap();
+        assert!(
+            try_fast_metal_topk(
+                &mut ctx,
+                x_below_min,
+                &[2, FAST_TOPK_MIN_DIM - 1],
+                1,
+                16,
+                true
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let x_large = ctx
+            .zeros(&[2, FAST_TOPK_MIN_DIM], mlx::mlx_dtype__MLX_FLOAT32)
+            .unwrap();
+        assert!(
+            try_fast_metal_topk(&mut ctx, x_large, &[2, FAST_TOPK_MIN_DIM], 1, 16, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            try_fast_metal_topk(&mut ctx, x_large, &[2, FAST_TOPK_MIN_DIM], 1, 33, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            try_fast_metal_topk(&mut ctx, x_large, &[2, FAST_TOPK_MIN_DIM], 0, 1, true)
+                .unwrap()
+                .is_none()
+        );
+
+        let x_i32 = ctx
+            .zeros(&[2, FAST_TOPK_MIN_DIM], mlx::mlx_dtype__MLX_INT32)
+            .unwrap();
+        assert!(
+            try_fast_metal_topk(&mut ctx, x_i32, &[2, FAST_TOPK_MIN_DIM], 1, 16, true)
+                .unwrap()
+                .is_none()
+        );
+
+        // Shapeless compilation must decline the fast kernel because grid/output shapes are static,
+        // while shape-keyed compilation may still use it.
+        ctx.set_shape_keyed_compile(false);
+        assert!(
+            try_fast_metal_topk(&mut ctx, x_large, &[2, FAST_TOPK_MIN_DIM], 1, 16, true)
+                .unwrap()
+                .is_none()
+        );
+        ctx.set_shape_keyed_compile(true);
+        assert!(
+            try_fast_metal_topk(&mut ctx, x_large, &[2, FAST_TOPK_MIN_DIM], 1, 16, true)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn topk_op_end_to_end_negative_axis_matches_argsort() {
+        let data = pseudo_data(2 * 32_769, 7);
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let x = ctx.keep(Array::from_data(
+            data.as_ptr().cast(),
+            &[2, 32_769],
+            mlx::mlx_dtype__MLX_FLOAT32,
+        ));
+        let k_arr = ctx.keep(Array::from_data(
+            [16i64].as_ptr().cast(),
+            &[1],
+            mlx::mlx_dtype__MLX_INT64,
+        ));
+        ctx.seed("x".into(), x);
+        ctx.seed("k".into(), k_arr);
+
+        let mut n = node("TopK", &["x", "k"], 11);
+        n.ints.insert("axis".into(), -1);
+        n.ints.insert("largest".into(), 1);
+        n.outputs = vec![
+            output("vals"),
+            crate::engine::OutRef {
+                name: "idxs".into(),
+                external: false,
+                ctx_index: 0,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            },
+        ];
+        topk_op(&mut ctx, &n).unwrap();
+
+        let vals = ctx.resolve(&reference("vals")).unwrap();
+        let idxs = ctx.resolve(&reference("idxs")).unwrap();
+        let (ref_v, ref_i) = topk_argsort(&mut ctx, x, 1, 16, true).unwrap();
+
+        assert_eq!(eval_f32(&mut ctx, vals), eval_f32(&mut ctx, ref_v));
+        assert_eq!(eval_i64(&mut ctx, idxs), eval_i64(&mut ctx, ref_i));
+    }
+
+    #[test]
+    fn fast_topk_shape_keyed_compile_crosses_eligibility_boundary() {
+        struct TopkCompilePayload {
+            stream: mlx::mlx_stream,
+            k: i64,
+            fast_hits: std::sync::atomic::AtomicUsize,
+            trace_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        unsafe extern "C" fn trace_topk(
+            res: *mut mlx::mlx_vector_array,
+            inputs: mlx::mlx_vector_array,
+            payload: *mut std::os::raw::c_void,
+        ) -> std::os::raw::c_int {
+            let p = unsafe { &*(payload as *const TopkCompilePayload) };
+            p.trace_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut x_raw = unsafe { mlx::mlx_array_new() };
+            if unsafe { mlx::mlx_vector_array_get(&mut x_raw, inputs, 0) } != 0 {
+                return 1;
+            }
+            let x = Array::from_raw(x_raw);
+            let mut plan = Plan::new(vec![]);
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                p.stream,
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            ctx.set_shape_keyed_compile(true);
+            let x_handle = ctx.keep(x);
+            let shape = ctx.shape_of(x_handle);
+            let axis = (shape.len() - 1) as i32;
+            let (vals, idxs) =
+                match try_fast_metal_topk(&mut ctx, x_handle, &shape, axis, p.k as i32, true) {
+                    Ok(Some(pair)) => {
+                        p.fast_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        pair
+                    }
+                    Ok(None) => match topk_argsort(&mut ctx, x_handle, axis, p.k as i32, true) {
+                        Ok(pair) => pair,
+                        Err(_) => return 1,
+                    },
+                    Err(_) => return 1,
+                };
+            let mut out = crate::mlx::VectorArray::new();
+            out.append(vals);
+            out.append(idxs);
+            unsafe { *res = out.into_raw() };
+            0
+        }
+
+        let stream = Stream::new_default_gpu();
+        // Exercise shape-keyed compilation across both sides of the eligibility boundary
+        // (dim below FAST_TOPK_MIN_DIM, dim at/above FAST_TOPK_MIN_DIM, and K > 32 vs K <= 32).
+        for &(k, cases) in &[
+            (
+                16i64,
+                &[
+                    (2usize, 4096usize, false),
+                    (2, 32_768, true),
+                    (3, 32_769, true),
+                    (2, 32_768, true),
+                ][..],
+            ),
+            (40i64, &[(2usize, 32_768usize, false), (2, 4096, false)][..]),
+        ] {
+            let payload = Box::new(TopkCompilePayload {
+                stream: stream.as_raw(),
+                k,
+                fast_hits: std::sync::atomic::AtomicUsize::new(0),
+                trace_calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let base = crate::mlx::Closure::new_func_payload(
+                trace_topk,
+                (&*payload as *const TopkCompilePayload).cast_mut().cast(),
+            );
+            let compiled = crate::mlx::Closure::compile(&base, false)
+                .expect("shape-keyed TopK closure should compile");
+
+            for (idx, &(rows, dim, _expect_fast)) in cases.iter().enumerate() {
+                let data = pseudo_data(rows * dim, 100 + idx as u64 + k as u64);
+                let x = Array::from_data(
+                    data.as_ptr().cast(),
+                    &[rows as i32, dim as i32],
+                    mlx::mlx_dtype__MLX_FLOAT32,
+                );
+                let mut ins = crate::mlx::VectorArray::new();
+                ins.append(x.as_raw());
+                let outs = compiled
+                    .apply(&ins)
+                    .expect("compiled TopK closure apply should succeed");
+                assert_eq!(outs.size(), 2);
+
+                let v_arr = outs.get(0);
+                let i_arr = outs.get(1);
+                let mut plan = Plan::new(vec![]);
+                let mut ctx = TranslationContext::new(
+                    &mut plan,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    stream.as_raw(),
+                    &crate::resources::OperationResources::UNMANAGED,
+                );
+                let vh = ctx.keep(v_arr);
+                let ih = ctx.keep(i_arr);
+                let got_v = eval_f32(&mut ctx, vh);
+                let got_i = eval_i64(&mut ctx, ih);
+                let (ref_v, ref_i) = cpu_topk_largest_f32(&data, rows, dim, k as usize);
+                assert_eq!(
+                    got_i, ref_i,
+                    "compiled TopK indices for k={k} ({rows}x{dim})"
+                );
+                assert_values_match(
+                    &got_v,
+                    &ref_v,
+                    &format!("compiled TopK values for k={k} ({rows}x{dim})"),
+                );
+            }
+            if k == 16 {
+                // 3 unique shapes (2x4096, 2x32768, 3x32769); 4th call reuses cached 2x32768 trace.
+                assert_eq!(
+                    payload
+                        .trace_calls
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    3
+                );
+                // Only the 2 distinct eligible shapes traced through the fast Metal path.
+                assert_eq!(
+                    payload.fast_hits.load(std::sync::atomic::Ordering::Relaxed),
+                    2
+                );
+            } else {
+                // K=40 exceeds K<=32, so neither eligible dim uses the fast Metal path.
+                assert_eq!(
+                    payload.fast_hits.load(std::sync::atomic::Ordering::Relaxed),
+                    0
+                );
+            }
+        }
+    }
+
+    struct ForcedTopkFailureGuard;
+    impl ForcedTopkFailureGuard {
+        fn new(stage: ForcedTopkFailure) -> Self {
+            FORCED_TOPK_FAILURE.with(|f| f.set(Some(stage)));
+            FAST_TOPK_ATTEMPTS.with(|c| c.set(0));
+            Self
+        }
+    }
+    impl Drop for ForcedTopkFailureGuard {
+        fn drop(&mut self) {
+            FORCED_TOPK_FAILURE.with(|f| f.set(None));
+        }
+    }
+
+    struct MockTensor {
+        shape: Vec<i64>,
+        dtype: ort::ONNXTensorElementDataType,
+        bytes: Vec<u8>,
+    }
+
+    struct MockKernelContext {
+        inputs: Vec<MockTensor>,
+        outputs: Vec<MockTensor>,
+    }
+
+    fn mock_ort_api() -> ort::OrtApi {
+        unsafe extern "C" fn get_input(
+            context: *const ort::OrtKernelContext,
+            index: usize,
+            out: *mut *const ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            let ctx = unsafe { &*(context as *const MockKernelContext) };
+            unsafe { *out = (&ctx.inputs[index] as *const MockTensor).cast() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_output(
+            context: *mut ort::OrtKernelContext,
+            index: usize,
+            dim_values: *const i64,
+            dim_count: usize,
+            out: *mut *mut ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            let ctx = unsafe { &mut *(context as *mut MockKernelContext) };
+            let shape = unsafe { std::slice::from_raw_parts(dim_values, dim_count) };
+            let elem_bytes = match ctx.outputs[index].dtype {
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => 4usize,
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => 8usize,
+                _ => 4usize,
+            };
+            let count: usize = shape.iter().map(|&d| d as usize).product();
+            ctx.outputs[index].shape = shape.to_vec();
+            ctx.outputs[index].bytes.resize(count * elem_bytes, 0);
+            unsafe { *out = (&mut ctx.outputs[index] as *mut MockTensor).cast() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_type_and_shape(
+            value: *const ort::OrtValue,
+            out: *mut *mut ort::OrtTensorTypeAndShapeInfo,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = value.cast_mut().cast() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_dims_count(
+            info: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            let tensor = unsafe { &*(info as *const MockTensor) };
+            unsafe { *out = tensor.shape.len() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_dims(
+            info: *const ort::OrtTensorTypeAndShapeInfo,
+            dim_values: *mut i64,
+            dim_count: usize,
+        ) -> ort::OrtStatusPtr {
+            let tensor = unsafe { &*(info as *const MockTensor) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(tensor.shape.as_ptr(), dim_values, dim_count);
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_elem_type(
+            info: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut ort::ONNXTensorElementDataType,
+        ) -> ort::OrtStatusPtr {
+            let tensor = unsafe { &*(info as *const MockTensor) };
+            unsafe { *out = tensor.dtype };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn release_type_and_shape(_: *mut ort::OrtTensorTypeAndShapeInfo) {}
+        unsafe extern "C" fn get_value_type(
+            _: *const ort::OrtValue,
+            out: *mut ort::ONNXType,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = ort::ONNXType_ONNX_TYPE_TENSOR };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_tensor_data(
+            value: *const ort::OrtValue,
+            out: *mut *const std::ffi::c_void,
+        ) -> ort::OrtStatusPtr {
+            let tensor = unsafe { &*(value as *const MockTensor) };
+            unsafe { *out = tensor.bytes.as_ptr().cast() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_tensor_mutable_data(
+            value: *mut ort::OrtValue,
+            out: *mut *mut std::ffi::c_void,
+        ) -> ort::OrtStatusPtr {
+            let tensor = unsafe { &mut *(value as *mut MockTensor) };
+            unsafe { *out = tensor.bytes.as_mut_ptr().cast() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_tensor_size_in_bytes(
+            value: *const ort::OrtValue,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            let tensor = unsafe { &*(value as *const MockTensor) };
+            unsafe { *out = tensor.bytes.len() };
+            std::ptr::null_mut()
+        }
+
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.KernelContext_GetInput = Some(get_input);
+        api.KernelContext_GetOutput = Some(get_output);
+        api.GetTensorTypeAndShape = Some(get_type_and_shape);
+        api.GetDimensionsCount = Some(get_dims_count);
+        api.GetDimensions = Some(get_dims);
+        api.GetTensorElementType = Some(get_elem_type);
+        api.ReleaseTensorTypeAndShapeInfo = Some(release_type_and_shape);
+        api.GetValueType = Some(get_value_type);
+        api.GetTensorData = Some(get_tensor_data);
+        api.GetTensorMutableData = Some(get_tensor_mutable_data);
+        api.GetTensorSizeInBytes = Some(get_tensor_size_in_bytes);
+        api
+    }
+
+    fn make_topk_boundary_plan(k: i64) -> Plan {
+        let mut x_ref = reference("x");
+        x_ref.source = crate::engine::Src::CtxInput;
+        x_ref.ctx_index = 0;
+        let k_owned =
+            std::sync::Arc::new(crate::host_bytes::HostBytes::from(k.to_ne_bytes().to_vec()));
+        let k_ref = crate::engine::TensorRef {
+            name: "k".into(),
+            source: crate::engine::Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: true,
+            init: Some(crate::engine::InitData {
+                data: k_owned.as_ptr().cast(),
+                shape: vec![1],
+                dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                count: 1,
+                owned: Some(k_owned),
+            }),
+        };
+        let mut n = node("TopK", &[], 11);
+        n.compile_shape_safety = CompileShapeSafety::ShapeKeyedOnly {
+            reason: "TopK shape-keyed compile test",
+        };
+        n.inputs = vec![x_ref, k_ref];
+        n.ints.insert("axis".into(), -1);
+        n.ints.insert("largest".into(), 1);
+        n.outputs = vec![
+            crate::engine::OutRef {
+                name: "vals".into(),
+                external: true,
+                ctx_index: 0,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            },
+            crate::engine::OutRef {
+                name: "idxs".into(),
+                external: true,
+                ctx_index: 1,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            },
+        ];
+        Plan::new(vec![n])
+    }
+
+    fn read_mock_f32(t: &MockTensor) -> Vec<f32> {
+        t.bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_ne_bytes(c))
+            .collect()
+    }
+
+    fn read_mock_i64(t: &MockTensor) -> Vec<i64> {
+        t.bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| i64::from_ne_bytes(c))
+            .collect()
+    }
+
+    #[test]
+    fn fast_topk_recovers_from_deferred_stage1_and_stage2_eval_failures() {
+        crate::mlx::install_error_handler();
+        let rows = 2usize;
+        let dim = 32_769usize;
+        let k = 16usize;
+        let data = pseudo_data(rows * dim, 42);
+        let (ref_v, ref_i) = cpu_topk_largest_f32(&data, rows, dim, k);
+        let input_bytes: Vec<u8> = data.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let api = mock_ort_api();
+        let stream = Stream::new_default_gpu();
+
+        for stage in [ForcedTopkFailure::Stage1, ForcedTopkFailure::Stage2] {
+            let _guard = ForcedTopkFailureGuard::new(stage);
+            let mut plan = make_topk_boundary_plan(k as i64);
+            let mut mock = MockKernelContext {
+                inputs: vec![MockTensor {
+                    shape: vec![rows as i64, dim as i64],
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    bytes: input_bytes.clone(),
+                }],
+                outputs: vec![
+                    MockTensor {
+                        shape: vec![],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                        bytes: vec![],
+                    },
+                    MockTensor {
+                        shape: vec![],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                        bytes: vec![],
+                    },
+                ],
+            };
+            let kctx = (&mut mock as *mut MockKernelContext).cast();
+
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                &api,
+                kctx,
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            ctx.execute()
+                .expect("deferred fast TopK Metal failure should recover via argsort fallback");
+            assert!(
+                plan.fast_topk_disabled,
+                "plan should disable fast TopK after eval-time recovery"
+            );
+            assert_eq!(FAST_TOPK_ATTEMPTS.with(std::cell::Cell::get), 1);
+            assert_values_match(&read_mock_f32(&mock.outputs[0]), &ref_v, "recovered values");
+            assert_eq!(read_mock_i64(&mock.outputs[1]), ref_i, "recovered indices");
+
+            // A subsequent call on the same plan must stay on argsort without retrying fast TopK.
+            let mut ctx2 = TranslationContext::new(
+                &mut plan,
+                &api,
+                kctx,
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            ctx2.execute()
+                .expect("subsequent call after fast TopK disablement should succeed");
+            assert_eq!(FAST_TOPK_ATTEMPTS.with(std::cell::Cell::get), 1);
+            assert_values_match(&read_mock_f32(&mock.outputs[0]), &ref_v, "repeat values");
+            assert_eq!(read_mock_i64(&mock.outputs[1]), ref_i, "repeat indices");
+        }
+    }
+
+    #[test]
+    fn fast_topk_compiled_closure_recovers_via_eager_fallback_on_deferred_eval_failure() {
+        crate::mlx::install_error_handler();
+        let rows = 2usize;
+        let dim = 32_769usize;
+        let k = 16usize;
+        let data = pseudo_data(rows * dim, 99);
+        let (ref_v, ref_i) = cpu_topk_largest_f32(&data, rows, dim, k);
+        let input_bytes: Vec<u8> = data.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let api = mock_ort_api();
+        let stream = Stream::new_default_gpu();
+
+        let _guard = ForcedTopkFailureGuard::new(ForcedTopkFailure::Stage1);
+        let mut plan = make_topk_boundary_plan(k as i64);
+        plan.general.enabled = true;
+        let mut mock = MockKernelContext {
+            inputs: vec![MockTensor {
+                shape: vec![rows as i64, dim as i64],
+                dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                bytes: input_bytes,
+            }],
+            outputs: vec![
+                MockTensor {
+                    shape: vec![],
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    bytes: vec![],
+                },
+                MockTensor {
+                    shape: vec![],
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                    bytes: vec![],
+                },
+            ],
+        };
+        let kctx = (&mut mock as *mut MockKernelContext).cast();
+
+        let compiled_handled = crate::compiled::try_compiled(
+            &mut plan,
+            crate::engine::Slot::General,
+            &api,
+            kctx,
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        )
+        .expect("compiled eval failure on fast TopK should decline to eager fallback");
+        assert!(!compiled_handled);
+        assert!(plan.fast_topk_disabled);
+        assert!(!plan.general.valid);
+        assert_eq!(FAST_TOPK_ATTEMPTS.with(std::cell::Cell::get), 1);
+
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            &api,
+            kctx,
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        ctx.execute()
+            .expect("eager fallback after compiled fast TopK failure should succeed");
+        assert_eq!(FAST_TOPK_ATTEMPTS.with(std::cell::Cell::get), 1);
+        assert_values_match(
+            &read_mock_f32(&mock.outputs[0]),
+            &ref_v,
+            "compiled fallback values",
+        );
+        assert_eq!(
+            read_mock_i64(&mock.outputs[1]),
+            ref_i,
+            "compiled fallback indices"
+        );
     }
 }

@@ -1828,7 +1828,12 @@ pub fn try_compiled(
             if crate::trace::tracer().active() {
                 log::debug!("compiled closure apply failed ({e}); falling back to eager");
             }
-            slot.get_mut(unsafe { &mut *plan_ptr }).valid = false; // disable, fall back to eager
+            let plan = unsafe { &mut *plan_ptr };
+            if slot.get(plan).used_fast_topk {
+                plan.fast_topk_disabled = true;
+                slot.get_mut(plan).used_fast_topk = false;
+            }
+            slot.get_mut(plan).valid = false; // disable, fall back to eager
             return Ok(false);
         }
     };
@@ -1863,10 +1868,13 @@ pub fn try_compiled(
         values
     };
     let mut device_outputs = !borrowed_inputs && ext_len > 0;
+    let mut published_device_output = false;
     if device_outputs {
         for i in 0..ext_len {
             let output = &slot.get(unsafe { &*plan_ptr }).ext_outputs[i];
-            device_outputs &= publish_device_output(api, kctx, output, &outs.get(i))?;
+            let published = publish_device_output(api, kctx, output, &outs.get(i))?;
+            published_device_output |= published;
+            device_outputs &= published;
         }
     }
     // A captured boundary must finish before its guard stops Metal capture.
@@ -1883,8 +1891,14 @@ pub fn try_compiled(
         mlx::eval(&outs)
     };
     if let Err(error) = eval_result {
-        slot.get_mut(unsafe { &mut *plan_ptr }).valid = false;
-        if crate::device::enabled() {
+        let plan = unsafe { &mut *plan_ptr };
+        let used_fast_topk = slot.get(plan).used_fast_topk;
+        slot.get_mut(plan).valid = false;
+        if used_fast_topk {
+            plan.fast_topk_disabled = true;
+            slot.get_mut(plan).used_fast_topk = false;
+        }
+        if crate::device::enabled() && !(used_fast_topk && !published_device_output) {
             return Err(format!(
                 "MLX compiled evaluation failed: {error}; device state may have changed, so reinitialize bound state tensors before retrying with sufficient GPU memory"
             ));
@@ -2280,7 +2294,7 @@ fn trace_body(
         }
     }
 
-    let (res_raw, kv_present, workspace_guards) = {
+    let (res_raw, kv_present, workspace_guards, used_fast_topk) = {
         let plan = unsafe { &mut *plan_ptr };
         let native_attention_decode = plan.native_attention_decode;
         let mut tc = TranslationContext::new(plan, api, kctx, stream, unsafe { &*pl.resources });
@@ -2328,7 +2342,8 @@ fn trace_body(
         let res = tc.run_trace(&ext_outputs, cfg.contiguous_outputs)?;
         let kv_present = tc.take_compiled_kv_present();
         let workspace_guards = tc.compiled_workspace_guard_count();
-        (res.into_raw(), kv_present, workspace_guards)
+        let used_fast_topk = tc.used_fast_topk();
+        (res.into_raw(), kv_present, workspace_guards, used_fast_topk)
         // Owning outputs and MLX specialization tape retain reachable arrays.
         // Drop transient C wrappers with this translation, including failed retraces.
     };
@@ -2338,6 +2353,7 @@ fn trace_body(
     unsafe {
         let c = slot.get_mut(&mut *plan_ptr);
         c.workspace_guards = workspace_guards;
+        c.used_fast_topk |= used_fast_topk;
         if cfg.delta_copyout {
             c.kv_present_names = kv_present;
         }

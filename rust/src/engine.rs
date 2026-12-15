@@ -499,6 +499,8 @@ pub struct CompiledSubgraph {
     pub attempted: bool,
     /// Is `closure` usable?
     pub valid: bool,
+    /// True if any traced specialization of this closure emitted the fast Metal TopK kernel.
+    pub used_fast_topk: bool,
     /// Host decisions baked into the current general trace: control flow and boundary shape values.
     /// MLX's native shape-keyed cache does not observe changes to their data.
     pub host_specialization_key: Option<String>,
@@ -551,6 +553,7 @@ impl CompiledSubgraph {
             enabled: false,
             attempted: false,
             valid: false,
+            used_fast_topk: false,
             host_specialization_key: None,
             control_flow_specialization_enabled: false,
             boundary_shape_inputs: Vec::new(),
@@ -610,6 +613,8 @@ pub struct Plan {
     pub general: CompiledSubgraph,
     /// Cold internal array schedule; never an ORT boundary or a second executor.
     pub(crate) regional: Option<crate::regional::Schedule>,
+    /// Set if the custom Metal TopK kernel fails at evaluation time so recovery rebuilds with argsort.
+    pub fast_topk_disabled: bool,
 }
 
 impl Plan {
@@ -891,6 +896,7 @@ impl Plan {
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
             regional: None,
+            fast_topk_disabled: false,
         }
     }
 }
@@ -1092,6 +1098,10 @@ pub struct TranslationContext<'a> {
     in_compiled_trace: bool,
     /// Shape templates for a zero-trip Scan are not real body iterations.
     empty_scan_template: bool,
+    /// True when this translation emitted the fast Metal TopK kernel (enables eval-time recovery).
+    used_fast_topk: bool,
+    /// True once external ORT outputs have been published or mutated during this execution.
+    outputs_mutated: bool,
 }
 
 impl<'a> TranslationContext<'a> {
@@ -1133,6 +1143,8 @@ impl<'a> TranslationContext<'a> {
             shape_keyed_compile: false,
             in_compiled_trace: false,
             empty_scan_template: false,
+            used_fast_topk: false,
+            outputs_mutated: false,
         }
     }
 
@@ -3306,13 +3318,50 @@ impl<'a> TranslationContext<'a> {
         })
     }
 
+    pub(crate) fn fast_topk_disabled(&self) -> bool {
+        self.plan.fast_topk_disabled
+    }
+
+    pub(crate) fn mark_used_fast_topk(&mut self) {
+        self.used_fast_topk = true;
+    }
+
+    pub(crate) fn used_fast_topk(&self) -> bool {
+        self.used_fast_topk
+    }
+
     /// Translate every node, cast+collect boundary outputs, one `mlx_eval`, copy each output back
     /// across the ORT boundary. Faithful port of `ExecuteEager`.
     pub fn execute(&mut self) -> Result<(), MlxError> {
+        let result = self.execute_once(true);
+        if result.is_err()
+            && self.used_fast_topk
+            && !self.plan.fast_topk_disabled
+            && !self.outputs_mutated
+        {
+            self.plan.fast_topk_disabled = true;
+            self.plan.regional = None;
+            let mut retry = TranslationContext::new(
+                self.plan,
+                self.ort_api,
+                self.kctx,
+                self.stream,
+                self.resources,
+            );
+            return retry.execute_once(false);
+        }
+        result
+    }
+
+    fn execute_once(&mut self, allow_regional: bool) -> Result<(), MlxError> {
         let nodes = std::mem::take(&mut self.plan.nodes);
         // Detach the schedule while its independent templates may trace. No
         // callback reaches this ParentPlan or borrows this TranslationContext.
-        let mut schedule = self.plan.regional.take();
+        let mut schedule = if allow_regional {
+            self.plan.regional.take()
+        } else {
+            None
+        };
         let tr = crate::trace::tracer();
         let mut result = {
             let _phase = tr.phase("translate");
@@ -3322,7 +3371,9 @@ impl<'a> TranslationContext<'a> {
                 self.translate_nodes(&nodes)
             }
         };
-        self.plan.regional = schedule;
+        if allow_regional {
+            self.plan.regional = schedule;
+        }
         if result.is_ok() {
             result = self.finish_boundary(&nodes);
         }
@@ -3373,7 +3424,11 @@ impl<'a> TranslationContext<'a> {
         if device_outputs {
             for (index, output) in ext.iter().enumerate() {
                 let array = outs.get(index);
-                device_outputs &= publish_device_output(self.ort_api, self.kctx, output, &array)?;
+                let published = publish_device_output(self.ort_api, self.kctx, output, &array)?;
+                if published {
+                    self.outputs_mutated = true;
+                }
+                device_outputs &= published;
             }
         }
         let tr = crate::trace::tracer();
@@ -3413,6 +3468,9 @@ impl<'a> TranslationContext<'a> {
             tr.record_phase("eval", t0.elapsed());
         }
         tr.sample_gpu_counters();
+        if !ext.is_empty() || !writebacks.is_empty() {
+            self.outputs_mutated = true;
+        }
         for (index, o) in ext.iter().enumerate() {
             let a = outs.get(index);
             self.copy_out(o, a.as_raw())?;
