@@ -601,7 +601,10 @@ pub struct Plan {
     /// Shared-buffer GQA past/present caches are touched by GQA alone, so attention may read and
     /// rebuild only their valid prefix instead of the whole fixed-capacity buffer.
     pub narrow_shared_kv: bool,
-    /// Subgraph contains a `PagedAttention` node with large caller-owned paged KV caches.
+    /// True when any node in this plan (including nested subgraphs) is `PagedAttention`.
+    /// Paged KV cache buffers stay zero-copy outside async `ShadowPipeline` batches so large
+    /// unregistered caches are neither copied nor exposed to batch quarantine, while freshly
+    /// evaluated attention outputs can still be published to `ShadowPipeline` after `mlx::eval`.
     pub has_paged_attention: bool,
     /// Ctx indices of the GQA past K/V inputs covered by `narrow_shared_kv`.
     pub narrow_kv_inputs: Vec<usize>,
@@ -625,6 +628,81 @@ pub struct Plan {
     pub(crate) output_consumer_counts: HashMap<usize, usize>,
     /// Ctx input indices produced by another compiled MLX cluster (including metadata-only inputs).
     pub(crate) shadow_consumer_input_indices: Vec<usize>,
+    /// Precomputed operand occurrence counts for GPU in-place KV scatter checks (persists even
+    /// while `execute()` temporarily takes `self.plan.nodes`).
+    pub(crate) scatter_stats: ScatterPlanStats,
+}
+
+#[derive(Default)]
+pub(crate) struct ScatterPlanStats {
+    input_name_uses: HashMap<String, usize>,
+    ctx_input_uses: HashMap<usize, usize>,
+    ext_output_ctx_uses: HashMap<usize, usize>,
+    ctx_input_indices: Vec<usize>,
+    has_paged_attention: bool,
+}
+
+impl ScatterPlanStats {
+    fn from_nodes(nodes: &[NodeDesc]) -> Self {
+        fn collect(nodes: &[NodeDesc], stats: &mut ScatterPlanStats, ctx_set: &mut HashSet<usize>) {
+            for node in nodes {
+                if node.op_type == "PagedAttention" {
+                    stats.has_paged_attention = true;
+                }
+                for input in &node.inputs {
+                    if input.source == Src::Absent {
+                        continue;
+                    }
+                    if !input.name.is_empty() {
+                        *stats.input_name_uses.entry(input.name.clone()).or_insert(0) += 1;
+                    }
+                    if input.source == Src::CtxInput {
+                        *stats.ctx_input_uses.entry(input.ctx_index).or_insert(0) += 1;
+                        ctx_set.insert(input.ctx_index);
+                    }
+                }
+                let mut visit_dep = |dep: &TensorRef| {
+                    if dep.source == Src::Absent {
+                        return;
+                    }
+                    if !dep.name.is_empty() {
+                        *stats.input_name_uses.entry(dep.name.clone()).or_insert(0) += 1;
+                    }
+                    if dep.source == Src::CtxInput {
+                        *stats.ctx_input_uses.entry(dep.ctx_index).or_insert(0) += 1;
+                        ctx_set.insert(dep.ctx_index);
+                    }
+                };
+                if let Some(pattern) = &node.packed_weight {
+                    pattern.visit_dependencies(&mut visit_dep);
+                }
+                if let Some(pattern) = &node.qdq {
+                    pattern.visit_dependencies(&mut visit_dep);
+                }
+                if let Some(pattern) = &node.lut4 {
+                    pattern.visit_dependencies(&mut visit_dep);
+                }
+                for output in &node.outputs {
+                    if output.external {
+                        *stats
+                            .ext_output_ctx_uses
+                            .entry(output.ctx_index)
+                            .or_insert(0) += 1;
+                    }
+                }
+                for sub in &node.subgraphs {
+                    collect(&sub.nodes, stats, ctx_set);
+                }
+            }
+        }
+        let mut stats = Self::default();
+        let mut ctx_set = HashSet::new();
+        collect(nodes, &mut stats, &mut ctx_set);
+        let mut ctx_input_indices: Vec<usize> = ctx_set.into_iter().collect();
+        ctx_input_indices.sort_unstable();
+        stats.ctx_input_indices = ctx_input_indices;
+        stats
+    }
 }
 
 impl Plan {
@@ -887,7 +965,8 @@ impl Plan {
                 })
         });
         let narrow_kv_inputs = narrow_shared_kv_inputs(&nodes);
-        let has_paged_attention = nodes.iter().any(|node| node.op_type == "PagedAttention");
+        let scatter_stats = ScatterPlanStats::from_nodes(&nodes);
+        let has_paged_attention = scatter_stats.has_paged_attention;
         Plan {
             nodes,
             cache: HashMap::new(),
@@ -912,6 +991,7 @@ impl Plan {
             graph_output_ctx_indices: HashSet::new(),
             output_consumer_counts: HashMap::new(),
             shadow_consumer_input_indices: Vec::new(),
+            scatter_stats,
         }
     }
 }
@@ -1099,7 +1179,18 @@ pub struct TranslationContext<'a> {
     /// side-effecting ops such as PagedAttention's in-place KV-cache update.
     input_writebacks: Vec<InputWriteback>,
     patched_alias_outputs: HashSet<String>,
+    /// Aliased KV outputs updated directly on GPU via in-place scatter (`ort_mlx_int8_scatter_kv`),
+    /// completed synchronously in `mlx::eval` before returning from `finish_boundary`.
+    gpu_scattered_outputs: HashSet<String>,
+    /// Lazy attention outputs that own an in-place GPU KV scatter; rooted at `finish_boundary`
+    /// so the scatter still executes even if no external output depends on the attention node.
+    gpu_scatter_roots: Vec<mlxsys::mlx_array>,
     borrowed_runtime_inputs: bool,
+    /// Unowned host byte ranges wrapped via `Array::from_data_managed` during synchronous
+    /// translation, used to verify post-eval outputs do not alias caller memory before
+    /// publishing them to `ShadowPipeline`.
+    unowned_borrowed_ranges: Vec<(usize, usize)>,
+    unowned_borrow_unknown_len: bool,
     /// True while translating inside the GENERAL compiled-subgraph closure trace. In this mode the
     /// dynamic inputs are shapeless tracer placeholders with no host data, so any mid-graph host eval
     /// (`contiguous_eval` — the host-computed Det/NonZero/Unique ops) is illegal and must fail the
@@ -1168,7 +1259,11 @@ impl<'a> TranslationContext<'a> {
             kv_deltas: HashMap::new(),
             input_writebacks: Vec::new(),
             patched_alias_outputs: HashSet::new(),
+            gpu_scattered_outputs: HashSet::new(),
+            gpu_scatter_roots: Vec::new(),
             borrowed_runtime_inputs: false,
+            unowned_borrowed_ranges: Vec::new(),
+            unowned_borrow_unknown_len: false,
             in_general_trace: false,
             capture_deferral: None,
             compiled_kv_present: Vec::new(),
@@ -1371,6 +1466,7 @@ impl<'a> TranslationContext<'a> {
     fn must_own_unregistered_inputs(&self) -> bool {
         self.shadow
             .is_some_and(crate::shadow::ShadowPipeline::is_run_active)
+            && !self.plan.has_paged_attention
     }
 
     fn can_shadow_emit_inputs(&self) -> bool {
@@ -1385,21 +1481,54 @@ impl<'a> TranslationContext<'a> {
             .is_some_and(crate::shadow::ShadowPipeline::may_shadow)
     }
 
+    fn record_unowned_borrow(&mut self, data: *const c_void, bytes: Option<usize>) {
+        self.borrowed_runtime_inputs = true;
+        match bytes {
+            Some(byte_len) if !data.is_null() && byte_len > 0 => {
+                let range = (data as usize, byte_len);
+                if !self.unowned_borrowed_ranges.contains(&range) {
+                    self.unowned_borrowed_ranges.push(range);
+                }
+            }
+            Some(_) => {}
+            None => {
+                self.unowned_borrow_unknown_len = true;
+            }
+        }
+    }
+
+    fn retain_registered_input_wrap(
+        &mut self,
+        data: *const c_void,
+        ishape: &[i32],
+        dtype: u32,
+        retained: Array,
+    ) -> mlxsys::mlx_array {
+        let bytes = checked_i32_tensor_storage_bytes(ishape, dtype);
+        let wrapped_ptr: *const c_void = retained.data_bytes().cast();
+        let raw = retained.as_raw();
+        // Synchronous caller-backed wraps stay in `unowned_input_arena` so failed
+        // eval proves stream sync before returning to the caller and never
+        // quarantines mutable buffers.
+        self.record_unowned_borrow(data, bytes);
+        if !wrapped_ptr.is_null() && !std::ptr::eq(wrapped_ptr, data) {
+            self.record_unowned_borrow(wrapped_ptr, bytes);
+        }
+        self.unowned_input_arena.push(retained);
+        raw
+    }
+
     fn keep_runtime_input(
         &mut self,
         data: *const c_void,
         shape: &[i32],
         dtype: u32,
     ) -> mlxsys::mlx_array {
-        let count = shape.iter().try_fold(1usize, |count, &dim| {
-            count.checked_mul(usize::try_from(dim).ok()?)
-        });
-        let bytes = count.and_then(|count| {
-            onnx_runtime_ir::DataType::from_onnx(dtype as i32)
-                .and_then(|dtype| dtype.checked_storage_bytes(count))
-        });
-        // While a shadowed run is active, ALWAYS copy unregistered host inputs into MLX-owned
-        // storage so async batches and failure quarantine never reference unowned caller memory.
+        let bytes = checked_i32_tensor_storage_bytes(shape, dtype);
+        // While a non-PagedAttention shadowed run is active, ALWAYS copy unregistered host inputs
+        // into MLX-owned storage so async batches and failure quarantine never reference unowned
+        // caller memory. PagedAttention plans stay synchronous (`!can_shadow_emit_inputs()`) and
+        // keep large zero-copy KV buffers in `unowned_input_arena` (never quarantined).
         if self.must_own_unregistered_inputs() || bytes.is_some_and(|b| b <= 4096) {
             let arr = Array::from_data(data, shape, mlx_dtype_from_onnx(dtype));
             self.keep_input(arr)
@@ -1407,7 +1536,7 @@ impl<'a> TranslationContext<'a> {
             let arr = Array::from_data_managed(data, shape, mlx_dtype_from_onnx(dtype));
             let raw = arr.as_raw();
             if !data.is_null() && std::ptr::eq(arr.data_bytes().cast(), data) {
-                self.borrowed_runtime_inputs = true;
+                self.record_unowned_borrow(data, bytes);
                 self.unowned_input_arena.push(arr);
             } else {
                 self.input_arena.push(arr);
@@ -1753,6 +1882,183 @@ impl<'a> TranslationContext<'a> {
         Ok(updated)
     }
 
+    /// Return true when an INT8 paged KV cache input is a zero-copy unified-memory view of its
+    /// ORT host buffer and the corresponding output aliases that exact buffer, making an in-place
+    /// GPU scatter (`ort_mlx_int8_scatter_kv`) sound without a host writeback.
+    pub fn can_gpu_scatter_kv_inplace(
+        &self,
+        input: &TensorRef,
+        array: mlxsys::mlx_array,
+        rows: &[usize],
+        output: Option<&OutRef>,
+    ) -> Result<bool, MlxError> {
+        if self.in_compiled_trace
+            || self.in_general_trace
+            || input.constant
+            || self.ort_api.is_null()
+            || self.kctx.is_null()
+            || input.source != Src::CtxInput
+            || rows.is_empty()
+        {
+            return Ok(false);
+        }
+        let Some(output) = output.filter(|o| o.external && !o.name.is_empty()) else {
+            return Ok(false);
+        };
+        if self.patched_alias_outputs.contains(&output.name) {
+            return Ok(false);
+        }
+        let stats = &self.plan.scatter_stats;
+        let input_name_uses = stats.input_name_uses.get(&input.name).copied().unwrap_or(0);
+        let ctx_input_uses = stats
+            .ctx_input_uses
+            .get(&input.ctx_index)
+            .copied()
+            .unwrap_or(0);
+        let output_internal_uses = stats
+            .input_name_uses
+            .get(&output.name)
+            .copied()
+            .unwrap_or(0);
+        let ext_output_uses = stats
+            .ext_output_ctx_uses
+            .get(&output.ctx_index)
+            .copied()
+            .unwrap_or(0);
+        if input_name_uses != 1
+            || ctx_input_uses != 1
+            || output_internal_uses != 0
+            || ext_output_uses != 1
+        {
+            return Ok(false);
+        }
+        let api = unsafe { &*self.ort_api };
+        let input_value = read_ctx_input_value(self.ort_api, self.kctx, input.ctx_index)?;
+        if crate::device::enabled() && crate::device::array(api, input_value)?.is_some() {
+            return Ok(false);
+        }
+        let (data, shape, dtype) = self.read_ctx_input(input.ctx_index)?;
+        if data.is_null()
+            || !(data as usize).is_multiple_of(16)
+            || shape.len() != 4
+            || shape[0] <= 0
+            || shape[1] != 256
+            || shape[2] != 4
+            || shape[3] != 256
+            || dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+            || self.dtype_of(array) != mlxsys::mlx_dtype__MLX_INT8
+        {
+            return Ok(false);
+        }
+        let mut available = false;
+        let mut row_contiguous = false;
+        if unsafe { mlxsys::_mlx_array_is_available(&mut available, array) } != 0
+            || !available
+            || unsafe { mlxsys::_mlx_array_is_row_contiguous(&mut row_contiguous, array) } != 0
+            || !row_contiguous
+        {
+            return Ok(false);
+        }
+        let arr_ptr = unsafe { mlxsys::mlx_array_data_int8(array) as *const c_void };
+        if arr_ptr != data {
+            return Ok(false);
+        }
+        let Some(slots) = (shape[0] as usize).checked_mul(shape[1] as usize) else {
+            return Ok(false);
+        };
+        if rows.iter().any(|&r| r >= slots) {
+            return Ok(false);
+        }
+        let Some(input_bytes) = checked_tensor_storage_bytes(&shape, dtype) else {
+            return Ok(false);
+        };
+        // Ensure no other ctx input in this partition aliases or overlaps the cache host buffer.
+        for &other_ctx_idx in &stats.ctx_input_indices {
+            if other_ctx_idx == input.ctx_index {
+                continue;
+            }
+            let other_val = read_ctx_input_value(self.ort_api, self.kctx, other_ctx_idx)?;
+            if other_val.is_null() {
+                continue;
+            }
+            let mut is_tensor: std::ffi::c_int = 0;
+            ort_status(
+                api,
+                unsafe { (api.IsTensor.unwrap())(other_val, &mut is_tensor) },
+                "IsTensor for GPU KV scatter",
+            )?;
+            if is_tensor == 0 {
+                return Ok(false);
+            }
+            let (other_data, other_shape, other_dtype) = read_ort_tensor_raw(api, other_val)?;
+            if other_data.is_null() || other_shape.contains(&0) {
+                continue;
+            }
+            let Some(other_bytes) = checked_tensor_storage_bytes(&other_shape, other_dtype) else {
+                return Ok(false);
+            };
+            if crate::shadow::ranges_overlap(
+                data as usize,
+                input_bytes,
+                other_data as usize,
+                other_bytes,
+            ) {
+                return Ok(false);
+            }
+        }
+        let mut value = std::ptr::null_mut();
+        ort_status(
+            api,
+            unsafe {
+                (api.KernelContext_GetOutput.unwrap())(
+                    self.kctx,
+                    output.ctx_index,
+                    shape.as_ptr(),
+                    shape.len(),
+                    &mut value,
+                )
+            },
+            "KernelContext_GetOutput for GPU KV scatter",
+        )?;
+        if value.is_null() {
+            return Ok(false);
+        }
+        let (destination, output_shape, output_dtype) = read_ort_tensor_raw(api, value)?;
+        Ok(destination == data && output_shape == shape && output_dtype == dtype)
+    }
+
+    /// Record that `input` (and its aliased `output`) is being updated in place on the GPU by
+    /// `root`, synchronizing shadow overlaps and tracking the borrowed host range.
+    pub fn mark_gpu_scattered_kv(
+        &mut self,
+        input: &TensorRef,
+        array: mlxsys::mlx_array,
+        output: Option<&OutRef>,
+        root: mlxsys::mlx_array,
+    ) -> Result<(), MlxError> {
+        self.env.insert(input.name.clone(), array);
+        self.frozen_views.remove(&input.name);
+        self.borrowed_runtime_inputs = true;
+        if !self.gpu_scatter_roots.iter().any(|r| r.ctx == root.ctx) {
+            self.gpu_scatter_roots.push(root);
+        }
+        let (data, shape, dtype) = self.read_ctx_input(input.ctx_index)?;
+        let bytes = checked_tensor_storage_bytes(&shape, dtype);
+        if let Some(byte_len) = bytes
+            && !data.is_null()
+            && byte_len > 0
+            && let Some(shadow) = self.shadow
+        {
+            shadow.invalidate_overlap(data as usize, byte_len)?;
+        }
+        self.record_unowned_borrow(data, bytes);
+        if let Some(output) = output.filter(|o| !o.name.is_empty()) {
+            self.patched_alias_outputs.insert(output.name.clone());
+            self.gpu_scattered_outputs.insert(output.name.clone());
+        }
+        Ok(())
+    }
+
     /// Emit the per-op trace detail for the node just translated (only when tracing is on).
     ///
     /// Reads each output's shape/dtype/size from the (lazy) bound arrays — shape and dtype
@@ -1972,13 +2278,8 @@ impl<'a> TranslationContext<'a> {
                         );
                     }
                     if let Some((array, _)) = wrap {
-                        self.borrowed_runtime_inputs = true;
-                        let raw = array.as_raw();
-                        // Synchronous caller-backed wraps stay in `unowned_input_arena` so failed
-                        // eval proves stream sync before returning to the caller and never
-                        // quarantines mutable buffers.
                         let retained = array.retained()?;
-                        self.unowned_input_arena.push(retained);
+                        let raw = self.retain_registered_input_wrap(data, &ishape, dtype, retained);
                         self.env.insert(r.name.clone(), raw);
                         return Ok(raw);
                     }
@@ -3568,6 +3869,10 @@ impl<'a> TranslationContext<'a> {
             outs.append(writeback.array);
             writebacks.push((writeback.destination, index, writeback.copies));
         }
+        let mut scatter_outs = VectorArray::new();
+        for root in self.gpu_scatter_roots.drain(..) {
+            scatter_outs.append(root);
+        }
         // VectorArray owns references to every boundary root, whose lazy graphs keep their
         // dependencies alive. Per-node handles must not pin every intermediate allocation
         // after its final consumer has executed (notably large unpacked lookup matrices).
@@ -3577,8 +3882,10 @@ impl<'a> TranslationContext<'a> {
         self.frozen_views.clear();
         self.input_writebacks.clear();
         self.arena.clear();
-        let mut device_outputs =
-            !ext.is_empty() && writebacks.is_empty() && !self.borrowed_runtime_inputs;
+        let mut device_outputs = !ext.is_empty()
+            && writebacks.is_empty()
+            && scatter_outs.size() == 0
+            && !self.borrowed_runtime_inputs;
         if device_outputs {
             for (index, output) in ext.iter().enumerate() {
                 let array = outs.get(index);
@@ -3629,12 +3936,17 @@ impl<'a> TranslationContext<'a> {
                 d.axis < shape.len() && d.full_len > shape[d.axis]
             })
         });
+        let all_patched_gpu_scattered = self
+            .patched_alias_outputs
+            .iter()
+            .all(|name| self.gpu_scattered_outputs.contains(name));
         if let Some(shadow) = self.shadow
             && self.can_shadow_emit_inputs()
             && self.unowned_input_arena.is_empty()
             && capture.is_none()
             && writebacks.is_empty()
             && self.patched_alias_outputs.is_empty()
+            && scatter_outs.size() == 0
             && !ext.is_empty()
             && !has_kv_prefix_delta
             && !self.used_fast_topk
@@ -3662,6 +3974,13 @@ impl<'a> TranslationContext<'a> {
             )?;
             return Ok(());
         }
+        let mut eval_outs = VectorArray::new();
+        for i in 0..outs.size() {
+            eval_outs.append(outs.get(i).as_raw());
+        }
+        for i in 0..scatter_outs.size() {
+            eval_outs.append(scatter_outs.get(i).as_raw());
+        }
         // The single synchronous `mlx_eval` boundary: with tracing on this is wrapped
         // in the `mlx.eval` (cat "gpu") span, whose CPU wall time is the GPU-inclusive
         // time of the whole fused subgraph (MLX blocks here until the GPU work lands).
@@ -3672,10 +3991,13 @@ impl<'a> TranslationContext<'a> {
         } else {
             None
         };
+        if scatter_outs.size() > 0 {
+            self.outputs_mutated = true;
+        }
         {
             let _eval = tr.eval_region();
-            if let Err(err) = mlx::eval(&outs) {
-                self.handle_failed_eval(self.stream, outs, "synchronous evaluation");
+            if let Err(err) = mlx::eval(&eval_outs) {
+                self.handle_failed_eval(self.stream, eval_outs, "synchronous evaluation");
                 return Err(err);
             }
         }
@@ -3686,6 +4008,53 @@ impl<'a> TranslationContext<'a> {
         tr.sample_gpu_counters();
         if !ext.is_empty() || !writebacks.is_empty() {
             self.outputs_mutated = true;
+        }
+        // For `PagedAttention` plans, KV caches stay zero-copy outside `ShadowPipeline` during
+        // `mlx::eval`. Once evaluation and any in-place GPU KV scatter have completed, publish
+        // MLX-owned outputs (e.g. `attn_out`) into `ShadowPipeline` so the next partition avoids
+        // a GPU->host->GPU round-trip without ever placing unowned borrows into `ShadowPipeline`.
+        let outs_disjoint_from_unowned = outputs_disjoint_from_unowned(
+            &outs,
+            ext.len(),
+            &self.unowned_borrowed_ranges,
+            self.unowned_borrow_unknown_len,
+        );
+        if let Some(shadow) = self.shadow
+            && shadow.is_run_active()
+            && self.plan.has_paged_attention
+            && !self.plan.requires_cpu_stream
+            && !self.plan.narrow_shared_kv
+            && capture.is_none()
+            && writebacks.is_empty()
+            && all_patched_gpu_scattered
+            && !ext.is_empty()
+            && !has_kv_prefix_delta
+            && outs_disjoint_from_unowned
+        {
+            // All published outputs are verified disjoint from borrowed inputs; release synchronous
+            // input wrappers before emitting outputs to `ShadowPipeline`.
+            self.unowned_input_arena.clear();
+            self.input_arena.clear();
+            let ext_outputs: Vec<OutRef> = ext.iter().map(|o| (*o).clone()).collect();
+            let deltas: Vec<Option<DeltaWrite>> = ext
+                .iter()
+                .map(|o| self.kv_deltas.get(&o.name).copied())
+                .collect();
+            let consumed = std::mem::take(&mut self.consumed_shadow_tokens);
+            shadow.emit_outputs(
+                self.ort_api,
+                self.kctx,
+                self.plan,
+                self.stream,
+                &ext_outputs,
+                &outs,
+                &deltas,
+                Vec::new(),
+                Vec::new(),
+                consumed,
+                &self.consumed_shadow_ctx_indices,
+            )?;
+            return Ok(());
         }
         for (index, o) in ext.iter().enumerate() {
             let a = outs.get(index);
@@ -3749,6 +4118,23 @@ impl<'a> TranslationContext<'a> {
             retain_src,
         )
     }
+}
+
+fn checked_tensor_storage_bytes(
+    shape: &[i64],
+    dtype: ort::ONNXTensorElementDataType,
+) -> Option<usize> {
+    let count = shape.iter().try_fold(1usize, |acc, &d| {
+        usize::try_from(d).ok().and_then(|dim| acc.checked_mul(dim))
+    })?;
+    onnx_runtime_ir::DataType::from_onnx(dtype as i32)?.checked_storage_bytes(count)
+}
+
+fn checked_i32_tensor_storage_bytes(shape: &[i32], dtype: u32) -> Option<usize> {
+    let count = shape.iter().try_fold(1usize, |acc, &d| {
+        usize::try_from(d).ok().and_then(|dim| acc.checked_mul(dim))
+    })?;
+    onnx_runtime_ir::DataType::from_onnx(dtype as i32)?.checked_storage_bytes(count)
 }
 
 /// Read a ctx input's `(data ptr, shape, dtype)` directly from the kernel context (no
@@ -4256,6 +4642,37 @@ fn input_writeback_ranges(
     Ok(ranges)
 }
 
+fn outputs_disjoint_from_unowned(
+    outs: &VectorArray,
+    ext_len: usize,
+    unowned_borrowed_ranges: &[(usize, usize)],
+    unowned_borrow_unknown_len: bool,
+) -> bool {
+    if unowned_borrow_unknown_len {
+        return false;
+    }
+    (0..ext_len).all(|index| {
+        let arr = outs.get(index);
+        let mut available = false;
+        if unsafe { mlxsys::_mlx_array_is_available(&mut available, arr.as_raw()) } != 0
+            || !available
+        {
+            return false;
+        }
+        let arr_ptr = arr.data_bytes() as usize;
+        let arr_bytes = arr.size().saturating_mul(arr.itemsize());
+        arr_ptr == 0
+            || !unowned_borrowed_ranges.iter().any(|&(b_ptr, b_len)| {
+                crate::shadow::ranges_overlap(
+                    arr_ptr,
+                    arr_bytes.max(1),
+                    b_ptr,
+                    b_len.saturating_add(1),
+                )
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4552,7 +4969,7 @@ mod tests {
     }
 
     #[test]
-    fn paged_attention_disqualifies_shadow_and_keeps_large_inputs_zero_copy() {
+    fn paged_attention_keeps_large_inputs_zero_copy_when_shadow_is_active() {
         use crate::shadow::{CompiledClusterBoundary, RootGraphProposal, ShadowPipeline};
 
         let mut plan = Plan::new(vec![node("PagedAttention", &["q", "k", "v"], "out")]);
@@ -4586,11 +5003,14 @@ mod tests {
                     raw_node_count: 1,
                 },
             ],
-            plan.has_paged_attention,
+            false,
         );
         shadow.on_run_start().unwrap();
-        assert!(!shadow.is_run_active());
+        assert!(shadow.is_run_active());
 
+        // Even while cross-partition shadow is active for sibling partitions,
+        // a PagedAttention partition executes synchronously and keeps large
+        // caller KV cache inputs zero-copy in unowned_input_arena.
         let large = vec![1.0f32; 4096];
         let mut ctx = empty_context(&mut plan).with_shadow(&shadow);
         assert!(!ctx.must_own_unregistered_inputs());
@@ -4653,6 +5073,84 @@ mod tests {
         assert!(ctx.input_arena.is_empty());
         drop(ctx);
         drop(large);
+    }
+
+    #[test]
+    fn registered_wrap_borrow_blocks_aliased_output_from_skipping_sync() {
+        let mut plan = Plan::new(vec![]);
+        let gpu = crate::mlx::Stream::new_default_gpu();
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let backing = vec![7.0f32; 4096];
+        let aliased = Array::from_data_managed(
+            backing.as_ptr().cast(),
+            &[4096],
+            mlxsys::mlx_dtype__MLX_FLOAT32,
+        );
+        let owned = Array::from_data(
+            backing.as_ptr().cast(),
+            &[4096],
+            mlxsys::mlx_dtype__MLX_FLOAT32,
+        );
+        let raw = ctx.retain_registered_input_wrap(
+            backing.as_ptr().cast(),
+            &[4096],
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            aliased.retained().expect("retain aliased"),
+        );
+        assert_eq!(ctx.unowned_input_arena.len(), 1);
+
+        let mut outs_aliased = VectorArray::new();
+        outs_aliased.append(raw);
+        assert!(
+            !outputs_disjoint_from_unowned(
+                &outs_aliased,
+                1,
+                &ctx.unowned_borrowed_ranges,
+                ctx.unowned_borrow_unknown_len,
+            ),
+            "output aliasing a registered caller-backed wrap must not bypass stream sync"
+        );
+
+        let mut outs_owned = VectorArray::new();
+        outs_owned.append(owned.as_raw());
+        assert!(
+            outputs_disjoint_from_unowned(
+                &outs_owned,
+                1,
+                &ctx.unowned_borrowed_ranges,
+                ctx.unowned_borrow_unknown_len,
+            ),
+            "distinct MLX-owned output should remain disjoint from caller-backed wrap"
+        );
+
+        // Unrepresentable shape byte length must conservatively force stream sync.
+        ctx.retain_registered_input_wrap(
+            backing.as_ptr().cast(),
+            &[-1],
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            aliased.retained().expect("retain aliased unknown len"),
+        );
+        assert!(
+            !outputs_disjoint_from_unowned(
+                &outs_owned,
+                1,
+                &ctx.unowned_borrowed_ranges,
+                ctx.unowned_borrow_unknown_len,
+            ),
+            "unknown borrow length must conservatively force stream sync"
+        );
+        drop(outs_aliased);
+        drop(outs_owned);
+        drop(aliased);
+        drop(owned);
+        drop(ctx);
+        drop(backing);
     }
 }
 
@@ -4719,5 +5217,164 @@ mod frozen_view_tests {
             );
             assert!(!ctx.frozen_views.contains_key("rounded"));
         }
+    }
+
+    #[test]
+    fn scatter_plan_stats_persist_across_node_take_and_track_duplicates_and_subgraphs() {
+        let make_ctx_in = |name: &str, ctx_index: usize| TensorRef {
+            name: name.into(),
+            source: Src::CtxInput,
+            ctx_index,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let mut attn = NodeDesc::new(
+            "PagedAttention".into(),
+            "com.microsoft".into(),
+            1,
+            CompileShapeSafety::Shapeless,
+        );
+        // Same ctx input used twice in one node (e.g., aliased K/V slots) must count as 2.
+        attn.inputs.push(make_ctx_in("k_cache", 3));
+        attn.inputs.push(make_ctx_in("k_cache", 3));
+        attn.inputs.push(make_ctx_in("v_cache", 4));
+        attn.outputs.push(OutRef {
+            name: "present_k".into(),
+            external: true,
+            ctx_index: 1,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+        });
+        attn.outputs.push(OutRef {
+            name: "present_v".into(),
+            external: true,
+            ctx_index: 2,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+        });
+        // A nested subgraph reading `v_cache` must increment its count to 2.
+        let mut sub_node = NodeDesc::new(
+            "Identity".into(),
+            "".into(),
+            1,
+            CompileShapeSafety::Shapeless,
+        );
+        sub_node.inputs.push(make_ctx_in("v_cache", 4));
+        attn.subgraphs.push(SubgraphDesc {
+            local_initializer_names: Vec::new(),
+            attr_name: "body".into(),
+            input_names: Vec::new(),
+            output_names: Vec::new(),
+            nodes: vec![sub_node],
+        });
+
+        let mut plan = Plan::new(vec![attn]);
+        // Mimic `execute()` taking `plan.nodes` before running node translators.
+        let taken = std::mem::take(&mut plan.nodes);
+        assert!(plan.nodes.is_empty());
+        assert_eq!(plan.scatter_stats.input_name_uses.get("k_cache"), Some(&2));
+        assert_eq!(plan.scatter_stats.ctx_input_uses.get(&3), Some(&2));
+        assert_eq!(plan.scatter_stats.input_name_uses.get("v_cache"), Some(&2));
+        assert_eq!(plan.scatter_stats.ctx_input_uses.get(&4), Some(&2));
+        assert_eq!(plan.scatter_stats.ext_output_ctx_uses.get(&1), Some(&1));
+        assert_eq!(plan.scatter_stats.ctx_input_indices, vec![3, 4]);
+        plan.nodes = taken;
+    }
+
+    #[test]
+    fn checked_tensor_storage_bytes_guards_overflow_negative_and_subbyte() {
+        assert_eq!(
+            checked_tensor_storage_bytes(
+                &[4, 256, 4, 256],
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+            ),
+            Some(4 * 256 * 4 * 256)
+        );
+        assert_eq!(
+            checked_tensor_storage_bytes(
+                &[-1, 256],
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+            ),
+            None
+        );
+        assert_eq!(
+            checked_tensor_storage_bytes(
+                &[i64::MAX, 3],
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+            ),
+            None
+        );
+        assert_eq!(
+            checked_tensor_storage_bytes(
+                &[4, 4],
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn paged_attention_post_eval_shadow_disjointness_guards_unowned_kv_borrows() {
+        let stream = Stream::new_default_cpu();
+        let data = [1.0f32, 2.0, 3.0, 4.0];
+        let owned = Array::from_data(data.as_ptr().cast(), &[4], mlxsys::mlx_dtype__MLX_FLOAT32);
+        let mut owned_eval = VectorArray::new();
+        owned_eval.append(owned.as_raw());
+        crate::mlx::eval(&owned_eval).expect("eval owned array");
+
+        // Disjoint unowned host KV buffer allows post-eval shadow publishing.
+        let mut kv_host = vec![0i8; 64];
+        let kv_range = (kv_host.as_mut_ptr() as usize, kv_host.len());
+        assert!(outputs_disjoint_from_unowned(
+            &owned_eval,
+            1,
+            &[kv_range],
+            false
+        ));
+
+        // Unknown unowned borrow length conservatively disables publishing.
+        assert!(!outputs_disjoint_from_unowned(
+            &owned_eval,
+            1,
+            &[kv_range],
+            true
+        ));
+
+        // An output aliasing an unowned borrowed KV range must never be published.
+        let owned_ptr = owned.data_bytes() as usize;
+        let owned_len = owned.size().saturating_mul(owned.itemsize());
+        assert!(!outputs_disjoint_from_unowned(
+            &owned_eval,
+            1,
+            &[(owned_ptr, owned_len)],
+            false
+        ));
+        // Even a slice starting inside the unowned range or at its end pointer is rejected.
+        assert!(!outputs_disjoint_from_unowned(
+            &owned_eval,
+            1,
+            &[(owned_ptr.saturating_sub(4), 4)],
+            false
+        ));
+
+        // An unmaterialized lazy output must not be treated as disjoint.
+        let mut lazy_raw = unsafe { mlxsys::mlx_array_new() };
+        let rc = unsafe {
+            mlxsys::mlx_add(
+                &mut lazy_raw,
+                owned.as_raw(),
+                owned.as_raw(),
+                stream.as_raw(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let lazy = Array::from_raw(lazy_raw);
+        let mut lazy_vec = VectorArray::new();
+        lazy_vec.append(lazy.as_raw());
+        assert!(!outputs_disjoint_from_unowned(
+            &lazy_vec,
+            1,
+            &[kv_range],
+            false
+        ));
     }
 }

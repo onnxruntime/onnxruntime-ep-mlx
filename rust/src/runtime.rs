@@ -198,12 +198,9 @@ pub(crate) unsafe fn compile(
                 }
             }
         }
-        let any_disqualifying = bundles.iter().any(|b| {
-            b.plan.requires_cpu_stream
-                || b.has_control_flow
-                || b.plan.narrow_shared_kv
-                || b.plan.has_paged_attention
-        });
+        let any_disqualifying = bundles
+            .iter()
+            .any(|b| b.plan.requires_cpu_stream || b.has_control_flow || b.plan.narrow_shared_kv);
         let compiled_boundaries: Vec<crate::shadow::CompiledClusterBoundary<'_>> = bundles
             .iter()
             .map(|b| crate::shadow::CompiledClusterBoundary {

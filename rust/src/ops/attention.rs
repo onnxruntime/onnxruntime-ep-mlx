@@ -4406,12 +4406,16 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
         }
         if !write_slots.is_empty() {
             written_slots.extend(write_slots.iter().map(|&slot| slot as usize));
-            let row_idx = i32_host_array(ctx, &write_rows);
+            let row_idx =
+                (write_rows.len() != nq as usize).then(|| i32_host_array(ctx, &write_rows));
             let slot_idx = i32_host_array(ctx, &write_slots);
             let knew = ctx.transpose(kh_new, &[0, 2, 1, 3])?;
             let knew = ctx.reshape(knew, &[nq, kv_heads, head])?;
-            let knew =
-                ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, knew, row_idx, 0, st) })?;
+            let knew = if let Some(row_idx) = row_idx {
+                ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, knew, row_idx, 0, st) })?
+            } else {
+                knew
+            };
             let knew = ctx.reshape(knew, &[write_slots.len() as i32, 1, kv_heads, head])?;
             let knew = if let Some(quant) = kquant {
                 quant.encode(ctx, knew)?
@@ -4428,8 +4432,11 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             if let Some(current_vcache) = vcache {
                 let vnew = ctx.transpose(vh_new, &[0, 2, 1, 3])?;
                 let vnew = ctx.reshape(vnew, &[nq, kv_heads, v_head])?;
-                let vnew =
-                    ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, vnew, row_idx, 0, st) })?;
+                let vnew = if let Some(row_idx) = row_idx {
+                    ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, vnew, row_idx, 0, st) })?
+                } else {
+                    vnew
+                };
                 let vnew = ctx.reshape(vnew, &[write_slots.len() as i32, 1, kv_heads, v_head])?;
                 let vnew = if let Some(quant) = vquant {
                     quant.encode(ctx, vnew)?
@@ -4448,19 +4455,125 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
         prepared.push((b, nq, pastb, qh, kh_new, vh_new));
     }
 
-    let cache_patches = batch == 1
-        && kquant.is_none()
-        && vquant.is_none()
+    let window = attr_int(n, "local_window_size", -1) as i32;
+    let causal = attr_int(n, "is_causal", 1) != 0;
+    let softcap = n.floats.get("softcap").copied().unwrap_or(0.0);
+    let distinct_pages = |b: usize, total: i32| -> bool {
+        if total <= 0 {
+            return false;
+        }
+        let used = ((total + block_size - 1) / block_size) as usize;
+        if used > max_blocks {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(used);
+        (0..used).all(|i| {
+            let page = bt[b * max_blocks + i];
+            page >= 0 && page < cshape[0] as i64 && seen.insert(page)
+        })
+    };
+    let int8_scales = kquant
+        .and_then(|q| q.channel_scales(ctx))
+        .zip(vquant.and_then(|q| q.channel_scales(ctx)));
+    let direct_int8 = batch == 1
+        && int8_scales.is_some()
         && !latent
-        && written_slots
-            .iter()
-            .enumerate()
-            .all(|(i, slot)| !written_slots[..i].contains(slot))
+        && n.inputs[3].source == crate::engine::Src::CtxInput
+        && n.inputs[4].source == crate::engine::Src::CtxInput
+        && causal
+        && window <= 0
+        && slot_mapping.is_none()
+        && head_sink.is_none()
+        && softcap == 0.0
+        && (num_heads, kv_heads, head, v_head, block_size) == (24, 4, 256, 256, 256)
+        && prepared
+            .first()
+            .is_some_and(|&(b, nq, pastb, qh, kh_new, vh_new)| {
+                distinct_pages(b, pastb + nq)
+                    && written_slots.len() == nq as usize
+                    && [qh, kh_new, vh_new]
+                        .iter()
+                        .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)
+            })
+        && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_PAGED_DIRECT")
+            .is_some_and(|v| v != "0" && !v.is_empty())
+        && super::paged_attention::gpu_stream(ctx)?;
+    let unique_written_slots = {
+        let mut seen = std::collections::HashSet::with_capacity(written_slots.len());
+        written_slots.iter().all(|&slot| seen.insert(slot))
+    };
+    let cache_patches = batch == 1
+        && ((kquant.is_none() && vquant.is_none()) || direct_int8)
+        && !latent
+        && unique_written_slots
         && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_PAGED_PATCHES")
             .is_some_and(|v| v != "0" && !v.is_empty());
     let mut outs: Vec<mlx::mlx_array> = Vec::new();
     for (b, nq, pastb, qh, kh_new, vh_new) in prepared {
         let total = pastb + nq;
+        if direct_int8 && cache_patches {
+            let (ks, vs) = int8_scales.unwrap();
+            let position = i32_host_array(ctx, &[pastb, b as i32]);
+            let distinct_kv_bindings = n.inputs[3].ctx_index != n.inputs[4].ctx_index
+                && matches!(
+                    (n.outputs.get(1), n.outputs.get(2)),
+                    (Some(ko), Some(vo)) if ko.ctx_index != vo.ctx_index && ko.name != vo.name
+                );
+            let gpu_scatter = cache_updated
+                && distinct_kv_bindings
+                && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_GPU_KV_SCATTER")
+                    .is_some_and(|v| v != "0" && !v.is_empty())
+                && ctx.can_gpu_scatter_kv_inplace(
+                    &n.inputs[3],
+                    original_kcache,
+                    &written_slots,
+                    n.outputs.get(1),
+                )?
+                && ctx.can_gpu_scatter_kv_inplace(
+                    &n.inputs[4],
+                    original_vcache.unwrap(),
+                    &written_slots,
+                    n.outputs.get(2),
+                )?;
+            let (o, scattered_on_gpu) = super::paged_attention::int8_attention(
+                ctx,
+                &[
+                    qh,
+                    original_kcache,
+                    original_vcache.unwrap(),
+                    block_table,
+                    key_patches[0],
+                    value_patches[0],
+                    position,
+                    ks,
+                    vs,
+                ],
+                nq,
+                total,
+                scale,
+                gpu_scatter,
+            )?;
+            if scattered_on_gpu {
+                ctx.mark_gpu_scattered_kv(&n.inputs[3], original_kcache, n.outputs.get(1), o)?;
+                ctx.mark_gpu_scattered_kv(
+                    &n.inputs[4],
+                    original_vcache.unwrap(),
+                    n.outputs.get(2),
+                    o,
+                )?;
+                kcache = original_kcache;
+                vcache = original_vcache;
+                cache_updated = false;
+            }
+            let o = if ctx.shape_of(o).len() == 2 {
+                o
+            } else {
+                let o = ctx.transpose(o, &[0, 2, 1, 3])?;
+                ctx.reshape(o, &[nq, out_hidden])?
+            };
+            outs.push(ctx.astype(o, out_dt)?);
+            continue;
+        }
         if (1..=8).contains(&nq)
             && std::env::var_os("MLX_SDPA_BLOCKS").is_none()
             && head == v_head
@@ -4469,8 +4582,8 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             && kquant.is_none()
             && vquant.is_none()
             && head_sink.is_none()
-            && n.floats.get("softcap").copied().unwrap_or(0.0) == 0.0
-            && attr_int(n, "local_window_size", -1) <= 0
+            && softcap == 0.0
+            && window <= 0
             && [qh, kh_new, vh_new, kcache, vcache.unwrap()]
                 .iter()
                 .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)

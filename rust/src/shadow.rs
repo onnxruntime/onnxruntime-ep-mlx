@@ -2054,7 +2054,7 @@ impl ShadowPipeline {
 }
 
 #[inline]
-fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+pub(crate) fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
     if a_len == 0 || b_len == 0 {
         return false;
     }

@@ -21,8 +21,17 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::sync::OnceLock;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_INT8_GATHER_DISPATCHES: Cell<usize> = const { Cell::new(0) };
+    static TEST_INT8_NAX_DECODE_DISPATCHES: Cell<usize> = const { Cell::new(0) };
+    static TEST_INT8_NAX_PREFILL_DISPATCHES: Cell<usize> = const { Cell::new(0) };
+}
 
 use crate::engine::{MlxError, TranslationContext};
 use crate::mlx::VectorArray;
@@ -333,6 +342,2863 @@ pub(super) fn vector(
     Ok(reduced[0])
 }
 
+const INT8_DF_HEADER: &str = r#"
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+inline bool ort_is_nan_bits(float x) {
+    return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+inline bool ort_is_inf_bits(float x) {
+    return (as_type<uint>(x) & 0x7FFFFFFFu) == 0x7F800000u;
+}
+
+inline bool ort_is_zero_bits(float x) {
+    return (as_type<uint>(x) & 0x7FFFFFFFu) == 0u;
+}
+
+inline bool ort_is_subnormal_bits(float x) {
+    uint mag = as_type<uint>(x) & 0x7FFFFFFFu;
+    return mag != 0u && mag < 0x00800000u;
+}
+
+inline float ort_unpack_finite_f32(float x, thread int& exp) {
+    uint bits = as_type<uint>(x);
+    uint sign = bits & 0x80000000u;
+    uint mag = bits & 0x7FFFFFFFu;
+    if (mag == 0u) {
+        exp = 0;
+        return as_type<float>(sign);
+    }
+    int raw_e = int(mag >> 23);
+    uint mant = mag & 0x007FFFFFu;
+    if (raw_e == 0) {
+        int shift = int(clz(mant)) - 8;
+        mant = (mant << uint(shift)) & 0x007FFFFFu;
+        exp = -125 - shift;
+    } else {
+        exp = raw_e - 126;
+    }
+    return as_type<float>(sign | 0x3F000000u | mant);
+}
+
+inline float ort_safe_ldexp(float m, int exp) {
+    if (ort_is_zero_bits(m) || ort_is_nan_bits(m) || ort_is_inf_bits(m)) {
+        return m;
+    }
+    int em = 0;
+    float fm = ort_unpack_finite_f32(m, em);
+    uint fbits = as_type<uint>(fm);
+    uint sign = fbits & 0x80000000u;
+    uint mant = fbits & 0x007FFFFFu;
+    int cexp = clamp(exp, -10000, 10000);
+    int total_e = em + cexp;
+    if (total_e > 128) {
+        return as_type<float>(sign | 0x7F800000u);
+    }
+    if (total_e <= -126) {
+        if (total_e < -149) {
+            return as_type<float>(sign);
+        }
+        uint mant24 = 0x00800000u | mant;
+        uint rshift = uint(-125 - total_e);
+        uint sub = mant24 >> rshift;
+        uint rem = mant24 & ((1u << rshift) - 1u);
+        uint half_bit = 1u << (rshift - 1u);
+        if (rem > half_bit || (rem == half_bit && (sub & 1u) != 0u)) {
+            sub += 1u;
+        }
+        return as_type<float>(sign | sub);
+    }
+    return as_type<float>(sign | (uint(total_e + 126) << 23) | mant);
+}
+
+inline float2 ort_two_sum(float a, float b) {
+    float s = a + b;
+    float bb = s - a;
+    float e = (a - (s - bb)) + (b - bb);
+    return float2(s, e);
+}
+
+inline float2 ort_two_prod(float a, float b) {
+    float p = a * b;
+    float e = fma(a, b, -p);
+    return float2(p, e);
+}
+
+inline void ort_df_add_df(thread float& hi, thread float& lo, float b_hi, float b_lo) {
+    float2 s = ort_two_sum(hi, b_hi);
+    float2 t = ort_two_sum(lo, b_lo);
+    float2 c = ort_two_sum(s.x, s.y + t.x);
+    float2 r = ort_two_sum(c.x, c.y + t.y);
+    hi = r.x;
+    lo = r.y;
+}
+
+inline void ort_df_add_prod(thread float& hi, thread float& lo, float a, float b) {
+    float2 p = ort_two_prod(a, b);
+    ort_df_add_df(hi, lo, p.x, p.y);
+}
+
+inline void ort_df_scale(thread float& hi, thread float& lo, float f) {
+    float2 p = ort_two_prod(hi, f);
+    float2 r = ort_two_sum(p.x, fma(lo, f, p.y));
+    hi = r.x;
+    lo = r.y;
+}
+
+inline void ort_df_scale_ldexp(thread float& hi, thread float& lo, float cf, int ck) {
+    ort_df_scale(hi, lo, cf);
+    hi = ort_safe_ldexp(hi, ck);
+    lo = ort_safe_ldexp(lo, ck);
+}
+
+inline bool ort_df_gt(float a_hi, float a_lo, float b_hi, float b_lo) {
+    return (a_hi > b_hi) || (a_hi == b_hi && a_lo > b_lo);
+}
+
+inline bool ort_df_lt(float a_hi, float a_lo, float b_hi, float b_lo) {
+    return (a_hi < b_hi) || (a_hi == b_hi && a_lo < b_lo);
+}
+
+inline void ort_df_mul_df(thread float& a_hi, thread float& a_lo, float b_hi, float b_lo) {
+    float2 p = ort_two_prod(a_hi, b_hi);
+    float err = fma(a_hi, b_lo, fma(a_lo, b_hi, p.y));
+    float2 r = ort_two_sum(p.x, err);
+    a_hi = r.x;
+    a_lo = r.y;
+}
+
+inline float2 ort_df_sub_df(float a_hi, float a_lo, float b_hi, float b_lo) {
+    if (ort_is_nan_bits(a_hi) || ort_is_nan_bits(b_hi)) {
+        return float2(as_type<float>(0x7FC00000u), 0.0f);
+    }
+    if (ort_is_inf_bits(a_hi) || ort_is_inf_bits(b_hi)) {
+        return float2(a_hi - b_hi, 0.0f);
+    }
+    float diff_hi = a_hi - b_hi;
+    if (ort_is_inf_bits(diff_hi)) {
+        return float2(diff_hi, 0.0f);
+    }
+    float hi = a_hi;
+    float lo = a_lo;
+    ort_df_add_df(hi, lo, -b_hi, -b_lo);
+    return float2(hi, lo);
+}
+
+inline float ort_df_sub_f32(float a_hi, float a_lo, float b_hi, float b_lo) {
+    float2 d = ort_df_sub_df(a_hi, a_lo, b_hi, b_lo);
+    return d.x + d.y;
+}
+
+// Extended-exponent double-float logit score: represents (hi + lo) * 2^exp.
+// Normal scores (|x| < 2^120) use exp == 0; huge finite scores (|x| >= 2^120) store
+// |hi| in [2^63, 2^64) with exp >= 57 so finite logits > FLT_MAX never overflow to +-inf.
+struct OrtScore {
+    float hi;
+    float lo;
+    int exp;
+};
+
+inline OrtScore ort_score_from_f32(float x) {
+    return {x, 0.0f, 0};
+}
+
+inline OrtScore ort_score_neg_inf() {
+    return {-INFINITY, 0.0f, 0};
+}
+
+inline OrtScore ort_score_pos_inf() {
+    return {INFINITY, 0.0f, 0};
+}
+
+inline OrtScore ort_score_nan() {
+    return {as_type<float>(0x7FC00000u), 0.0f, 0};
+}
+
+inline bool ort_score_is_nan(OrtScore s) {
+    return ort_is_nan_bits(s.hi) || ort_is_nan_bits(s.lo);
+}
+
+inline bool ort_score_is_finite(OrtScore s) {
+    return ((as_type<uint>(s.hi) & 0x7FFFFFFFu) < 0x7F800000u) && !ort_is_nan_bits(s.lo);
+}
+
+inline bool ort_score_is_neg_inf(OrtScore s) {
+    return s.exp == 0 && s.hi == -INFINITY;
+}
+
+inline OrtScore ort_score_from_df_ldexp(float hi, float lo, int shift) {
+    float2 norm = ort_two_sum(hi, lo);
+    if (ort_is_nan_bits(norm.x) || ort_is_nan_bits(norm.y)) {
+        return ort_score_nan();
+    }
+    if (ort_is_inf_bits(norm.x) || ort_is_zero_bits(norm.x)) {
+        return {norm.x, 0.0f, 0};
+    }
+    int em = 0;
+    (void)ort_unpack_finite_f32(norm.x, em);
+    int cshift = clamp(shift, -10000, 10000);
+    int total_e = em + cshift;
+    if (total_e <= 120) {
+        return {ort_safe_ldexp(norm.x, cshift), ort_safe_ldexp(norm.y, cshift), 0};
+    }
+    int extra = total_e - 64;
+    int adj = 64 - em;
+    return {ort_safe_ldexp(norm.x, adj), ort_safe_ldexp(norm.y, adj), extra};
+}
+
+inline bool ort_score_gt(OrtScore a, OrtScore b) {
+    if (ort_score_is_nan(a) || ort_score_is_nan(b)) {
+        return false;
+    }
+    if (!ort_score_is_finite(a) || !ort_score_is_finite(b)) {
+        return a.hi > b.hi;
+    }
+    if (a.exp == b.exp) {
+        return ort_df_gt(a.hi, a.lo, b.hi, b.lo);
+    }
+    if (a.exp > b.exp) {
+        int diff_e = a.exp - b.exp;
+        if (diff_e > 120) {
+            return a.hi > 0.0f;
+        }
+        return ort_df_gt(
+            a.hi, a.lo, ort_safe_ldexp(b.hi, -diff_e), ort_safe_ldexp(b.lo, -diff_e));
+    }
+    int diff_e = b.exp - a.exp;
+    if (diff_e > 120) {
+        return b.hi < 0.0f;
+    }
+    return ort_df_gt(
+        ort_safe_ldexp(a.hi, -diff_e), ort_safe_ldexp(a.lo, -diff_e), b.hi, b.lo);
+}
+
+inline bool ort_score_lt(OrtScore a, OrtScore b) {
+    return ort_score_gt(b, a);
+}
+
+inline bool ort_score_eq(OrtScore a, OrtScore b) {
+    if (ort_score_is_nan(a) || ort_score_is_nan(b)) {
+        return false;
+    }
+    if (!ort_score_is_finite(a) || !ort_score_is_finite(b)) {
+        return a.hi == b.hi;
+    }
+    if (a.exp == b.exp) {
+        return a.hi == b.hi && a.lo == b.lo;
+    }
+    if (a.exp > b.exp) {
+        int diff_e = a.exp - b.exp;
+        if (diff_e > 120) {
+            return false;
+        }
+        return a.hi == ort_safe_ldexp(b.hi, -diff_e)
+            && a.lo == ort_safe_ldexp(b.lo, -diff_e);
+    }
+    int diff_e = b.exp - a.exp;
+    if (diff_e > 120) {
+        return false;
+    }
+    return ort_safe_ldexp(a.hi, -diff_e) == b.hi
+        && ort_safe_ldexp(a.lo, -diff_e) == b.lo;
+}
+
+inline float2 ort_score_sub_df(OrtScore a, OrtScore b) {
+    if (ort_score_is_nan(a) || ort_score_is_nan(b)) {
+        return float2(as_type<float>(0x7FC00000u), 0.0f);
+    }
+    if (!ort_score_is_finite(a) || !ort_score_is_finite(b)) {
+        return float2(a.hi - b.hi, 0.0f);
+    }
+    float2 d;
+    int shift;
+    if (a.exp == b.exp) {
+        d = ort_df_sub_df(a.hi, a.lo, b.hi, b.lo);
+        shift = a.exp;
+    } else if (a.exp > b.exp) {
+        int diff_e = a.exp - b.exp;
+        if (diff_e > 120) {
+            return float2((a.hi > 0.0f) ? INFINITY : -INFINITY, 0.0f);
+        }
+        d = ort_df_sub_df(
+            a.hi, a.lo, ort_safe_ldexp(b.hi, -diff_e), ort_safe_ldexp(b.lo, -diff_e));
+        shift = a.exp;
+    } else {
+        int diff_e = b.exp - a.exp;
+        if (diff_e > 120) {
+            return float2((b.hi > 0.0f) ? -INFINITY : INFINITY, 0.0f);
+        }
+        d = ort_df_sub_df(
+            ort_safe_ldexp(a.hi, -diff_e), ort_safe_ldexp(a.lo, -diff_e), b.hi, b.lo);
+        shift = b.exp;
+    }
+    float r_hi = ort_safe_ldexp(d.x, shift);
+    if (ort_is_inf_bits(r_hi) || ort_is_nan_bits(r_hi)) {
+        return float2(r_hi, 0.0f);
+    }
+    return float2(r_hi, ort_safe_ldexp(d.y, shift));
+}
+
+inline float ort_score_sub_f32(OrtScore a, OrtScore b) {
+    float2 d = ort_score_sub_df(a, b);
+    return d.x + d.y;
+}
+
+inline void ort_score_simd_max(thread OrtScore& s) {
+    for (ushort off = 16; off > 0; off >>= 1) {
+        OrtScore o = {
+            simd_shuffle_xor(s.hi, off),
+            simd_shuffle_xor(s.lo, off),
+            simd_shuffle_xor(s.exp, off),
+        };
+        if (ort_score_gt(o, s)) {
+            s = o;
+        }
+    }
+}
+
+// Exact 19-limb fixed-point Kulisch superaccumulator covering the full
+// FP32 query * FP32 key_scale * INT8 key dynamic range (bits [-320, +287]).
+inline void ort_kulisch_add_term(thread long acc[19], float q_d, float ks_d, int ki) {
+    uint bits_q = as_type<uint>(q_d);
+    uint bits_ks = as_type<uint>(ks_d);
+    uint exp_q_bits = (bits_q >> 23) & 0xFFu;
+    uint frac_q = bits_q & 0x7FFFFFu;
+    uint mant_q = (exp_q_bits == 0u) ? frac_q : ((1u << 23) | frac_q);
+    int e_q = (exp_q_bits == 0u) ? -149 : (int(exp_q_bits) - 150);
+
+    uint exp_ks_bits = (bits_ks >> 23) & 0xFFu;
+    uint frac_ks = bits_ks & 0x7FFFFFu;
+    uint mant_ks = (exp_ks_bits == 0u) ? frac_ks : ((1u << 23) | frac_ks);
+    int e_ks = (exp_ks_bits == 0u) ? -149 : (int(exp_ks_bits) - 150);
+
+    uint abs_k = uint(ki < 0 ? -ki : ki);
+    ulong prod_u = (ulong(mant_q) * ulong(mant_ks)) * ulong(abs_k);
+    int bit = e_q + e_ks + 320;
+    int w = bit >> 5;
+    uint sh = uint(bit & 31);
+    ulong lo32 = (prod_u << sh) & 0xFFFFFFFFUL;
+    ulong mid32 = (prod_u >> (32u - sh)) & 0xFFFFFFFFUL;
+    ulong hi32 = (sh == 0u) ? 0UL : (prod_u >> (64u - sh));
+    bool neg_term = ((((bits_q ^ bits_ks) & 0x80000000u) != 0u) != (ki < 0));
+    long sgn = neg_term ? -1L : 1L;
+    acc[w] += sgn * long(lo32);
+    acc[w + 1] += sgn * long(mid32);
+    acc[w + 2] += sgn * long(hi32);
+}
+
+inline long ort_simd_sum_long(long v) {
+    for (ushort delta = 16; delta >= 1; delta >>= 1) {
+        ulong u = as_type<ulong>(v);
+        uint lo = simd_shuffle_xor(uint(u & 0xFFFFFFFFUL), delta);
+        uint hi = simd_shuffle_xor(uint(u >> 32), delta);
+        v += as_type<long>((ulong(hi) << 32) | ulong(lo));
+    }
+    return v;
+}
+
+inline OrtScore ort_kulisch_finalize(thread long acc[19], float ms, int es) {
+    long carry = 0L;
+    for (int i = 0; i < 18; ++i) {
+        long v = acc[i] + carry;
+        long rem = v & 0xFFFFFFFFL;
+        acc[i] = rem;
+        carry = (v - rem) >> 32;
+    }
+    acc[18] += carry;
+    bool neg = acc[18] < 0L;
+    if (neg) {
+        long ncarry = 0L;
+        for (int i = 0; i < 18; ++i) {
+            long v = -acc[i] + ncarry;
+            long rem = v & 0xFFFFFFFFL;
+            acc[i] = rem;
+            ncarry = (v - rem) >> 32;
+        }
+        acc[18] = -acc[18] + ncarry;
+    }
+    int top = -1;
+    for (int i = 18; i >= 0; --i) {
+        if (acc[i] != 0L) {
+            top = i;
+            break;
+        }
+    }
+    if (top < 0) {
+        return ort_score_from_f32(0.0f);
+    }
+    ulong w0 = ulong(acc[top]);
+    ulong w1 = (top >= 1) ? ulong(acc[top - 1]) : 0UL;
+    ulong w2 = (top >= 2) ? ulong(acc[top - 2]) : 0UL;
+    uint s = uint(clz(w0));
+    ulong top64;
+    if (s >= 32u) {
+        top64 = (w0 << s) | (w1 << (s - 32u)) | ((s == 32u) ? 0UL : (w2 >> (64u - s)));
+    } else {
+        top64 = (w0 << s) | ((s == 0u) ? 0UL : (w1 >> (32u - s)));
+    }
+    int exp_lsb = -320 + top * 32 - int(s);
+    uint hi24 = uint(top64 >> 40);
+    uint lo24 = uint((top64 >> 16) & 0xFFFFFFUL) + uint((top64 >> 15) & 1UL);
+    float s_hi = ldexp(float(hi24), -24);
+    float s_lo = ldexp(float(lo24), -48);
+    int e_sum = exp_lsb + 64;
+    if (neg) {
+        s_hi = -s_hi;
+        s_lo = -s_lo;
+    }
+    float2 p_hi = ort_two_prod(s_hi, ms);
+    float2 r = ort_two_sum(p_hi.x, fma(s_lo, ms, p_hi.y));
+    return ort_score_from_df_ldexp(r.x, r.y, e_sum + es);
+}
+
+constant uint ORT_KULISCH_FINITE = 0u;
+constant uint ORT_KULISCH_POS_INF = 1u;
+constant uint ORT_KULISCH_NEG_INF = 2u;
+constant uint ORT_KULISCH_NAN = 3u;
+constant uint ORT_KULISCH_FAST_SENTINEL = 0xFFFFFFFFu;
+
+struct OrtKulisch {
+    uint limbs[19];
+    uint kind;
+};
+
+inline OrtKulisch ort_kulisch_zero() {
+    OrtKulisch out;
+    for (int i = 0; i < 19; ++i) {
+        out.limbs[i] = 0u;
+    }
+    out.kind = ORT_KULISCH_FINITE;
+    return out;
+}
+
+inline OrtKulisch ort_kulisch_neg_inf() {
+    OrtKulisch out = ort_kulisch_zero();
+    out.kind = ORT_KULISCH_NEG_INF;
+    return out;
+}
+
+inline OrtKulisch ort_kulisch_pos_inf() {
+    OrtKulisch out = ort_kulisch_zero();
+    out.kind = ORT_KULISCH_POS_INF;
+    return out;
+}
+
+inline OrtKulisch ort_kulisch_nan() {
+    OrtKulisch out = ort_kulisch_zero();
+    out.kind = ORT_KULISCH_NAN;
+    return out;
+}
+
+inline OrtKulisch ort_kulisch_from_acc(thread long acc[19], bool negate) {
+    long norm[19];
+    long carry = 0L;
+    for (int i = 0; i < 18; ++i) {
+        long s = (negate ? -acc[i] : acc[i]) + carry;
+        long lo = s & 0xFFFFFFFFL;
+        carry = s >> 32;
+        norm[i] = lo;
+    }
+    norm[18] = (negate ? -acc[18] : acc[18]) + carry;
+    OrtKulisch out;
+    for (int i = 0; i < 18; ++i) {
+        out.limbs[i] = uint(ulong(norm[i]));
+    }
+    out.limbs[18] = as_type<uint>(int(norm[18]));
+    out.kind = ORT_KULISCH_FINITE;
+    return out;
+}
+
+inline OrtKulisch ort_kulisch_load(const device uint* src) {
+    OrtKulisch out;
+    for (int i = 0; i < 19; ++i) {
+        out.limbs[i] = src[i];
+    }
+    out.kind = src[19];
+    return out;
+}
+
+inline void ort_kulisch_store(device uint* dst, OrtKulisch v) {
+    for (int i = 0; i < 19; ++i) {
+        dst[i] = v.limbs[i];
+    }
+    dst[19] = v.kind;
+}
+
+inline OrtKulisch ort_kulisch_load_tg(const threadgroup uint* src) {
+    OrtKulisch out;
+    for (int i = 0; i < 19; ++i) {
+        out.limbs[i] = src[i];
+    }
+    out.kind = src[19];
+    return out;
+}
+
+inline void ort_kulisch_store_tg(threadgroup uint* dst, OrtKulisch v) {
+    for (int i = 0; i < 19; ++i) {
+        dst[i] = v.limbs[i];
+    }
+    dst[19] = v.kind;
+}
+
+inline bool ort_kulisch_is_nan(OrtKulisch v) {
+    return v.kind == ORT_KULISCH_NAN;
+}
+
+inline bool ort_kulisch_is_finite(OrtKulisch v) {
+    return v.kind == ORT_KULISCH_FINITE;
+}
+
+inline bool ort_kulisch_is_neg_inf(OrtKulisch v) {
+    return v.kind == ORT_KULISCH_NEG_INF;
+}
+
+inline bool ort_kulisch_gt(OrtKulisch a, OrtKulisch b) {
+    if (a.kind == ORT_KULISCH_NAN || b.kind == ORT_KULISCH_NAN) {
+        return false;
+    }
+    if (a.kind != ORT_KULISCH_FINITE || b.kind != ORT_KULISCH_FINITE) {
+        int ra = (a.kind == ORT_KULISCH_POS_INF) ? 1
+            : ((a.kind == ORT_KULISCH_NEG_INF) ? -1 : 0);
+        int rb = (b.kind == ORT_KULISCH_POS_INF) ? 1
+            : ((b.kind == ORT_KULISCH_NEG_INF) ? -1 : 0);
+        return ra > rb;
+    }
+    int ta = as_type<int>(a.limbs[18]);
+    int tb = as_type<int>(b.limbs[18]);
+    if (ta != tb) {
+        return ta > tb;
+    }
+    for (int i = 17; i >= 0; --i) {
+        if (a.limbs[i] != b.limbs[i]) {
+            return a.limbs[i] > b.limbs[i];
+        }
+    }
+    return false;
+}
+
+inline bool ort_kulisch_lt(OrtKulisch a, OrtKulisch b) {
+    return ort_kulisch_gt(b, a);
+}
+
+inline bool ort_kulisch_eq(OrtKulisch a, OrtKulisch b) {
+    if (a.kind == ORT_KULISCH_NAN || b.kind == ORT_KULISCH_NAN) {
+        return false;
+    }
+    if (a.kind != b.kind) {
+        return false;
+    }
+    if (a.kind != ORT_KULISCH_FINITE) {
+        return true;
+    }
+    for (int i = 0; i < 19; ++i) {
+        if (a.limbs[i] != b.limbs[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline float2 ort_kulisch_diff_df(OrtKulisch a, OrtKulisch b, float ms_abs, int es) {
+    if (a.kind == ORT_KULISCH_NAN || b.kind == ORT_KULISCH_NAN) {
+        return float2(as_type<float>(0x7FC00000u), 0.0f);
+    }
+    if (a.kind != ORT_KULISCH_FINITE || b.kind != ORT_KULISCH_FINITE) {
+        float fa = (a.kind == ORT_KULISCH_POS_INF) ? INFINITY
+            : ((a.kind == ORT_KULISCH_NEG_INF) ? -INFINITY : 0.0f);
+        float fb = (b.kind == ORT_KULISCH_POS_INF) ? INFINITY
+            : ((b.kind == ORT_KULISCH_NEG_INF) ? -INFINITY : 0.0f);
+        return float2(fa - fb, 0.0f);
+    }
+    if (ort_is_zero_bits(ms_abs)) {
+        return float2(0.0f, 0.0f);
+    }
+    long diff[19];
+    for (int i = 0; i < 18; ++i) {
+        diff[i] = long(ulong(a.limbs[i])) - long(ulong(b.limbs[i]));
+    }
+    diff[18] = long(as_type<int>(a.limbs[18])) - long(as_type<int>(b.limbs[18]));
+    OrtScore s = ort_kulisch_finalize(diff, ms_abs, es);
+    if (ort_score_is_nan(s)) {
+        return float2(as_type<float>(0x7FC00000u), 0.0f);
+    }
+    if (!ort_score_is_finite(s)) {
+        return float2(s.hi, 0.0f);
+    }
+    if (s.exp > 0) {
+        return float2(((as_type<uint>(s.hi) & 0x80000000u) != 0u) ? -INFINITY : INFINITY, 0.0f);
+    }
+    return float2(s.hi, s.lo);
+}
+
+inline float ort_kulisch_diff_f32(OrtKulisch a, OrtKulisch b, float ms_abs, int es) {
+    float2 d = ort_kulisch_diff_df(a, b, ms_abs, es);
+    return d.x + d.y;
+}
+
+// Normalized exponent-scaled double-float: (hi + lo) * 2^exp with |hi| in [0.5, 1) or exact zero.
+inline void ort_exp_df_norm(thread float& hi, thread float& lo, thread int& exp) {
+    float2 s = ort_two_sum(hi, lo);
+    if (ort_is_nan_bits(s.x) || ort_is_nan_bits(s.y)) {
+        hi = as_type<float>(0x7FC00000u);
+        lo = 0.0f;
+        exp = 0;
+        return;
+    }
+    if (ort_is_inf_bits(s.x)) {
+        hi = s.x;
+        lo = 0.0f;
+        exp = 0;
+        return;
+    }
+    if (ort_is_zero_bits(s.x)) {
+        hi = 0.0f;
+        lo = 0.0f;
+        exp = 0;
+        return;
+    }
+    int e_s = 0;
+    float m_hi = ort_unpack_finite_f32(s.x, e_s);
+    float m_lo = ort_safe_ldexp(s.y, -e_s);
+    hi = m_hi;
+    lo = m_lo;
+    exp += e_s;
+}
+
+inline void ort_exp_df_add(
+    thread float& a_hi,
+    thread float& a_lo,
+    thread int& a_exp,
+    float b_hi,
+    float b_lo,
+    int b_exp) {
+    if (ort_is_nan_bits(a_hi) || ort_is_nan_bits(b_hi)) {
+        a_hi = as_type<float>(0x7FC00000u);
+        a_lo = 0.0f;
+        a_exp = 0;
+        return;
+    }
+    if (ort_is_inf_bits(a_hi) || ort_is_inf_bits(b_hi)) {
+        if (ort_is_inf_bits(a_hi) && ort_is_inf_bits(b_hi)
+            && ((as_type<uint>(a_hi) ^ as_type<uint>(b_hi)) & 0x80000000u) != 0u) {
+            a_hi = as_type<float>(0x7FC00000u);
+        } else {
+            a_hi = ort_is_inf_bits(a_hi) ? a_hi : b_hi;
+        }
+        a_lo = 0.0f;
+        a_exp = 0;
+        return;
+    }
+    if (ort_is_zero_bits(b_hi)) {
+        return;
+    }
+    if (ort_is_zero_bits(a_hi)) {
+        a_hi = b_hi;
+        a_lo = b_lo;
+        a_exp = b_exp;
+        return;
+    }
+    if (b_exp > a_exp) {
+        float th = a_hi;
+        float tl = a_lo;
+        int te = a_exp;
+        a_hi = b_hi;
+        a_lo = b_lo;
+        a_exp = b_exp;
+        b_hi = th;
+        b_lo = tl;
+        b_exp = te;
+    }
+    int shift = a_exp - b_exp;
+    if (shift > 60) {
+        return;
+    }
+    float sb_hi = ort_safe_ldexp(b_hi, -shift);
+    float sb_lo = ort_safe_ldexp(b_lo, -shift);
+    ort_df_add_df(a_hi, a_lo, sb_hi, sb_lo);
+    ort_exp_df_norm(a_hi, a_lo, a_exp);
+}
+
+inline void ort_exp_df_mul_df(
+    thread float& a_hi,
+    thread float& a_lo,
+    thread int& a_exp,
+    float b_hi,
+    float b_lo,
+    int b_exp) {
+    if (ort_is_nan_bits(a_hi) || ort_is_nan_bits(b_hi)) {
+        a_hi = as_type<float>(0x7FC00000u);
+        a_lo = 0.0f;
+        a_exp = 0;
+        return;
+    }
+    if (ort_is_inf_bits(a_hi) || ort_is_inf_bits(b_hi)) {
+        if (ort_is_zero_bits(a_hi) || ort_is_zero_bits(b_hi)) {
+            a_hi = as_type<float>(0x7FC00000u);
+        } else {
+            uint sgn = (as_type<uint>(a_hi) ^ as_type<uint>(b_hi)) & 0x80000000u;
+            a_hi = as_type<float>(sgn | 0x7F800000u);
+        }
+        a_lo = 0.0f;
+        a_exp = 0;
+        return;
+    }
+    if (ort_is_zero_bits(a_hi) || ort_is_zero_bits(b_hi)) {
+        a_hi = 0.0f;
+        a_lo = 0.0f;
+        a_exp = 0;
+        return;
+    }
+    float2 p = ort_two_prod(a_hi, b_hi);
+    float err = fma(a_hi, b_lo, fma(a_lo, b_hi, p.y));
+    a_hi = p.x;
+    a_lo = err;
+    a_exp += b_exp;
+    ort_exp_df_norm(a_hi, a_lo, a_exp);
+}
+
+inline void ort_exp_df_add_scaled_f32(
+    thread float& a_hi,
+    thread float& a_lo,
+    thread int& a_exp,
+    float w_hi,
+    float w_lo,
+    int w_exp,
+    float v) {
+    if (ort_is_nan_bits(v) || ort_is_nan_bits(w_hi)
+        || (ort_is_inf_bits(w_hi) && ort_is_zero_bits(v))) {
+        a_hi = as_type<float>(0x7FC00000u);
+        a_lo = 0.0f;
+        a_exp = 0;
+        return;
+    }
+    if (ort_is_zero_bits(v) || ort_is_zero_bits(w_hi)) {
+        return;
+    }
+    int e_v = 0;
+    float m_v = ort_unpack_finite_f32(v, e_v);
+    float t_hi = w_hi;
+    float t_lo = w_lo;
+    int t_exp = w_exp;
+    ort_exp_df_mul_df(t_hi, t_lo, t_exp, m_v, 0.0f, e_v);
+    ort_exp_df_add(a_hi, a_lo, a_exp, t_hi, t_lo, t_exp);
+}
+
+inline void ort_exp_df_inv(
+    float a_hi,
+    float a_lo,
+    int a_exp,
+    thread float& inv_hi,
+    thread float& inv_lo,
+    thread int& inv_exp) {
+    float q1 = 1.0f / a_hi;
+    float2 p = ort_two_prod(q1, a_hi);
+    float rem = ((1.0f - p.x) - p.y) - q1 * a_lo;
+    inv_hi = q1;
+    inv_lo = rem * q1;
+    inv_exp = -a_exp;
+    ort_exp_df_norm(inv_hi, inv_lo, inv_exp);
+}
+
+// 48-bit accuracy exp(x.x + x.y) = (hi + lo) * 2^exp2_k with hi in [0.5, 1) (or 0 / inf / NaN).
+inline void ort_exp_scaled_df(
+    float2 x,
+    thread float& hi,
+    thread float& lo,
+    thread int& exp2_k) {
+    if (ort_is_nan_bits(x.x) || ort_is_nan_bits(x.y)) {
+        hi = as_type<float>(0x7FC00000u);
+        lo = 0.0f;
+        exp2_k = 0;
+        return;
+    }
+    if (ort_is_zero_bits(x.x) && ort_is_zero_bits(x.y)) {
+        hi = 0.5f;
+        lo = 0.0f;
+        exp2_k = 1;
+        return;
+    }
+    if (x.x <= -100000.0f) {
+        hi = 0.0f;
+        lo = 0.0f;
+        exp2_k = 0;
+        return;
+    }
+    if (x.x >= 100000.0f) {
+        hi = INFINITY;
+        lo = 0.0f;
+        exp2_k = 0;
+        return;
+    }
+    constexpr float ORT_LOG2E = 1.4426950408889634f;
+    int k = int(rint(x.x * ORT_LOG2E));
+    float fk = float(k);
+    constexpr float LN2_HI = 6.931471825e-01f;
+    constexpr float LN2_MID = -1.904654212e-09f;
+    constexpr float LN2_LO = -8.783183739e-17f;
+    float r_hi = x.x;
+    float r_lo = x.y;
+    float2 p1 = ort_two_prod(fk, LN2_HI);
+    ort_df_add_df(r_hi, r_lo, -p1.x, -p1.y);
+    float2 p2 = ort_two_prod(fk, LN2_MID);
+    ort_df_add_df(r_hi, r_lo, -p2.x, -p2.y);
+    ort_df_add_df(r_hi, r_lo, -(fk * LN2_LO), 0.0f);
+
+    float e_hi = 1.0f;
+    float e_lo = 0.0f;
+    if (fabs(r_hi) < 1e-16f) {
+        ort_df_add_df(e_hi, e_lo, r_hi, r_lo);
+    } else {
+        float p_hi = 1.605904437e-10f;
+        float p_lo = -5.352526512e-18f;
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 2.087675588e-09f, 1.108283915e-16f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 2.505210794e-08f, 4.417623045e-16f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 2.755731998e-07f, -7.575112209e-15f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 2.755731884e-06f, 3.793571224e-14f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 2.480158764e-05f, -3.406996094e-13f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 1.984127011e-04f, -2.725596875e-12f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 1.388888923e-03f, -3.363109444e-11f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 8.333333768e-03f, -4.346172033e-10f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 4.166666791e-02f, -1.241763470e-09f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 1.666666716e-01f, -4.967053879e-09f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 5.000000000e-01f, 0.0f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(p_hi, p_lo, 1.0f, 0.0f);
+        ort_df_mul_df(p_hi, p_lo, r_hi, r_lo);
+        ort_df_add_df(e_hi, e_lo, p_hi, p_lo);
+    }
+    exp2_k = k;
+    ort_exp_df_norm(e_hi, e_lo, exp2_k);
+    hi = e_hi;
+    lo = e_lo;
+}
+
+// Exact 320-bit fixed-point ln(2) = floor(ln(2) * 2^320), little-endian limbs ([0]=2^-320 .. [9]=2^-32).
+constant uint ORT_LN2_320[10] = {
+    0x6DEBAC98u, 0xE7B87620u, 0x8BAAFA2Bu, 0x8A0D175Bu, 0x7298B62Du,
+    0x40F34326u, 0x03F2F6AFu, 0xC9E3B398u, 0xD1CF79ABu, 0xB17217F7u,
+};
+
+inline void ort_fp320_mul_11x10(
+    const thread uint a[11],
+    const thread uint b[10],
+    thread uint out[11]) {
+    ulong prod[22] = {};
+    for (int i = 0; i < 11; ++i) {
+        uint ai = a[i];
+        if (ai == 0u) {
+            continue;
+        }
+        for (int j = 0; j < 10; ++j) {
+            ulong p = ulong(ai) * ulong(b[j]);
+            prod[i + j] += p & 0xFFFFFFFFUL;
+            prod[i + j + 1] += p >> 32;
+        }
+    }
+    ulong carry = 0UL;
+    for (int k = 0; k < 21; ++k) {
+        ulong s = prod[k] + carry;
+        prod[k] = s & 0xFFFFFFFFUL;
+        carry = s >> 32;
+    }
+    carry = (prod[9] >> 31) & 1UL;
+    for (int i = 0; i < 11; ++i) {
+        ulong s = prod[i + 10] + carry;
+        out[i] = uint(s & 0xFFFFFFFFUL);
+        carry = s >> 32;
+    }
+}
+
+inline void ort_fp320_mul_11x11(
+    const thread uint a[11],
+    const thread uint b[11],
+    thread uint out[11]) {
+    ulong prod[23] = {};
+    for (int i = 0; i < 11; ++i) {
+        uint ai = a[i];
+        if (ai == 0u) {
+            continue;
+        }
+        for (int j = 0; j < 11; ++j) {
+            ulong p = ulong(ai) * ulong(b[j]);
+            prod[i + j] += p & 0xFFFFFFFFUL;
+            prod[i + j + 1] += p >> 32;
+        }
+    }
+    ulong carry = 0UL;
+    for (int k = 0; k < 22; ++k) {
+        ulong s = prod[k] + carry;
+        prod[k] = s & 0xFFFFFFFFUL;
+        carry = s >> 32;
+    }
+    carry = (prod[9] >> 31) & 1UL;
+    for (int i = 0; i < 11; ++i) {
+        ulong s = prod[i + 10] + carry;
+        out[i] = uint(s & 0xFFFFFFFFUL);
+        carry = s >> 32;
+    }
+}
+
+inline void ort_fp320_div_11_u32(thread uint a[11], uint d) {
+    ulong rem = 0UL;
+    for (int i = 10; i >= 0; --i) {
+        ulong cur = (rem << 32) | ulong(a[i]);
+        a[i] = uint(cur / ulong(d));
+        rem = cur % ulong(d);
+    }
+}
+
+inline bool ort_fp320_ge_11(const thread uint a[11], const thread uint b[11]) {
+    for (int i = 10; i >= 0; --i) {
+        if (a[i] != b[i]) {
+            return a[i] > b[i];
+        }
+    }
+    return true;
+}
+
+inline void ort_fp320_mul_ln2(uint k, thread uint out[11]) {
+    ulong carry = 0UL;
+    for (int i = 0; i < 10; ++i) {
+        ulong s = ulong(ORT_LN2_320[i]) * ulong(k) + carry;
+        out[i] = uint(s & 0xFFFFFFFFUL);
+        carry = s >> 32;
+    }
+    out[10] = uint(carry);
+}
+
+inline void ort_fp320_sub_11(
+    const thread uint a[11],
+    const thread uint b[11],
+    thread uint out[11]) {
+    long borrow = 0L;
+    for (int i = 0; i < 11; ++i) {
+        long d = long(ulong(a[i])) - long(ulong(b[i])) - borrow;
+        if (d < 0L) {
+            d += 0x100000000L;
+            borrow = 1L;
+        } else {
+            borrow = 0L;
+        }
+        out[i] = uint(ulong(d));
+    }
+}
+
+// Compute exp(-x) for 0 <= x < 256 (x[0..9] frac at 2^-320..2^-32, x[10] integer)
+// to >312 bits relative precision, shifted into ws[0..11] at base_bit = -352 (ws[11] at 2^0).
+inline void ort_fp320_exp_neg(const thread uint x[11], thread uint ws[12]) {
+    for (int i = 0; i < 12; ++i) {
+        ws[i] = 0u;
+    }
+    bool is_zero = true;
+    for (int i = 0; i < 11; ++i) {
+        if (x[i] != 0u) {
+            is_zero = false;
+            break;
+        }
+    }
+    if (is_zero) {
+        ws[11] = 1u;
+        return;
+    }
+    float x_approx = float(x[10]) + ldexp(float(x[9]), -32);
+    int k_est = int(floor(x_approx * 1.4426950408889634f)) + 1;
+    uint k = uint(clamp(k_est, 1, 370));
+    uint kl[11];
+    ort_fp320_mul_ln2(k, kl);
+    while (!ort_fp320_ge_11(kl, x)) {
+        k += 1u;
+        ort_fp320_mul_ln2(k, kl);
+    }
+    uint t[11];
+    ort_fp320_sub_11(kl, x, t);
+    uint ln2_11[11];
+    for (int i = 0; i < 10; ++i) {
+        ln2_11[i] = ORT_LN2_320[i];
+    }
+    ln2_11[10] = 0u;
+    while (k > 0u && ort_fp320_ge_11(t, ln2_11)) {
+        k -= 1u;
+        ort_fp320_sub_11(t, ln2_11, t);
+    }
+    // u = t / 64 in [0, ln(2)/64) < 2^-6.528; degree-32 Taylor has tail < 2^-329.
+    uint u[10];
+    for (int i = 0; i < 9; ++i) {
+        u[i] = (t[i] >> 6) | (t[i + 1] << 26);
+    }
+    u[9] = t[9] >> 6;
+    uint acc[11];
+    for (int i = 0; i < 10; ++i) {
+        acc[i] = 0u;
+    }
+    acc[10] = 1u;
+    for (uint n = 32u; n >= 1u; --n) {
+        uint tmp[11];
+        ort_fp320_mul_11x10(acc, u, tmp);
+        ort_fp320_div_11_u32(tmp, n);
+        tmp[10] += 1u;
+        for (int i = 0; i < 11; ++i) {
+            acc[i] = tmp[i];
+        }
+    }
+    for (int s = 0; s < 6; ++s) {
+        uint tmp[11];
+        ort_fp320_mul_11x11(acc, acc, tmp);
+        for (int i = 0; i < 11; ++i) {
+            acc[i] = tmp[i];
+        }
+    }
+    // Shift acc (base_bit = -320) right by k into ws[0..11] (base_bit = -352).
+    for (int i = 0; i < 11; ++i) {
+        uint wi = acc[i];
+        if (wi == 0u) {
+            continue;
+        }
+        int rel = 32 * i + 32 - int(k);
+        if (rel + 32 <= 0) {
+            continue;
+        }
+        if (rel < 0) {
+            ws[0] |= wi >> uint(-rel);
+            continue;
+        }
+        int idx = rel >> 5;
+        uint sh = uint(rel & 31);
+        if (idx < 12) {
+            ws[idx] |= wi << sh;
+        }
+        if (sh != 0u && idx + 1 < 12) {
+            ws[idx + 1] |= wi >> (32u - sh);
+        }
+    }
+}
+
+// Compute exact 320-bit fixed-point exp(-((max_k - dot_k) * ms_abs * 2^es)) into ws[0..11]
+// (base_bit = -352). Returns false when the weight is exact zero (dot_k = -Inf or diff >= 256).
+inline bool ort_kulisch_exp_neg_diff(
+    OrtKulisch dot_k,
+    OrtKulisch max_k,
+    float ms_abs,
+    int es,
+    thread uint ws[12]) {
+    if (dot_k.kind != ORT_KULISCH_FINITE || max_k.kind != ORT_KULISCH_FINITE) {
+        return false;
+    }
+    if (ort_is_zero_bits(ms_abs)) {
+        for (int i = 0; i < 11; ++i) {
+            ws[i] = 0u;
+        }
+        ws[11] = 1u;
+        return true;
+    }
+    long borrow = 0L;
+    uint u[19];
+    for (int i = 0; i < 18; ++i) {
+        long d = long(ulong(max_k.limbs[i])) - long(ulong(dot_k.limbs[i])) - borrow;
+        if (d < 0L) {
+            d += 0x100000000L;
+            borrow = 1L;
+        } else {
+            borrow = 0L;
+        }
+        u[i] = uint(ulong(d));
+    }
+    long top_d = long(as_type<int>(max_k.limbs[18])) - long(as_type<int>(dot_k.limbs[18])) - borrow;
+    if (top_d < 0L) {
+        for (int i = 0; i < 11; ++i) {
+            ws[i] = 0u;
+        }
+        ws[11] = 1u;
+        return true;
+    }
+    u[18] = uint(ulong(top_d));
+    // ms_abs is in [0.5, 1) from ort_unpack_finite_f32, so ms_abs * 2^es = m24 * 2^(es - 24).
+    uint m24 = (as_type<uint>(ms_abs) & 0x7FFFFFu) | 0x800000u;
+    ulong d_acc[11] = {};
+    for (int i = 0; i < 19; ++i) {
+        uint ui = u[i];
+        if (ui == 0u) {
+            continue;
+        }
+        ulong p = ulong(ui) * ulong(m24);
+        int rel = 32 * i + es - 24;
+        int top_bit = 63 - int(clz(p));
+        if (rel + top_bit >= 328) {
+            return false;
+        }
+        if (rel + 56 <= 0) {
+            continue;
+        }
+        if (rel < 0) {
+            p >>= uint(-rel);
+            rel = 0;
+        }
+        int wi = rel >> 5;
+        uint sh = uint(rel & 31);
+        d_acc[wi] += (p << sh) & 0xFFFFFFFFUL;
+        if (wi + 1 < 11) {
+            d_acc[wi + 1] += (p >> (32u - sh)) & 0xFFFFFFFFUL;
+        }
+        if (sh != 0u && wi + 2 < 11) {
+            d_acc[wi + 2] += p >> (64u - sh);
+        }
+    }
+    uint x[11];
+    ulong carry = 0UL;
+    for (int i = 0; i < 10; ++i) {
+        ulong s = d_acc[i] + carry;
+        x[i] = uint(s & 0xFFFFFFFFUL);
+        carry = s >> 32;
+    }
+    ulong top_x = d_acc[10] + carry;
+    if (top_x >= 256UL) {
+        return false;
+    }
+    x[10] = uint(top_x);
+    ort_fp320_exp_neg(x, ws);
+    return true;
+}
+
+// 448-bit signed Kulisch superaccumulator (14 limbs, base_bit = -352) for exact PV sums.
+// Accumulates exact integer products int8_v * ws[0..11] with zero rounding residual so any
+// exact cancellation (e.g. 3*w - 1*w - 2*w) yields bit-exact zero at every limb.
+struct OrtPvKulisch {
+    long limbs[14];
+};
+
+inline void ort_pv_kulisch_add_int8(
+    thread OrtPvKulisch& acc,
+    const thread uint ws[12],
+    int v) {
+    if (v == 0) {
+        return;
+    }
+    long lv = long(v);
+    for (int i = 0; i < 12; ++i) {
+        uint wi = ws[i];
+        if (wi == 0u) {
+            continue;
+        }
+        long p = lv * long(ulong(wi));
+        long lo = p & 0xFFFFFFFFL;
+        acc.limbs[i] += lo;
+        acc.limbs[i + 1] += (p - lo) >> 32;
+    }
+}
+
+inline void ort_pv_kulisch_to_exp_df(
+    OrtPvKulisch acc,
+    thread float& out_hi,
+    thread float& out_lo,
+    thread int& out_exp) {
+    long carry = 0L;
+    uint mag[14];
+    for (int i = 0; i < 13; ++i) {
+        long v = acc.limbs[i] + carry;
+        long lo = v & 0xFFFFFFFFL;
+        mag[i] = uint(ulong(lo));
+        carry = (v - lo) >> 32;
+    }
+    long top_signed = acc.limbs[13] + carry;
+    bool neg = top_signed < 0L;
+    mag[13] = uint(ulong(top_signed) & 0xFFFFFFFFUL);
+    if (neg) {
+        uint c = 1u;
+        for (int i = 0; i < 14; ++i) {
+            uint inv = ~mag[i];
+            uint s = inv + c;
+            c = (s < inv) ? 1u : 0u;
+            mag[i] = s;
+        }
+    }
+    int top = -1;
+    for (int i = 13; i >= 0; --i) {
+        if (mag[i] != 0u) {
+            top = i;
+            break;
+        }
+    }
+    if (top < 0) {
+        out_hi = 0.0f;
+        out_lo = 0.0f;
+        out_exp = 0;
+        return;
+    }
+    uint lz = clz(mag[top]);
+    int msb = top * 32 + int(31u - lz);
+    uint w0 = mag[top];
+    uint w1 = (top >= 1) ? mag[top - 1] : 0u;
+    uint w2 = (top >= 2) ? mag[top - 2] : 0u;
+    ulong top64;
+    if (lz == 0u) {
+        top64 = (ulong(w0) << 32) | ulong(w1);
+    } else {
+        top64 = (ulong(w0) << (32u + lz)) | (ulong(w1) << lz) | (ulong(w2) >> (32u - lz));
+    }
+    ulong mant48 = (top64 >> 16) + ((top64 >> 15) & 1ul);
+    int exp_val = msb + 1 - 352;
+    if (mant48 >= (1ul << 48)) {
+        mant48 >>= 1;
+        exp_val += 1;
+    }
+    uint hi24 = uint(mant48 >> 24);
+    uint lo24 = uint(mant48 & 0xFFFFFFul);
+    float hi_f = ldexp(float(hi24), -24);
+    float lo_f = ldexp(float(lo24), -48);
+    if (neg) {
+        hi_f = -hi_f;
+        lo_f = -lo_f;
+    }
+    ort_exp_df_norm(hi_f, lo_f, exp_val);
+    out_hi = hi_f;
+    out_lo = lo_f;
+    out_exp = exp_val;
+}
+"#;
+
+const INT8_PARTIALS_REDUCE: &str = r#"
+    constexpr int G = H / KV;
+    uint h = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint d = thread_position_in_threadgroup.x;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    size_t base = (size_t(h) * NQ + row) * PARTITIONS;
+    float scale_val = as_type<float>(uint(SCALE_BITS));
+    bool s_nan = ort_is_nan_bits(scale_val);
+    bool s_inf = ort_is_inf_bits(scale_val);
+    int es_scale = 0;
+    float ms_scale_abs = (!s_nan && !s_inf && !ort_is_zero_bits(scale_val))
+        ? fabs(ort_unpack_finite_f32(scale_val, es_scale))
+        : 0.0f;
+
+    threadgroup float max_tg;
+    threadgroup float max_lo_tg;
+    threadgroup int max_exp_tg;
+    threadgroup uint max_acc_tg[20];
+    threadgroup float inv_sum_hi_tg;
+    threadgroup float inv_sum_lo_tg;
+    threadgroup int inv_sum_exp_tg;
+    threadgroup float sum_hi_tg;
+    threadgroup int sum_exp_tg;
+    threadgroup uint row_nan_tg;
+    threadgroup uint row_exact_tg;
+    threadgroup uchar sg_cancel_tg[8];
+
+    if (sg == 0) {
+        bool row_exact = (maxima_acc[base * 20 + 19] != ORT_KULISCH_FAST_SENTINEL);
+        if (lane == 0) {
+            row_exact_tg = row_exact ? 1u : 0u;
+        }
+        if (!row_exact) {
+            OrtScore maximum = ort_score_neg_inf();
+            bool local_nan = false;
+            for (int p = int(lane); p < PARTITIONS; p += 32) {
+                float sp_hi = sums[base + p];
+                OrtScore mx = {maxima[base + p], maxima_lo[base + p], maxima_exp[base + p]};
+                bool sp_nan = ort_is_nan_bits(sp_hi);
+                bool mx_nan = ort_score_is_nan(mx);
+                if (sp_nan || (!ort_is_zero_bits(sp_hi) && mx_nan)) {
+                    local_nan = true;
+                } else if (!ort_is_zero_bits(sp_hi) && ort_score_gt(mx, maximum)) {
+                    maximum = mx;
+                }
+            }
+            bool any_nan = simd_any(local_nan);
+            ort_score_simd_max(maximum);
+            bool max_fin = ort_score_is_finite(maximum);
+            float s_hi = 0.0f;
+            float s_lo = 0.0f;
+            int s_exp = 0;
+            for (int p = int(lane); p < PARTITIONS; p += 32) {
+                float sp_hi = sums[base + p];
+                bool p_active = (!any_nan && !ort_is_zero_bits(sp_hi));
+                if (p_active && max_fin) {
+                    OrtScore mx = {maxima[base + p], maxima_lo[base + p], maxima_exp[base + p]};
+                    if (!ort_score_is_neg_inf(mx)) {
+                        float2 diff_df = ort_score_sub_df(mx, maximum);
+                        if (ort_is_nan_bits(diff_df.x) || ort_is_nan_bits(diff_df.y)) {
+                            any_nan = true;
+                        } else if (diff_df.x > -100000.0f) {
+                            float f_hi = 0.0f;
+                            float f_lo = 0.0f;
+                            int f_exp = 0;
+                            ort_exp_scaled_df(diff_df, f_hi, f_lo, f_exp);
+                            float t_hi = sp_hi;
+                            float t_lo = sums_lo[base + p];
+                            int t_exp = sums_exp[base + p];
+                            ort_exp_df_mul_df(t_hi, t_lo, t_exp, f_hi, f_lo, f_exp);
+                            ort_exp_df_add(s_hi, s_lo, s_exp, t_hi, t_lo, t_exp);
+                        }
+                    }
+                }
+            }
+            any_nan = simd_any(any_nan);
+            for (ushort off = 16; off > 0; off >>= 1) {
+                float o_hi = simd_shuffle_down(s_hi, off);
+                float o_lo = simd_shuffle_down(s_lo, off);
+                int o_exp = simd_shuffle_down(s_exp, off);
+                ort_exp_df_add(s_hi, s_lo, s_exp, o_hi, o_lo, o_exp);
+            }
+            if (lane == 0) {
+                max_tg = maximum.hi;
+                max_lo_tg = maximum.lo;
+                max_exp_tg = maximum.exp;
+                if (any_nan || ort_is_nan_bits(s_hi) || ort_is_inf_bits(s_hi) || !(s_hi > 0.0f)) {
+                    row_nan_tg = 1u;
+                    inv_sum_hi_tg = 0.0f;
+                    inv_sum_lo_tg = 0.0f;
+                    inv_sum_exp_tg = 0;
+                    sum_hi_tg = 0.0f;
+                    sum_exp_tg = 0;
+                } else {
+                    float inv_hi = 0.0f;
+                    float inv_lo = 0.0f;
+                    int inv_exp = 0;
+                    ort_exp_df_inv(s_hi, s_lo, s_exp, inv_hi, inv_lo, inv_exp);
+                    row_nan_tg = 0u;
+                    inv_sum_hi_tg = inv_hi;
+                    inv_sum_lo_tg = inv_lo;
+                    inv_sum_exp_tg = inv_exp;
+                    sum_hi_tg = s_hi;
+                    sum_exp_tg = s_exp;
+                }
+            }
+        } else {
+            bool any_nan = false;
+            if (lane == 0) {
+                OrtKulisch max_k = ort_kulisch_neg_inf();
+                for (int p = 0; p < PARTITIONS; ++p) {
+                    float sp_hi = sums[base + p];
+                    OrtKulisch mx = ort_kulisch_load(maxima_acc + (base + p) * 20);
+                    bool sp_nan = ort_is_nan_bits(sp_hi);
+                    bool mx_nan = ort_kulisch_is_nan(mx);
+                    if (sp_nan || (!ort_is_zero_bits(sp_hi) && mx_nan)) {
+                        any_nan = true;
+                    } else if (!ort_is_zero_bits(sp_hi) && ort_kulisch_gt(mx, max_k)) {
+                        max_k = mx;
+                    }
+                }
+                ort_kulisch_store_tg(max_acc_tg, max_k);
+                row_nan_tg = any_nan ? 1u : 0u;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            any_nan = (row_nan_tg != 0u);
+            OrtKulisch max_k = ort_kulisch_load_tg(max_acc_tg);
+            bool max_fin = ort_kulisch_is_finite(max_k);
+            float s_hi = 0.0f;
+            float s_lo = 0.0f;
+            int s_exp = 0;
+            for (int p = int(lane); p < PARTITIONS; p += 32) {
+                float sp_hi = sums[base + p];
+                bool p_active = (!any_nan && !ort_is_zero_bits(sp_hi));
+                if (p_active && max_fin) {
+                    OrtKulisch mx = ort_kulisch_load(maxima_acc + (base + p) * 20);
+                    if (!ort_kulisch_is_neg_inf(mx)) {
+                        float2 diff_df = ort_kulisch_diff_df(mx, max_k, ms_scale_abs, es_scale);
+                        if (ort_is_nan_bits(diff_df.x) || ort_is_nan_bits(diff_df.y)) {
+                            any_nan = true;
+                        } else if (diff_df.x > -100000.0f) {
+                            float f_hi = 0.0f;
+                            float f_lo = 0.0f;
+                            int f_exp = 0;
+                            ort_exp_scaled_df(diff_df, f_hi, f_lo, f_exp);
+                            float t_hi = sp_hi;
+                            float t_lo = sums_lo[base + p];
+                            int t_exp = sums_exp[base + p];
+                            ort_exp_df_mul_df(t_hi, t_lo, t_exp, f_hi, f_lo, f_exp);
+                            ort_exp_df_add(s_hi, s_lo, s_exp, t_hi, t_lo, t_exp);
+                        }
+                    }
+                }
+            }
+            any_nan = simd_any(any_nan);
+            for (ushort off = 16; off > 0; off >>= 1) {
+                float o_hi = simd_shuffle_down(s_hi, off);
+                float o_lo = simd_shuffle_down(s_lo, off);
+                int o_exp = simd_shuffle_down(s_exp, off);
+                ort_exp_df_add(s_hi, s_lo, s_exp, o_hi, o_lo, o_exp);
+            }
+            if (lane == 0) {
+                if (any_nan || ort_is_nan_bits(s_hi) || ort_is_inf_bits(s_hi) || !(s_hi > 0.0f)) {
+                    row_nan_tg = 1u;
+                    inv_sum_hi_tg = 0.0f;
+                    inv_sum_lo_tg = 0.0f;
+                    inv_sum_exp_tg = 0;
+                    sum_hi_tg = 0.0f;
+                    sum_exp_tg = 0;
+                } else {
+                    float inv_hi = 0.0f;
+                    float inv_lo = 0.0f;
+                    int inv_exp = 0;
+                    ort_exp_df_inv(s_hi, s_lo, s_exp, inv_hi, inv_lo, inv_exp);
+                    row_nan_tg = 0u;
+                    inv_sum_hi_tg = inv_hi;
+                    inv_sum_lo_tg = inv_lo;
+                    inv_sum_exp_tg = inv_exp;
+                    sum_hi_tg = s_hi;
+                    sum_exp_tg = s_exp;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float vs = value_scales[(h / G) * D + d];
+    bool vs_nan = ort_is_nan_bits(vs);
+    bool vs_inf = ort_is_inf_bits(vs);
+    if (row_nan_tg != 0u) {
+        output[(size_t(h) * NQ + row) * D + d] = T(as_type<float>(0x7FC00000u));
+        if (d == 0u) {
+            need_kulisch[size_t(h) * NQ + row] = 0u;
+        }
+        return;
+    }
+    bool row_exact = (row_exact_tg != 0u);
+    OrtScore maximum = {max_tg, max_lo_tg, max_exp_tg};
+    OrtKulisch max_k = row_exact ? ort_kulisch_load_tg(max_acc_tg) : ort_kulisch_neg_inf();
+    bool dim_cancel = false;
+    if (vs_nan) {
+        output[(size_t(h) * NQ + row) * D + d] = T(as_type<float>(0x7FC00000u));
+    } else if (vs_inf) {
+        bool seen_pos = false;
+        bool seen_neg = false;
+        bool inf_nan = false;
+        float ln_sum = (float(sum_exp_tg) + log2(sum_hi_tg)) * 0.69314718f;
+        for (int p = 0; p < PARTITIONS; ++p) {
+            float val = partials[(base + p) * D + d];
+            if (ort_is_nan_bits(val)) {
+                inf_nan = true;
+                break;
+            }
+            if (ort_is_zero_bits(sums[base + p])) {
+                continue;
+            }
+            if (!ort_is_zero_bits(val)) {
+                float min_diff = row_exact
+                    ? ort_kulisch_diff_f32(
+                          ort_kulisch_load(minima_acc + (base + p) * 20),
+                          max_k,
+                          ms_scale_abs,
+                          es_scale)
+                    : ort_score_sub_f32(
+                          {minima[base + p], minima_lo[base + p], minima_exp[base + p]},
+                          maximum);
+                if (min_diff - ln_sum < -745.133219f) {
+                    inf_nan = true;
+                    break;
+                }
+                if (val > 0.0f) {
+                    seen_pos = true;
+                } else {
+                    seen_neg = true;
+                }
+            }
+        }
+        if (inf_nan || (seen_pos && seen_neg) || (!seen_pos && !seen_neg)) {
+            output[(size_t(h) * NQ + row) * D + d] = T(as_type<float>(0x7FC00000u));
+        } else {
+            output[(size_t(h) * NQ + row) * D + d] = T((seen_pos ? 1.0f : -1.0f) * vs);
+        }
+    } else {
+        int e_vs = 0;
+        float m_vs = ort_unpack_finite_f32(vs, e_vs);
+        float res = 0.0f;
+        bool val_nan = false;
+        if (!ort_is_zero_bits(m_vs) && !ort_is_zero_bits(inv_sum_hi_tg)) {
+            float acc_hi = 0.0f;
+            float acc_lo = 0.0f;
+            int acc_exp = 0;
+            float max_part_log2 = 0.0f;
+            bool has_nz_part = false;
+            for (int p = 0; p < PARTITIONS; ++p) {
+                float sp_hi = sums[base + p];
+                if (!ort_is_zero_bits(sp_hi)) {
+                    bool p_cancel = (partial_cancelled[base + p] != 0u);
+                    float val_hi = partials[(base + p) * D + d];
+                    float val_lo = partials_lo[(base + p) * D + d];
+                    if (ort_is_nan_bits(val_hi) || ort_is_nan_bits(val_lo)) {
+                        val_nan = true;
+                        dim_cancel = false;
+                        break;
+                    }
+                    if (p_cancel || !ort_is_zero_bits(val_hi)) {
+                        float2 diff_df = row_exact
+                            ? ort_kulisch_diff_df(
+                                  ort_kulisch_load(maxima_acc + (base + p) * 20),
+                                  max_k,
+                                  ms_scale_abs,
+                                  es_scale)
+                            : ort_score_sub_df(
+                                  {maxima[base + p], maxima_lo[base + p], maxima_exp[base + p]},
+                                  maximum);
+                        if (diff_df.x > -100000.0f) {
+                            float f_hi = 0.0f;
+                            float f_lo = 0.0f;
+                            int f_exp = 0;
+                            ort_exp_scaled_df(diff_df, f_hi, f_lo, f_exp);
+                            if (p_cancel && !ort_is_zero_bits(f_hi)
+                                && (f_exp - sum_exp_tg + e_vs >= -200)) {
+                                dim_cancel = true;
+                            }
+                            if (!ort_is_zero_bits(val_hi)) {
+                                int val_exp = partials_exp[(base + p) * D + d];
+                                if (!ort_is_zero_bits(f_hi)
+                                    && (val_exp + f_exp) - sum_exp_tg + e_vs >= -170) {
+                                    ort_exp_df_mul_df(val_hi, val_lo, val_exp, f_hi, f_lo, f_exp);
+                                    if (!ort_is_zero_bits(val_hi)) {
+                                        float part_log2 = float(val_exp) + log2(fabs(val_hi));
+                                        max_part_log2 = has_nz_part
+                                            ? max(max_part_log2, part_log2)
+                                            : part_log2;
+                                        has_nz_part = true;
+                                    }
+                                    ort_exp_df_add(acc_hi, acc_lo, acc_exp, val_hi, val_lo, val_exp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            constexpr float CANCEL_THRESH = (sizeof(T) == 2) ? 20.0f : 14.0f;
+            if (!val_nan && has_nz_part && max_part_log2 > -350.0f) {
+                if (ort_is_zero_bits(acc_hi)
+                    || (max_part_log2 - (float(acc_exp) + log2(fabs(acc_hi))) > CANCEL_THRESH)) {
+                    dim_cancel = true;
+                }
+            }
+            if (!val_nan && !ort_is_zero_bits(acc_hi)) {
+                ort_exp_df_mul_df(acc_hi, acc_lo, acc_exp, inv_sum_hi_tg, inv_sum_lo_tg, inv_sum_exp_tg);
+                ort_exp_df_mul_df(acc_hi, acc_lo, acc_exp, m_vs, 0.0f, e_vs);
+                res = ort_safe_ldexp(acc_hi + acc_lo, acc_exp);
+            }
+        }
+        output[(size_t(h) * NQ + row) * D + d] =
+            val_nan ? T(as_type<float>(0x7FC00000u)) : T(res);
+    }
+    bool sg_any = simd_any(dim_cancel);
+    if (lane == 0u) {
+        sg_cancel_tg[sg] = uchar(sg_any ? 1u : 0u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d == 0u) {
+        uchar any_c = 0u;
+        for (int i = 0; i < 8; ++i) {
+            any_c |= sg_cancel_tg[i];
+        }
+        need_kulisch[size_t(h) * NQ + row] = any_c;
+    }
+"#;
+
+const INT8_SDPA_POST: &str = r#"
+    constexpr int D = 256, KV = 4, H = 24, BLOCK = 256, E = D / 32;
+    uint h = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint lane = thread_index_in_simdgroup;
+    uint kh = h / (H / KV);
+    size_t q_base = (size_t(h) * NQ + row) * D;
+    if (OVERLAY_MODE != 0) {
+        if (need_kulisch[size_t(h) * NQ + row] == 0) {
+            for (int j = 0; j < E; ++j) {
+                uint d = lane * E + j;
+                output[q_base + d] = T(sdpa_out[q_base + d]);
+            }
+            return;
+        }
+    }
+    float scale_val = as_type<float>(SCALE_BITS);
+
+    bool local_bad = ort_is_nan_bits(scale_val)
+        || ort_is_inf_bits(scale_val)
+        || ort_is_subnormal_bits(scale_val)
+        || (!ort_is_zero_bits(scale_val) && (fabs(scale_val) < 1e-10f || fabs(scale_val) > 1e10f));
+    float qv[E];
+    float ks[E];
+    float vs[E];
+    float local_max_vs = 0.0f;
+    float local_l1 = 0.0f;
+    for (int j = 0; j < E; ++j) {
+        uint d = lane * E + j;
+        float q_d = float(query[q_base + d]);
+        float ks_d = key_scales[kh * D + d];
+        float vs_d = value_scales[kh * D + d];
+        qv[j] = q_d;
+        ks[j] = ks_d;
+        vs[j] = vs_d;
+        if (((as_type<uint>(q_d) & 0x7FFFFFFFu) >= 0x7F800000u)
+            || ort_is_subnormal_bits(q_d)
+            || fabs(q_d) > 1e10f) {
+            local_bad = true;
+        }
+        if (((as_type<uint>(ks_d) & 0x7FFFFFFFu) >= 0x7F800000u)
+            || ort_is_subnormal_bits(ks_d)
+            || (!ort_is_zero_bits(ks_d) && (fabs(ks_d) < 1e-10f || fabs(ks_d) > 1e10f))) {
+            local_bad = true;
+        }
+        if (((as_type<uint>(vs_d) & 0x7FFFFFFFu) >= 0x7F800000u)
+            || ort_is_subnormal_bits(vs_d)
+            || (!ort_is_zero_bits(vs_d) && fabs(vs_d) < 1e-30f)) {
+            local_bad = true;
+        } else {
+            local_max_vs = max(local_max_vs, fabs(vs_d));
+        }
+        float prod = (q_d * ks_d) * scale_val;
+        if (((as_type<uint>(prod) & 0x7FFFFFFFu) >= 0x7F800000u)
+            || ort_is_subnormal_bits(prod)
+            || (!ort_is_zero_bits(q_d) && !ort_is_zero_bits(ks_d)
+                && !ort_is_zero_bits(scale_val)
+                && (ort_is_zero_bits(prod) || fabs(prod) < 1e-35f))) {
+            local_bad = true;
+        }
+        local_l1 += fabs(prod);
+    }
+    float max_vs = simd_max(local_max_vs);
+    float row_l1 = 127.0f * simd_sum(local_l1);
+    if (max_vs > 0.5f || row_l1 > 2048.0f || (row_l1 * max_vs) > 256.0f) {
+        local_bad = true;
+    }
+    if (OVERLAY_MODE == 0 && !simd_any(local_bad)) {
+        for (int j = 0; j < E; ++j) {
+            uint d = lane * E + j;
+            output[q_base + d] = T(float(sdpa_out[q_base + d]) * vs[j]);
+        }
+        return;
+    }
+
+    int past = position[0];
+    int total = past + int(row) + 1;
+    size_t table_base = size_t(position[1]) * table_shape[1];
+    float out_hi[E] = {};
+    float out_lo[E] = {};
+    int out_exp[E] = {};
+    float max_term_log2[E] = {};
+    uchar has_nz_term[E] = {};
+    uchar v_flags[E] = {};
+    threadgroup uint max_acc_tg[20];
+    threadgroup uint min_acc_tg[20];
+    if (lane == 0) {
+        ort_kulisch_store_tg(max_acc_tg, ort_kulisch_neg_inf());
+        ort_kulisch_store_tg(min_acc_tg, ort_kulisch_pos_inf());
+    }
+    float sum_hi = 0.0f;
+    float sum_lo = 0.0f;
+    int sum_exp = 0;
+    bool has_nan = false;
+    bool s_nan = ort_is_nan_bits(scale_val);
+    bool s_inf = ort_is_inf_bits(scale_val);
+    bool s_neg = (as_type<uint>(scale_val) & 0x80000000u) != 0u;
+    int es = 0;
+    float ms_abs = (!s_nan && !s_inf && !ort_is_zero_bits(scale_val))
+        ? fabs(ort_unpack_finite_f32(scale_val, es))
+        : 0.0f;
+
+    for (int token = 0; token < total; ++token) {
+        bool from_cache = token < past;
+        size_t kv_off;
+        if (from_cache) {
+            int page = table[table_base + token / BLOCK];
+            kv_off = ((size_t(page) * BLOCK + token % BLOCK) * KV + kh) * D;
+        } else {
+            kv_off = (size_t(token - past) * KV + kh) * D;
+        }
+        float v[E];
+        bool l_nan = false;
+        bool l_pinf = false;
+        bool l_ninf = false;
+        bool l_fin = false;
+        long acc[19] = {};
+        for (int j = 0; j < E; ++j) {
+            uint d = lane * E + j;
+            int ki = from_cache ? int(keys[kv_off + d]) : int(new_key[kv_off + d]);
+            v[j] = from_cache ? float(values[kv_off + d]) : float(new_value[kv_off + d]);
+            float q_d = qv[j];
+            float ks_d = ks[j];
+            bool c_nan = s_nan || ort_is_nan_bits(ks_d) || ort_is_nan_bits(q_d);
+            bool c_inf = s_inf || ort_is_inf_bits(ks_d) || ort_is_inf_bits(q_d);
+            bool c_zero = ort_is_zero_bits(scale_val) || ort_is_zero_bits(ks_d)
+                || ort_is_zero_bits(q_d) || (ki == 0);
+            if (c_nan || (c_inf && c_zero)) {
+                l_nan = true;
+            } else if (c_inf) {
+                uint sign = (as_type<uint>(scale_val) ^ as_type<uint>(ks_d)
+                             ^ as_type<uint>(q_d) ^ ((ki < 0) ? 0x80000000u : 0u))
+                    & 0x80000000u;
+                if (sign != 0u) {
+                    l_ninf = true;
+                } else {
+                    l_pinf = true;
+                }
+            } else if (!c_zero) {
+                ort_kulisch_add_term(acc, q_d, ks_d, ki);
+                l_fin = true;
+            }
+        }
+        bool g_nan = simd_any(l_nan);
+        bool g_pinf = simd_any(l_pinf);
+        bool g_ninf = simd_any(l_ninf);
+        bool g_fin = simd_any(l_fin);
+        if (has_nan || g_nan || (g_pinf && g_ninf)) {
+            has_nan = true;
+            continue;
+        }
+        if (g_ninf) {
+            for (int j = 0; j < E; ++j) {
+                v_flags[j] |= 1u;
+            }
+            continue;
+        }
+        if (!g_pinf && g_fin) {
+            for (int i = 0; i < 19; ++i) {
+                acc[i] = ort_simd_sum_long(acc[i]);
+            }
+        }
+        float l_span_nat = 0.0f;
+        float l_diff_hi = 0.0f;
+        float l_diff_lo = 0.0f;
+        float l_prev_diff_hi = 0.0f;
+        float l_prev_diff_lo = 0.0f;
+        int l_flags = 0;
+        if (lane == 0) {
+            OrtKulisch dot_k = g_pinf
+                ? ort_kulisch_pos_inf()
+                : (g_fin ? ort_kulisch_from_acc(acc, s_neg) : ort_kulisch_zero());
+            OrtKulisch prev_max_k = ort_kulisch_load_tg(max_acc_tg);
+            OrtKulisch prev_min_k = ort_kulisch_load_tg(min_acc_tg);
+            OrtKulisch next_max_k = ort_kulisch_gt(dot_k, prev_max_k) ? dot_k : prev_max_k;
+            OrtKulisch next_min_k = ort_kulisch_lt(dot_k, prev_min_k) ? dot_k : prev_min_k;
+            bool next_max_fin = ort_kulisch_is_finite(next_max_k);
+            bool next_min_fin = ort_kulisch_is_finite(next_min_k);
+            l_span_nat = (next_max_fin && next_min_fin)
+                ? ort_kulisch_diff_f32(next_max_k, next_min_k, ms_abs, es)
+                : 0.0f;
+            float2 l_diff = ort_kulisch_diff_df(dot_k, next_max_k, ms_abs, es);
+            l_diff_hi = l_diff.x;
+            l_diff_lo = l_diff.y;
+            bool prev_is_neg_inf = ort_kulisch_is_neg_inf(prev_max_k);
+            float2 l_prev_diff = prev_is_neg_inf
+                ? float2(0.0f, 0.0f)
+                : ort_kulisch_diff_df(prev_max_k, next_max_k, ms_abs, es);
+            l_prev_diff_hi = l_prev_diff.x;
+            l_prev_diff_lo = l_prev_diff.y;
+            l_flags = (next_max_fin ? 1 : 0) | (next_min_fin ? 2 : 0)
+                | (prev_is_neg_inf ? 4 : 0)
+                | (ort_kulisch_eq(prev_max_k, next_max_k) ? 8 : 0);
+            ort_kulisch_store_tg(max_acc_tg, next_max_k);
+            ort_kulisch_store_tg(min_acc_tg, next_min_k);
+        }
+        float span_nat = simd_broadcast(l_span_nat, 0);
+        float2 diff_df = float2(
+            simd_broadcast(l_diff_hi, 0),
+            simd_broadcast(l_diff_lo, 0));
+        float2 prev_diff_df = float2(
+            simd_broadcast(l_prev_diff_hi, 0),
+            simd_broadcast(l_prev_diff_lo, 0));
+        int flags = simd_broadcast(l_flags, 0);
+        bool next_max_fin = (flags & 1) != 0;
+        bool next_min_fin = (flags & 2) != 0;
+        bool prev_is_neg_inf = (flags & 4) != 0;
+        bool prev_eq_next = (flags & 8) != 0;
+        if (ort_is_nan_bits(diff_df.x) || ort_is_nan_bits(diff_df.y)) {
+            has_nan = true;
+            continue;
+        }
+        bool zero_weight = (diff_df.x < -745.133219f)
+            || (next_max_fin && next_min_fin && span_nat > 745.133219f);
+        for (int j = 0; j < E; ++j) {
+            v_flags[j] |= zero_weight
+                ? 1u
+                : ((v[j] > 0.0f) ? 2u : ((v[j] < 0.0f) ? 4u : 1u));
+        }
+        float w_hi = 0.0f;
+        float w_lo = 0.0f;
+        int w_exp = 0;
+        ort_exp_scaled_df(diff_df, w_hi, w_lo, w_exp);
+        if (prev_is_neg_inf) {
+            sum_hi = w_hi;
+            sum_lo = w_lo;
+            sum_exp = w_exp;
+            for (int j = 0; j < E; ++j) {
+                out_hi[j] = 0.0f;
+                out_lo[j] = 0.0f;
+                out_exp[j] = 0;
+                if (!ort_is_zero_bits(w_hi) && v[j] != 0.0f) {
+                    max_term_log2[j] = float(w_exp) + log2(w_hi * fabs(v[j]));
+                    has_nz_term[j] = 1u;
+                } else {
+                    max_term_log2[j] = 0.0f;
+                    has_nz_term[j] = 0u;
+                }
+                ort_exp_df_add_scaled_f32(out_hi[j], out_lo[j], out_exp[j], w_hi, w_lo, w_exp, v[j]);
+            }
+        } else {
+            if (!prev_eq_next) {
+                if (ort_is_nan_bits(prev_diff_df.x) || ort_is_nan_bits(prev_diff_df.y)) {
+                    has_nan = true;
+                    continue;
+                }
+                float f_hi = 0.0f;
+                float f_lo = 0.0f;
+                int f_exp = 0;
+                ort_exp_scaled_df(prev_diff_df, f_hi, f_lo, f_exp);
+                ort_exp_df_mul_df(sum_hi, sum_lo, sum_exp, f_hi, f_lo, f_exp);
+                float shift_log2 = prev_diff_df.x * 1.4426950408889634f;
+                for (int j = 0; j < E; ++j) {
+                    ort_exp_df_mul_df(out_hi[j], out_lo[j], out_exp[j], f_hi, f_lo, f_exp);
+                    if (has_nz_term[j] != 0u) {
+                        max_term_log2[j] += shift_log2;
+                    }
+                }
+            }
+            ort_exp_df_add(sum_hi, sum_lo, sum_exp, w_hi, w_lo, w_exp);
+            for (int j = 0; j < E; ++j) {
+                if (!ort_is_zero_bits(w_hi) && v[j] != 0.0f) {
+                    float t_log2 = float(w_exp) + log2(w_hi * fabs(v[j]));
+                    max_term_log2[j] = (has_nz_term[j] != 0u)
+                        ? max(max_term_log2[j], t_log2)
+                        : t_log2;
+                    if (has_nz_term[j] < 3u) {
+                        has_nz_term[j] += 1u;
+                    }
+                }
+                ort_exp_df_add_scaled_f32(out_hi[j], out_lo[j], out_exp[j], w_hi, w_lo, w_exp, v[j]);
+                if (!ort_is_zero_bits(out_hi[j]) && !ort_is_nan_bits(out_hi[j])) {
+                    float o_log2 = float(out_exp[j]) + log2(fabs(out_hi[j]));
+                    max_term_log2[j] = (has_nz_term[j] != 0u)
+                        ? max(max_term_log2[j], o_log2)
+                        : o_log2;
+                }
+            }
+        }
+    }
+
+    if (has_nan || ort_is_nan_bits(sum_hi) || ort_is_inf_bits(sum_hi) || !(sum_hi > 0.0f)) {
+        for (int j = 0; j < E; ++j) {
+            output[q_base + lane * E + j] = T(as_type<float>(0x7FC00000u));
+        }
+        return;
+    }
+
+    // Detect severe PV cancellation on any finite nonzero value_scales dim and replay
+    // only those dims with exact 320-bit fixed-point exp(-|diff|) and a 448-bit Kulisch
+    // superaccumulator against the final exact max.
+    constexpr float CANCEL_THRESH = (sizeof(T) == 2) ? 20.0f : 14.0f;
+    bool need_kulisch_j[E] = {};
+    bool any_need_kulisch = false;
+    for (int j = 0; j < E; ++j) {
+        float vs_d = vs[j];
+        if (!ort_is_nan_bits(vs_d) && !ort_is_inf_bits(vs_d) && !ort_is_zero_bits(vs_d)
+            && !ort_is_nan_bits(out_hi[j]) && !ort_is_nan_bits(out_lo[j])
+            && has_nz_term[j] >= 2u && max_term_log2[j] > -350.0f) {
+            if (ort_is_zero_bits(out_hi[j])
+                || (max_term_log2[j] - (float(out_exp[j]) + log2(fabs(out_hi[j])))
+                    > CANCEL_THRESH)) {
+                need_kulisch_j[j] = true;
+                any_need_kulisch = true;
+            }
+        }
+    }
+    if (simd_any(any_need_kulisch)) {
+        for (int j = 0; j < E; ++j) {
+            if (!simd_any(need_kulisch_j[j])) {
+                continue;
+            }
+            OrtPvKulisch kacc = {};
+            uint dj = lane * E + j;
+            for (int token = 0; token < total; ++token) {
+                bool from_cache = token < past;
+                size_t kv_off;
+                if (from_cache) {
+                    int page = table[table_base + token / BLOCK];
+                    kv_off = ((size_t(page) * BLOCK + token % BLOCK) * KV + kh) * D;
+                } else {
+                    kv_off = (size_t(token - past) * KV + kh) * D;
+                }
+                bool l_ninf = false;
+                bool l_fin = false;
+                long acc[19] = {};
+                for (int jj = 0; jj < E; ++jj) {
+                    uint d = lane * E + jj;
+                    int ki = from_cache ? int(keys[kv_off + d]) : int(new_key[kv_off + d]);
+                    float q_d = qv[jj];
+                    float ks_d = ks[jj];
+                    bool c_inf = s_inf || ort_is_inf_bits(ks_d) || ort_is_inf_bits(q_d);
+                    bool c_zero = ort_is_zero_bits(scale_val) || ort_is_zero_bits(ks_d)
+                        || ort_is_zero_bits(q_d) || (ki == 0);
+                    if (c_inf && !c_zero) {
+                        uint sign = (as_type<uint>(scale_val) ^ as_type<uint>(ks_d)
+                                     ^ as_type<uint>(q_d) ^ ((ki < 0) ? 0x80000000u : 0u))
+                            & 0x80000000u;
+                        if (sign != 0u) {
+                            l_ninf = true;
+                        }
+                    } else if (!c_zero) {
+                        ort_kulisch_add_term(acc, q_d, ks_d, ki);
+                        l_fin = true;
+                    }
+                }
+                if (simd_any(l_ninf)) {
+                    continue;
+                }
+                bool g_fin = simd_any(l_fin);
+                if (g_fin) {
+                    for (int i = 0; i < 19; ++i) {
+                        acc[i] = ort_simd_sum_long(acc[i]);
+                    }
+                }
+                uint l_ws[12] = {};
+                int l_has_w = 0;
+                if (lane == 0) {
+                    OrtKulisch dot_k = g_fin
+                        ? ort_kulisch_from_acc(acc, s_neg)
+                        : ort_kulisch_zero();
+                    l_has_w = ort_kulisch_exp_neg_diff(
+                        dot_k,
+                        ort_kulisch_load_tg(max_acc_tg),
+                        ms_abs,
+                        es,
+                        l_ws) ? 1 : 0;
+                }
+                if (simd_broadcast(l_has_w, 0) == 0) {
+                    continue;
+                }
+                uint ws[12];
+                for (int i = 0; i < 12; ++i) {
+                    ws[i] = simd_broadcast(l_ws[i], 0);
+                }
+                if (need_kulisch_j[j]) {
+                    int vj = from_cache
+                        ? int(values[kv_off + dj])
+                        : int(new_value[kv_off + dj]);
+                    ort_pv_kulisch_add_int8(kacc, ws, vj);
+                }
+            }
+            if (need_kulisch_j[j]) {
+                ort_pv_kulisch_to_exp_df(kacc, out_hi[j], out_lo[j], out_exp[j]);
+            }
+        }
+    }
+
+    float inv_sum_hi = 0.0f;
+    float inv_sum_lo = 0.0f;
+    int inv_sum_exp = 0;
+    ort_exp_df_inv(sum_hi, sum_lo, sum_exp, inv_sum_hi, inv_sum_lo, inv_sum_exp);
+    float ln_sum = (float(sum_exp) + log2(sum_hi)) * 0.69314718f;
+    float min_minus_max_l = 0.0f;
+    if (lane == 0) {
+        min_minus_max_l = ort_kulisch_diff_f32(
+            ort_kulisch_load_tg(min_acc_tg),
+            ort_kulisch_load_tg(max_acc_tg),
+            ms_abs,
+            es);
+    }
+    float min_minus_max = simd_broadcast(min_minus_max_l, 0);
+    bool underflow_any = min_minus_max - ln_sum < -745.133219f;
+    for (int j = 0; j < E; ++j) {
+        uint d = lane * E + j;
+        float vs_d = vs[j];
+        if (ort_is_nan_bits(vs_d)) {
+            output[q_base + d] = T(as_type<float>(0x7FC00000u));
+        } else if (ort_is_inf_bits(vs_d)) {
+            uchar vf = v_flags[j] | (underflow_any ? 1u : 0u);
+            if (vf == 0u || (vf & 1u) != 0u || (vf & 6u) == 6u) {
+                output[q_base + d] = T(as_type<float>(0x7FC00000u));
+            } else if ((vf & 2u) != 0u) {
+                output[q_base + d] = T(vs_d);
+            } else {
+                output[q_base + d] = T(-vs_d);
+            }
+        } else {
+            int e_vs = 0;
+            float m_vs = ort_unpack_finite_f32(vs_d, e_vs);
+            if (ort_is_nan_bits(out_hi[j]) || ort_is_nan_bits(out_lo[j])) {
+                output[q_base + d] = T(as_type<float>(0x7FC00000u));
+            } else if (ort_is_zero_bits(m_vs) || ort_is_zero_bits(out_hi[j])) {
+                output[q_base + d] = T(0.0f);
+            } else {
+                float r_hi = out_hi[j];
+                float r_lo = out_lo[j];
+                int r_exp = out_exp[j];
+                ort_exp_df_mul_df(r_hi, r_lo, r_exp, inv_sum_hi, inv_sum_lo, inv_sum_exp);
+                ort_exp_df_mul_df(r_hi, r_lo, r_exp, m_vs, 0.0f, e_vs);
+                float res = ort_safe_ldexp(r_hi + r_lo, r_exp);
+                output[q_base + d] = T(res);
+            }
+        }
+    }
+"#;
+
+const INT8_GATHER: &str = include_str!("paged_attention_int8_gather.metal");
+const INT8_DECODE: &str = include_str!("paged_attention_int8_decode.metal");
+const INT8_HEAD: i32 = 256;
+const INT8_HEADS: i32 = 24;
+const INT8_KV_HEADS: i32 = 4;
+const INT8_BLOCK: i32 = 256;
+const INT8_PREFILL_TILED_THRESHOLD: i32 = 2048;
+
+unsafe extern "C" {
+    fn onnxrt_mlx_supports_metal4_nax(stream: mlx::mlx_stream) -> std::ffi::c_int;
+
+    fn onnxrt_mlx_int8_paged_decode_nax(
+        result: *mut mlx::mlx_array,
+        arrays: *const mlx::mlx_array,
+        scale: f32,
+        partitions: std::ffi::c_int,
+        scatter_inplace: std::ffi::c_int,
+        pv_mode: std::ffi::c_int,
+        stream: mlx::mlx_stream,
+        error: *mut std::ffi::c_char,
+        error_len: usize,
+    ) -> std::ffi::c_int;
+
+    fn onnxrt_mlx_int8_paged_prefill_nax(
+        result: *mut mlx::mlx_array,
+        arrays: *const mlx::mlx_array,
+        scale: f32,
+        scatter_inplace: std::ffi::c_int,
+        pv_mode: std::ffi::c_int,
+        stream: mlx::mlx_stream,
+        error: *mut std::ffi::c_char,
+        error_len: usize,
+    ) -> std::ffi::c_int;
+
+    #[cfg(test)]
+    fn onnxrt_mlx_int8_nax_prescale_probe(
+        out_row_scale: *mut mlx::mlx_array,
+        out_need_exact: *mut mlx::mlx_array,
+        query: mlx::mlx_array,
+        key_scales: mlx::mlx_array,
+        value_scales: mlx::mlx_array,
+        scale: f32,
+        is_prefill: std::ffi::c_int,
+        stream: mlx::mlx_stream,
+        error: *mut std::ffi::c_char,
+        error_len: usize,
+    ) -> std::ffi::c_int;
+
+    #[cfg(test)]
+    fn onnxrt_mlx_int8_nax_pv_stats_probe(
+        out_result: *mut mlx::mlx_array,
+        out_pv_stats: *mut mlx::mlx_array,
+        out_need_exact: *mut mlx::mlx_array,
+        arrays: *const mlx::mlx_array,
+        scale: f32,
+        partitions: std::ffi::c_int,
+        scatter_inplace: std::ffi::c_int,
+        is_prefill: std::ffi::c_int,
+        stream: mlx::mlx_stream,
+        error: *mut std::ffi::c_char,
+        error_len: usize,
+    ) -> std::ffi::c_int;
+}
+
+fn c_error_string(buf: &[std::ffi::c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| b as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Return true when the active stream is a GPU with Metal 4.0 NAX support compiled in.
+pub(super) fn supports_metal4_nax(ctx: &TranslationContext) -> bool {
+    gpu_stream(ctx).unwrap_or(false) && unsafe { onnxrt_mlx_supports_metal4_nax(ctx.stream()) != 0 }
+}
+
+fn prepare_nax_inputs(
+    ctx: &mut TranslationContext,
+    arrays: &[mlx::mlx_array; 9],
+    scatter_inplace: bool,
+) -> Result<[mlx::mlx_array; 9], MlxError> {
+    let mut inputs = *arrays;
+    for i in [0, 3, 4, 5, 6, 7, 8] {
+        inputs[i] = ctx.contiguous(inputs[i])?;
+    }
+    if !scatter_inplace {
+        // Preserve zero-copy pointer identity on K/V cache buffers when scattering in place.
+        inputs[1] = ctx.contiguous(inputs[1])?;
+        inputs[2] = ctx.contiguous(inputs[2])?;
+    }
+    Ok(inputs)
+}
+
+fn int8_nax_decode_parts(length: i32) -> i32 {
+    if let Ok(value) = std::env::var("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS")
+        && let Ok(parsed) = value.parse::<i32>()
+        && (1..=64).contains(&parsed)
+    {
+        return parsed;
+    }
+    if length <= 1024 {
+        5
+    } else if length <= 32768 {
+        10
+    } else if length <= 163840 {
+        20
+    } else {
+        40
+    }
+}
+
+fn int8_nax_prefill_enabled() -> bool {
+    !matches!(
+        std::env::var("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX")
+            .ok()
+            .as_deref(),
+        Some("0") | Some("gather")
+    )
+}
+
+fn try_inspect_materialized_f32_scales<T>(
+    ctx: &TranslationContext,
+    arr: mlx::mlx_array,
+    expected: usize,
+    predicate: impl FnOnce(&[f32]) -> T,
+) -> Option<T> {
+    if ctx.dtype_of(arr) != mlx::mlx_dtype__MLX_FLOAT32
+        || unsafe { mlx::mlx_array_size(arr) } != expected
+    {
+        return None;
+    }
+    let mut available = false;
+    let mut row_contiguous = false;
+    if unsafe { mlx::_mlx_array_is_available(&mut available, arr) } != 0
+        || !available
+        || unsafe { mlx::_mlx_array_is_row_contiguous(&mut row_contiguous, arr) } != 0
+        || !row_contiguous
+    {
+        return None;
+    }
+    let ptr = unsafe { mlx::mlx_array_data_float32(arr) };
+    if ptr.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, expected) };
+    Some(predicate(slice))
+}
+
+fn inspect_materialized_f32_scales(
+    ctx: &TranslationContext,
+    arr: mlx::mlx_array,
+    expected: usize,
+    predicate: impl FnOnce(&[f32]) -> bool,
+) -> bool {
+    try_inspect_materialized_f32_scales(ctx, arr, expected, predicate).unwrap_or(false)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Int8NaxScaleMode {
+    Unsafe,
+    Fast,
+    ExactPv,
+    FastConditional,
+}
+
+impl Int8NaxScaleMode {
+    fn pv_mode_arg(self) -> std::ffi::c_int {
+        match self {
+            Self::Fast => 0,
+            Self::ExactPv => 1,
+            Self::FastConditional => 2,
+            Self::Unsafe => unreachable!("Unsafe must not dispatch to NAX"),
+        }
+    }
+}
+
+/// Classify FP32 INT8 scale tensors for Metal 4 NAX:
+/// - `Unsafe`: wrong dtype/size, or materialized non-finite/extreme `key_scales` (per-KV-head
+///   dynamic range exceeding `1024x`) — routes to the compensated portable kernel.
+/// - `Fast`: materialized finite `value_scales` with `|value_scales| <= 1.0` (runs the NAX
+///   hot path with tile-wise 48-bit compensated PV and 2-pass `t_prob_lo` tensor-op PV when
+///   `|value_scales| > 0.004`, and zero overlay overhead).
+/// - `ExactPv`: materialized non-finite or `|value_scales| > 1.0` (routes inside the NAX
+///   primitive to the compensated double-float PV path while preserving in-place GPU scatter).
+/// - `FastConditional`: lazy/non-contiguous `value_scales` (runs the NAX hot path and lets
+///   the GPU prescale kernel trigger the exact DF overlay only for rows with `|vs| > 1.0` or
+///   non-finite scales, without a host sync).
+fn int8_scales_nax_mode(
+    ctx: &TranslationContext,
+    key_scales: mlx::mlx_array,
+    value_scales: mlx::mlx_array,
+    scale: f32,
+) -> Int8NaxScaleMode {
+    const MIN_NAX_KEY_SCALE: f32 = 1e-30;
+    const MAX_NAX_KEY_SCALE: f32 = 1e30;
+    const MIN_FAST_KEY_SCALE: f32 = 1e-12;
+    const MAX_FAST_KEY_SCALE: f32 = 1e12;
+    const MAX_HEAD_SCALE_RATIO: f32 = 1024.0;
+    const MIN_FAST_SCALE: f32 = 1e-12;
+    const MAX_FAST_SCALE: f32 = 1e12;
+    const MAX_FAST_KEY_SCALE_PRODUCT: f32 = 64.0;
+    const MIN_FAST_VALUE_SCALE: f32 = 1e-30;
+    const MAX_FAST_VALUE_SCALE: f32 = 1.0;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum KeyState {
+        Unsafe,
+        Conditional,
+        Fast,
+    }
+    let head = INT8_HEAD as usize;
+    let expected = (INT8_KV_HEADS as usize) * head;
+    if ctx.dtype_of(key_scales) != mlx::mlx_dtype__MLX_FLOAT32
+        || ctx.dtype_of(value_scales) != mlx::mlx_dtype__MLX_FLOAT32
+        || unsafe { mlx::mlx_array_size(key_scales) } != expected
+        || unsafe { mlx::mlx_array_size(value_scales) } != expected
+    {
+        return Int8NaxScaleMode::Unsafe;
+    }
+    let scale_fast = scale.is_finite()
+        && scale > 0.0
+        && !scale.is_subnormal()
+        && (MIN_FAST_SCALE..=MAX_FAST_SCALE).contains(&scale);
+    let key_state = try_inspect_materialized_f32_scales(ctx, key_scales, expected, |slice| {
+        let mut all_fast = scale_fast;
+        for kh_scales in slice.chunks_exact(head) {
+            let mut min_nz = f32::INFINITY;
+            let mut max_abs = 0.0f32;
+            for &s in kh_scales {
+                if !s.is_finite() || s.is_subnormal() {
+                    return KeyState::Unsafe;
+                }
+                let a = s.abs();
+                if a > 0.0 {
+                    if !(MIN_NAX_KEY_SCALE..=MAX_NAX_KEY_SCALE).contains(&a) {
+                        return KeyState::Unsafe;
+                    }
+                    if !(MIN_FAST_KEY_SCALE..=MAX_FAST_KEY_SCALE).contains(&a) {
+                        all_fast = false;
+                    }
+                    min_nz = min_nz.min(a);
+                    max_abs = max_abs.max(a);
+                }
+            }
+            if max_abs > 0.0 {
+                if max_abs > min_nz * MAX_HEAD_SCALE_RATIO {
+                    return KeyState::Unsafe;
+                }
+                if all_fast && max_abs * scale > MAX_FAST_KEY_SCALE_PRODUCT {
+                    all_fast = false;
+                }
+            }
+        }
+        if all_fast {
+            KeyState::Fast
+        } else {
+            KeyState::Conditional
+        }
+    });
+    if key_state == Some(KeyState::Unsafe) {
+        return Int8NaxScaleMode::Unsafe;
+    }
+    let value_state = try_inspect_materialized_f32_scales(ctx, value_scales, expected, |slice| {
+        slice.iter().all(|&s| {
+            s.is_finite()
+                && !s.is_subnormal()
+                && (s == 0.0 || (MIN_FAST_VALUE_SCALE..=MAX_FAST_VALUE_SCALE).contains(&s.abs()))
+        })
+    });
+    match (key_state, value_state) {
+        (Some(KeyState::Fast), Some(true)) => Int8NaxScaleMode::Fast,
+        (_, Some(false)) => Int8NaxScaleMode::ExactPv,
+        _ => Int8NaxScaleMode::FastConditional,
+    }
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let frac = u32::from(bits & 0x03FF);
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut f = frac;
+            let mut e: u32 = 127 - 14;
+            while (f & 0x0400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((f & 0x03FF) << 13)
+        }
+    } else if exp == 0x1F {
+        sign | (0xFF << 23) | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// Return true when `INT8_GATHER` + MLX FP32 SDPA + `INT8_SDPA_POST` can execute without
+/// intermediate FP32 key-dequantization overflow/underflow, cross-channel QK cancellation,
+/// deep-sink probability underflow, or `0 * inf` value-scale corruption. When `query` is lazy
+/// or non-contiguous, `INT8_SDPA_POST` enforces the same per-row L1/finiteness guard on GPU.
+fn int8_gather_sdpa_safe(
+    ctx: &TranslationContext,
+    query: mlx::mlx_array,
+    key_scales: mlx::mlx_array,
+    value_scales: mlx::mlx_array,
+    scale: f32,
+) -> bool {
+    const MIN_SAFE_SCALE: f32 = 1e-10;
+    const MAX_SAFE_SCALE: f32 = 1e10;
+    const MAX_HEAD_SCALE_RATIO: f32 = 1024.0;
+    const MIN_SAFE_VALUE_SCALE: f32 = 1e-30;
+    const MAX_SAFE_VALUE_SCALE: f32 = 0.5;
+    const MAX_SAFE_QUERY: f32 = 1e10;
+    const MIN_SAFE_PROD: f32 = 1e-35;
+    const MAX_SAFE_ROW_L1: f32 = 2048.0;
+    const MAX_SAFE_L1_VS: f32 = 256.0;
+    if !scale.is_finite()
+        || (scale != 0.0 && !(MIN_SAFE_SCALE..=MAX_SAFE_SCALE).contains(&scale.abs()))
+    {
+        return false;
+    }
+    let head = INT8_HEAD as usize;
+    let kv_heads = INT8_KV_HEADS as usize;
+    let expected = kv_heads * head;
+    let mut max_vs = [0.0f32; INT8_KV_HEADS as usize];
+    let value_ok = inspect_materialized_f32_scales(ctx, value_scales, expected, |slice| {
+        for (kh, vs_head) in slice.chunks_exact(head).enumerate() {
+            let mut m = 0.0f32;
+            for &s in vs_head {
+                if !s.is_finite()
+                    || s.is_subnormal()
+                    || (s != 0.0 && s.abs() < MIN_SAFE_VALUE_SCALE)
+                    || s.abs() > MAX_SAFE_VALUE_SCALE
+                {
+                    return false;
+                }
+                m = m.max(s.abs());
+            }
+            max_vs[kh] = m;
+        }
+        true
+    });
+    if !value_ok {
+        return false;
+    }
+    let mut ks_buf = [0.0f32; (INT8_KV_HEADS * INT8_HEAD) as usize];
+    let key_ok = inspect_materialized_f32_scales(ctx, key_scales, expected, |slice| {
+        for kh_scales in slice.chunks_exact(head) {
+            let mut min_nz = f32::INFINITY;
+            let mut max_abs = 0.0f32;
+            for &s in kh_scales {
+                if !s.is_finite() {
+                    return false;
+                }
+                let a = s.abs();
+                if a > 0.0 {
+                    if !(MIN_SAFE_SCALE..=MAX_SAFE_SCALE).contains(&a) {
+                        return false;
+                    }
+                    min_nz = min_nz.min(a);
+                    max_abs = max_abs.max(a);
+                }
+            }
+            if max_abs > 0.0 && max_abs > min_nz * MAX_HEAD_SCALE_RATIO {
+                return false;
+            }
+        }
+        ks_buf.copy_from_slice(slice);
+        true
+    });
+    if !key_ok {
+        return false;
+    }
+
+    let mut available = false;
+    let mut row_contiguous = false;
+    if unsafe { mlx::_mlx_array_is_available(&mut available, query) } != 0
+        || !available
+        || unsafe { mlx::_mlx_array_is_row_contiguous(&mut row_contiguous, query) } != 0
+        || !row_contiguous
+    {
+        return true;
+    }
+    let heads = INT8_HEADS as usize;
+    let gqa = heads / kv_heads;
+    let q_size = unsafe { mlx::mlx_array_size(query) };
+    if q_size == 0 || !q_size.is_multiple_of(heads * head) {
+        return false;
+    }
+    let nq = q_size / (heads * head);
+    let q_dtype = ctx.dtype_of(query);
+    let check_rows = |read_q: &dyn Fn(usize) -> f32| -> bool {
+        for h in 0..heads {
+            let kh = h / gqa;
+            let ks_row = &ks_buf[kh * head..(kh + 1) * head];
+            let mvs = max_vs[kh];
+            for r in 0..nq {
+                let row_off = (h * nq + r) * head;
+                let mut row_l1 = 0.0f32;
+                for (d, &ks) in ks_row.iter().enumerate() {
+                    let qv = read_q(row_off + d);
+                    if !qv.is_finite() || qv.is_subnormal() || qv.abs() > MAX_SAFE_QUERY {
+                        return false;
+                    }
+                    let prod = (qv * ks) * scale;
+                    if !prod.is_finite() || prod.is_subnormal() {
+                        return false;
+                    }
+                    if qv != 0.0 && ks != 0.0 && scale != 0.0 && prod.abs() < MIN_SAFE_PROD {
+                        return false;
+                    }
+                    row_l1 += prod.abs();
+                }
+                let l1_score = 127.0 * row_l1;
+                if !l1_score.is_finite()
+                    || l1_score > MAX_SAFE_ROW_L1
+                    || l1_score * mvs > MAX_SAFE_L1_VS
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    if q_dtype == mlx::mlx_dtype__MLX_FLOAT32 {
+        let ptr = unsafe { mlx::mlx_array_data_float32(query) };
+        if ptr.is_null() {
+            return false;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, q_size) };
+        check_rows(&|i| slice[i])
+    } else if q_dtype == mlx::mlx_dtype__MLX_FLOAT16 {
+        let ptr = unsafe { mlx::mlx_array_data_uint8(query) };
+        if ptr.is_null() {
+            return false;
+        }
+        let raw = unsafe { std::slice::from_raw_parts(ptr, q_size * 2) };
+        check_rows(&|i| f16_bits_to_f32(u16::from_ne_bytes([raw[2 * i], raw[2 * i + 1]])))
+    } else if q_dtype == mlx::mlx_dtype__MLX_BFLOAT16 {
+        let ptr = unsafe { mlx::mlx_array_data_uint8(query) };
+        if ptr.is_null() {
+            return false;
+        }
+        let raw = unsafe { std::slice::from_raw_parts(ptr, q_size * 2) };
+        check_rows(&|i| {
+            f32::from_bits(u32::from(u16::from_ne_bytes([raw[2 * i], raw[2 * i + 1]])) << 16)
+        })
+    } else {
+        false
+    }
+}
+
+/// Direct paged INT8 attention for Qwen3.8 head geometry (`H=24, KV=4, D=256, BLOCK=256`).
+///
+/// Returns `(output, scattered_on_gpu)`:
+/// - On Metal 4.0 NAX GPUs (M5+), dispatches the AOT-compiled NAX decode (`queries <= 8`) or
+///   NAX prefill (`queries > 8, length >= 2048`) primitive, optionally scattering the newly
+///   quantized INT8 KV rows into the unified-memory cache in place on the GPU.
+/// - Otherwise falls back to the portable Metal 3.x INT8 decode or INT8 gather + fused SDPA
+///   path (`scattered_on_gpu == false`).
+pub(super) fn int8_attention(
+    ctx: &mut TranslationContext,
+    arrays: &[mlx::mlx_array; 9],
+    queries: i32,
+    length: i32,
+    scale: f32,
+    scatter_inplace: bool,
+) -> Result<(mlx::mlx_array, bool), MlxError> {
+    let names = [
+        "query",
+        "keys",
+        "values",
+        "table",
+        "new_key",
+        "new_value",
+        "position",
+        "key_scales",
+        "value_scales",
+    ];
+    let query_is_f16 = ctx.dtype_of(arrays[0]) == mlx::mlx_dtype__MLX_FLOAT16;
+    let nax_mode = if query_is_f16 {
+        int8_scales_nax_mode(ctx, arrays[7], arrays[8], scale)
+    } else {
+        Int8NaxScaleMode::Unsafe
+    };
+    if queries > 8 {
+        if length >= INT8_PREFILL_TILED_THRESHOLD
+            && supports_metal4_nax(ctx)
+            && int8_nax_prefill_enabled()
+            && nax_mode != Int8NaxScaleMode::Unsafe
+        {
+            let inputs = prepare_nax_inputs(ctx, arrays, scatter_inplace)?;
+            let mut out = unsafe { mlx::mlx_array_new() };
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                onnxrt_mlx_int8_paged_prefill_nax(
+                    &mut out,
+                    inputs.as_ptr(),
+                    scale,
+                    i32::from(scatter_inplace),
+                    nax_mode.pv_mode_arg(),
+                    ctx.stream(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                unsafe { mlx::mlx_array_free(out) };
+                let detail = c_error_string(&err_buf);
+                return Err(format!(
+                    "PagedAttention: INT8 NAX prefill failed (status {rc}, length {length}): {detail}"
+                ));
+            }
+            #[cfg(test)]
+            TEST_INT8_NAX_PREFILL_DISPATCHES.with(|c| c.set(c.get() + 1));
+            return Ok((ctx.keep(crate::mlx::Array::from_raw(out)), scatter_inplace));
+        }
+        if int8_gather_sdpa_safe(ctx, arrays[0], arrays[7], arrays[8], scale) {
+            #[cfg(test)]
+            TEST_INT8_GATHER_DISPATCHES.with(|c| c.set(c.get() + 1));
+            // Run the gather + SDPA fallback in FP32 and apply `value_scales` (plus a per-row
+            // exact DF guard for lazy cancelling/extreme queries) in a single post-SDPA kernel.
+            let gathered = dispatch(
+                ctx,
+                c"onnxrt_mlx_int8_paged_gather",
+                INT8_GATHER,
+                &names[1..8],
+                &arrays[1..8],
+                &[(c"LENGTH", length)],
+                &[
+                    (
+                        "out_key",
+                        vec![1, INT8_KV_HEADS, length, INT8_HEAD],
+                        mlx::mlx_dtype__MLX_FLOAT32,
+                    ),
+                    (
+                        "out_value",
+                        vec![1, INT8_KV_HEADS, length, INT8_HEAD],
+                        mlx::mlx_dtype__MLX_FLOAT32,
+                    ),
+                ],
+                [INT8_HEAD * INT8_KV_HEADS, length, 1],
+                [256, 1, 1],
+            )?;
+            let query_sdpa = ctx.astype(arrays[0], mlx::mlx_dtype__MLX_FLOAT32)?;
+            let empty = mlx::mlx_array_ {
+                ctx: std::ptr::null_mut(),
+            };
+            let force_fused = length >= INT8_PREFILL_TILED_THRESHOLD;
+            let out = ctx.emit(|res, st| unsafe {
+                mlx::mlx_fast_scaled_dot_product_attention(
+                    res,
+                    query_sdpa,
+                    gathered[0],
+                    gathered[1],
+                    scale,
+                    c"causal".as_ptr(),
+                    empty,
+                    empty,
+                    force_fused,
+                    st,
+                )
+            })?;
+            let post_inputs = [
+                out, arrays[0], arrays[1], arrays[2], arrays[3], arrays[4], arrays[5], arrays[6],
+                arrays[7], arrays[8], arrays[6],
+            ];
+            let post = dispatch_with_header(
+                ctx,
+                c"onnxrt_mlx_int8_paged_sdpa_post",
+                INT8_SDPA_POST,
+                INT8_DF_HEADER,
+                &[
+                    "sdpa_out",
+                    "query",
+                    "keys",
+                    "values",
+                    "table",
+                    "new_key",
+                    "new_value",
+                    "position",
+                    "key_scales",
+                    "value_scales",
+                    "need_kulisch",
+                ],
+                &post_inputs,
+                &[
+                    (c"NQ", queries),
+                    (c"SCALE_BITS", scale.to_bits() as i32),
+                    (c"OVERLAY_MODE", 0),
+                ],
+                &[(
+                    "output",
+                    vec![1, INT8_HEADS, queries, INT8_HEAD],
+                    ctx.dtype_of(arrays[0]),
+                )],
+                [INT8_HEADS * 32, queries, 1],
+                [32, 1, 1],
+            )?;
+            return Ok((post[0], false));
+        }
+    } else {
+        let nax_decode_enabled = supports_metal4_nax(ctx)
+            && !std::env::var_os("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX").is_some_and(|v| v == "0")
+            && nax_mode != Int8NaxScaleMode::Unsafe;
+        if nax_decode_enabled {
+            let inputs = prepare_nax_inputs(ctx, arrays, scatter_inplace)?;
+            let parts = int8_nax_decode_parts(length);
+            let mut out = unsafe { mlx::mlx_array_new() };
+            let mut err_buf = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                onnxrt_mlx_int8_paged_decode_nax(
+                    &mut out,
+                    inputs.as_ptr(),
+                    scale,
+                    parts,
+                    i32::from(scatter_inplace),
+                    nax_mode.pv_mode_arg(),
+                    ctx.stream(),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                unsafe { mlx::mlx_array_free(out) };
+                let detail = c_error_string(&err_buf);
+                return Err(format!(
+                    "PagedAttention: INT8 NAX decode failed (status {rc}, queries {queries}, length {length}): {detail}"
+                ));
+            }
+            #[cfg(test)]
+            TEST_INT8_NAX_DECODE_DISPATCHES.with(|c| c.set(c.get() + 1));
+            return Ok((ctx.keep(crate::mlx::Array::from_raw(out)), scatter_inplace));
+        }
+    }
+
+    let contiguous = queries <= 8
+        && std::env::var_os("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE")
+            .is_some_and(|v| v != "0" && !v.is_empty());
+    let parts = if queries > 8 {
+        let bytes_per_part =
+            3usize * (INT8_HEADS as usize) * (queries as usize) * (INT8_HEAD as usize) * 4;
+        let max_parts = ((32 * 1024 * 1024) / bytes_per_part.max(1)).clamp(1, 64) as i32;
+        max_parts.min(((length + INT8_BLOCK - 1) / INT8_BLOCK).max(1))
+    } else if contiguous {
+        ((length - 1) / (INT8_BLOCK * 32) + 1) * 32
+    } else if length <= 16384 {
+        128
+    } else if length <= 65536 {
+        256
+    } else {
+        512
+    };
+    let tg_rows = queries.min(8);
+    let grid_y = ((queries + tg_rows - 1) / tg_rows) * tg_rows;
+    let templates = [
+        (c"NQ", queries),
+        (c"TG_ROWS", tg_rows),
+        (c"PARTITIONS", parts),
+        (c"CONTIGUOUS", i32::from(contiguous)),
+        (c"SCALE_BITS", scale.to_bits() as i32),
+    ];
+    let partials = dispatch_with_header(
+        ctx,
+        c"onnxrt_mlx_int8_paged_decode",
+        INT8_DECODE,
+        INT8_DF_HEADER,
+        &names,
+        arrays,
+        &templates,
+        &[
+            (
+                "output",
+                vec![INT8_HEADS, queries, parts, INT8_HEAD],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ),
+            (
+                "output_lo",
+                vec![INT8_HEADS, queries, parts, INT8_HEAD],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ),
+            (
+                "output_exp",
+                vec![INT8_HEADS, queries, parts, INT8_HEAD],
+                mlx::mlx_dtype__MLX_INT32,
+            ),
+            (
+                "partial_sums",
+                vec![INT8_HEADS, queries, parts],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ),
+            (
+                "partial_sums_lo",
+                vec![INT8_HEADS, queries, parts],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ),
+            (
+                "partial_sums_exp",
+                vec![INT8_HEADS, queries, parts],
+                mlx::mlx_dtype__MLX_INT32,
+            ),
+            (
+                "partial_maxima",
+                vec![INT8_HEADS, queries, parts],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ),
+            (
+                "partial_maxima_lo",
+                vec![INT8_HEADS, queries, parts],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ),
+            (
+                "partial_maxima_exp",
+                vec![INT8_HEADS, queries, parts],
+                mlx::mlx_dtype__MLX_INT32,
+            ),
+            (
+                "partial_minima",
+                vec![INT8_HEADS, queries, parts],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ),
+            (
+                "partial_minima_lo",
+                vec![INT8_HEADS, queries, parts],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ),
+            (
+                "partial_minima_exp",
+                vec![INT8_HEADS, queries, parts],
+                mlx::mlx_dtype__MLX_INT32,
+            ),
+            (
+                "partial_maxima_acc",
+                vec![INT8_HEADS, queries, parts, 20],
+                mlx::mlx_dtype__MLX_UINT32,
+            ),
+            (
+                "partial_minima_acc",
+                vec![INT8_HEADS, queries, parts, 20],
+                mlx::mlx_dtype__MLX_UINT32,
+            ),
+            (
+                "partial_cancelled",
+                vec![INT8_HEADS, queries, parts],
+                mlx::mlx_dtype__MLX_UINT8,
+            ),
+        ],
+        [INT8_HEADS / 2 * 32, grid_y, parts],
+        [32, tg_rows, 1],
+    )?;
+    let reduce_inputs = [
+        partials[0],
+        partials[1],
+        partials[2],
+        partials[3],
+        partials[4],
+        partials[5],
+        partials[6],
+        partials[7],
+        partials[8],
+        partials[9],
+        partials[10],
+        partials[11],
+        partials[12],
+        partials[13],
+        partials[14],
+        arrays[8],
+    ];
+    let reduced = dispatch_with_header(
+        ctx,
+        c"onnxrt_mlx_int8_paged_decode_reduce",
+        INT8_PARTIALS_REDUCE,
+        INT8_DF_HEADER,
+        &[
+            "partials",
+            "partials_lo",
+            "partials_exp",
+            "sums",
+            "sums_lo",
+            "sums_exp",
+            "maxima",
+            "maxima_lo",
+            "maxima_exp",
+            "minima",
+            "minima_lo",
+            "minima_exp",
+            "maxima_acc",
+            "minima_acc",
+            "partial_cancelled",
+            "value_scales",
+        ],
+        &reduce_inputs,
+        &[
+            (c"D", INT8_HEAD),
+            (c"H", INT8_HEADS),
+            (c"KV", INT8_KV_HEADS),
+            (c"NQ", queries),
+            (c"PARTITIONS", parts),
+            (c"SCALE_BITS", scale.to_bits() as i32),
+        ],
+        &[
+            (
+                "output",
+                vec![1, INT8_HEADS, queries, INT8_HEAD],
+                ctx.dtype_of(arrays[0]),
+            ),
+            (
+                "need_kulisch",
+                vec![INT8_HEADS, queries],
+                mlx::mlx_dtype__MLX_UINT8,
+            ),
+        ],
+        [INT8_HEADS * INT8_HEAD, queries, 1],
+        [INT8_HEAD, 1, 1],
+    )?;
+    let overlay_inputs = [
+        reduced[0], arrays[0], arrays[1], arrays[2], arrays[3], arrays[4], arrays[5], arrays[6],
+        arrays[7], arrays[8], reduced[1],
+    ];
+    let overlay = dispatch_with_header(
+        ctx,
+        c"onnxrt_mlx_int8_paged_sdpa_post",
+        INT8_SDPA_POST,
+        INT8_DF_HEADER,
+        &[
+            "sdpa_out",
+            "query",
+            "keys",
+            "values",
+            "table",
+            "new_key",
+            "new_value",
+            "position",
+            "key_scales",
+            "value_scales",
+            "need_kulisch",
+        ],
+        &overlay_inputs,
+        &[
+            (c"NQ", queries),
+            (c"SCALE_BITS", scale.to_bits() as i32),
+            (c"OVERLAY_MODE", 1),
+        ],
+        &[(
+            "output",
+            vec![1, INT8_HEADS, queries, INT8_HEAD],
+            ctx.dtype_of(arrays[0]),
+        )],
+        [INT8_HEADS * 32, queries, 1],
+        [32, 1, 1],
+    )?;
+    Ok((overlay[0], false))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     ctx: &mut TranslationContext,
@@ -345,18 +3211,46 @@ fn dispatch(
     grid: [i32; 3],
     group: [i32; 3],
 ) -> Result<Vec<mlx::mlx_array>, MlxError> {
+    dispatch_with_header(
+        ctx,
+        name,
+        source,
+        "",
+        input_names,
+        arrays,
+        templates,
+        specs,
+        grid,
+        group,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_with_header(
+    ctx: &mut TranslationContext,
+    name: &CStr,
+    source: &str,
+    header: &str,
+    input_names: &[&str],
+    arrays: &[mlx::mlx_array],
+    templates: &[(&CStr, i32)],
+    specs: &[(&str, Vec<i32>, mlx::mlx_dtype)],
+    grid: [i32; 3],
+    group: [i32; 3],
+) -> Result<Vec<mlx::mlx_array>, MlxError> {
     let names = super::selective_scan::VecString::new(input_names)?;
     let outputs = super::selective_scan::VecString::new(
         &specs.iter().map(|spec| spec.0).collect::<Vec<_>>(),
     )?;
     let source = CString::new(source).unwrap();
+    let header = CString::new(header).unwrap();
     let kernel = unsafe {
         mlx::mlx_fast_metal_kernel_new(
             name.as_ptr(),
             names.as_raw(),
             outputs.as_raw(),
             source.as_ptr(),
-            c"".as_ptr(),
+            header.as_ptr(),
             true,
             false,
         )
@@ -419,7 +3313,567 @@ fn dispatch(
 
 #[cfg(test)]
 mod tests {
-    use super::partitions;
+    use super::{
+        INT8_BLOCK, INT8_HEAD, INT8_HEADS, INT8_KV_HEADS, Int8NaxScaleMode,
+        TEST_INT8_GATHER_DISPATCHES, TEST_INT8_NAX_DECODE_DISPATCHES,
+        TEST_INT8_NAX_PREFILL_DISPATCHES, c_error_string, f16_bits_to_f32, int8_attention,
+        int8_gather_sdpa_safe, int8_nax_decode_parts, int8_scales_nax_mode,
+        onnxrt_mlx_int8_nax_prescale_probe, onnxrt_mlx_int8_nax_pv_stats_probe, partitions,
+        prepare_nax_inputs, supports_metal4_nax,
+    };
+    use crate::engine::{Plan, TranslationContext};
+    use crate::mlx::{self as mlx_wrap, Array, VectorArray};
+    use crate::resources::OperationResources;
+    use crate::sys::mlx;
+    use std::cell::Cell;
+    use std::ffi::{OsStr, OsString, c_void};
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(vars.len());
+            for &(key, val) in vars {
+                saved.push((key, std::env::var_os(key)));
+                match val {
+                    Some(v) => unsafe { std::env::set_var(key, OsStr::new(v)) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, old) in self.saved.drain(..).rev() {
+                match old {
+                    Some(v) => unsafe { std::env::set_var(key, v) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    struct GpuStream(mlx::mlx_stream);
+
+    impl GpuStream {
+        fn new() -> Option<Self> {
+            let mut dev = unsafe { mlx::mlx_device_new() };
+            if unsafe { mlx::mlx_get_default_device(&mut dev) } != 0 {
+                unsafe { mlx::mlx_device_free(dev) };
+                return None;
+            }
+            let mut kind = mlx::mlx_device_type__MLX_CPU;
+            let rc = unsafe { mlx::mlx_device_get_type(&mut kind, dev) };
+            unsafe { mlx::mlx_device_free(dev) };
+            if rc != 0 || kind != mlx::mlx_device_type__MLX_GPU {
+                return None;
+            }
+            let stream = unsafe { mlx::mlx_default_gpu_stream_new() };
+            if stream.ctx.is_null() {
+                return None;
+            }
+            Some(Self(stream))
+        }
+    }
+
+    impl Drop for GpuStream {
+        fn drop(&mut self) {
+            unsafe { mlx::mlx_stream_free(self.0) };
+        }
+    }
+
+    fn make_gpu_ctx<'a>(plan: &'a mut Plan, stream: &GpuStream) -> TranslationContext<'a> {
+        TranslationContext::new(
+            plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.0,
+            &OperationResources::UNMANAGED,
+        )
+    }
+
+    fn f32_array(ctx: &mut TranslationContext, data: &[f32], shape: &[i32]) -> mlx::mlx_array {
+        let arr = Array::from_data(
+            data.as_ptr() as *const c_void,
+            shape,
+            mlx::mlx_dtype__MLX_FLOAT32,
+        );
+        ctx.keep(arr)
+    }
+
+    fn i8_array(ctx: &mut TranslationContext, data: &[i8], shape: &[i32]) -> mlx::mlx_array {
+        let arr = Array::from_data(
+            data.as_ptr() as *const c_void,
+            shape,
+            mlx::mlx_dtype__MLX_INT8,
+        );
+        ctx.keep(arr)
+    }
+
+    fn i32_array(ctx: &mut TranslationContext, data: &[i32], shape: &[i32]) -> mlx::mlx_array {
+        let arr = Array::from_data(
+            data.as_ptr() as *const c_void,
+            shape,
+            mlx::mlx_dtype__MLX_INT32,
+        );
+        ctx.keep(arr)
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn new(seed: u64) -> Self {
+            Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
+        }
+
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+
+        fn next_f32(&mut self, lo: f32, hi: f32) -> f32 {
+            let u = (self.next_u32() as f32) / (u32::MAX as f32);
+            lo + u * (hi - lo)
+        }
+
+        fn next_i8(&mut self) -> i8 {
+            ((self.next_u32() % 121) as i32 - 60) as i8
+        }
+    }
+
+    struct Int8Case {
+        nq: i32,
+        past: i32,
+        num_blocks: i32,
+        scale: f32,
+        query_f32: Vec<f32>,
+        keys: Vec<i8>,
+        values: Vec<i8>,
+        table: Vec<i32>,
+        new_key: Vec<i8>,
+        new_value: Vec<i8>,
+        key_scales: Vec<f32>,
+        value_scales: Vec<f32>,
+    }
+
+    impl Int8Case {
+        fn new(nq: i32, past: i32, seed: u64) -> Self {
+            let total = past + nq;
+            let needed_blocks = (total + INT8_BLOCK - 1) / INT8_BLOCK;
+            let num_blocks = needed_blocks + 2;
+            let mut rng = Lcg::new(seed);
+
+            // Non-identity physical page permutation to catch any linear-vs-paged bugs.
+            let mut table: Vec<i32> = (0..num_blocks).collect();
+            for i in (1..table.len()).rev() {
+                let j = (rng.next_u32() as usize) % (i + 1);
+                table.swap(i, j);
+            }
+
+            let h = INT8_HEADS as usize;
+            let kv = INT8_KV_HEADS as usize;
+            let d = INT8_HEAD as usize;
+            let blk = INT8_BLOCK as usize;
+            let nqu = nq as usize;
+
+            let query_f32: Vec<f32> = (0..h * nqu * d).map(|_| rng.next_f32(-0.6, 0.6)).collect();
+            let cache_len = (num_blocks as usize) * blk * kv * d;
+            // Initialize untouched cache slots to a non-zero sentinel (-99) so scatter tests
+            // prove untouched slots remain untouched and written slots match new_key/new_value.
+            let mut keys = vec![-99i8; cache_len];
+            let mut values = vec![-99i8; cache_len];
+            for tok in 0..past as usize {
+                let page = table[tok / blk] as usize;
+                let off = tok % blk;
+                let base = (page * blk + off) * kv * d;
+                for i in 0..kv * d {
+                    keys[base + i] = rng.next_i8();
+                    values[base + i] = rng.next_i8();
+                }
+            }
+            let new_key: Vec<i8> = (0..nqu * kv * d).map(|_| rng.next_i8()).collect();
+            let new_value: Vec<i8> = (0..nqu * kv * d).map(|_| rng.next_i8()).collect();
+            let key_scales: Vec<f32> = (0..kv * d).map(|_| rng.next_f32(0.008, 0.03)).collect();
+            let value_scales: Vec<f32> = (0..kv * d).map(|_| rng.next_f32(0.008, 0.03)).collect();
+
+            Self {
+                nq,
+                past,
+                num_blocks,
+                scale: 1.0 / (INT8_HEAD as f32).sqrt(),
+                query_f32,
+                keys,
+                values,
+                table,
+                new_key,
+                new_value,
+                key_scales,
+                value_scales,
+            }
+        }
+
+        fn build_arrays(&self, ctx: &mut TranslationContext) -> [mlx::mlx_array; 9] {
+            let q32 = f32_array(ctx, &self.query_f32, &[1, INT8_HEADS, self.nq, INT8_HEAD]);
+            let q16 = ctx
+                .astype(q32, mlx::mlx_dtype__MLX_FLOAT16)
+                .expect("cast query to fp16");
+            let keys = i8_array(
+                ctx,
+                &self.keys,
+                &[self.num_blocks, INT8_BLOCK, INT8_KV_HEADS, INT8_HEAD],
+            );
+            let values = i8_array(
+                ctx,
+                &self.values,
+                &[self.num_blocks, INT8_BLOCK, INT8_KV_HEADS, INT8_HEAD],
+            );
+            let table = i32_array(ctx, &self.table, &[1, self.num_blocks]);
+            let new_key = i8_array(ctx, &self.new_key, &[self.nq, 1, INT8_KV_HEADS, INT8_HEAD]);
+            let new_value = i8_array(
+                ctx,
+                &self.new_value,
+                &[self.nq, 1, INT8_KV_HEADS, INT8_HEAD],
+            );
+            let position = i32_array(ctx, &[self.past, 0], &[2]);
+            let ks = f32_array(ctx, &self.key_scales, &[1, 1, INT8_KV_HEADS, INT8_HEAD]);
+            let vs = f32_array(ctx, &self.value_scales, &[1, 1, INT8_KV_HEADS, INT8_HEAD]);
+            [
+                q16, keys, values, table, new_key, new_value, position, ks, vs,
+            ]
+        }
+
+        /// Exact FP32 reference oracle returning `[nq, H * D]` row-major output.
+        fn reference_fp32(&self) -> Vec<f32> {
+            let h = INT8_HEADS as usize;
+            let kv = INT8_KV_HEADS as usize;
+            let gqa = h / kv;
+            let d = INT8_HEAD as usize;
+            let blk = INT8_BLOCK as usize;
+            let nqu = self.nq as usize;
+            let past = self.past as usize;
+            let total = past + nqu;
+
+            // Pre-dequantize K and V for [kv, total, d].
+            let mut k_deq = vec![0.0f32; kv * total * d];
+            let mut v_deq = vec![0.0f32; kv * total * d];
+            for tok in 0..total {
+                for kh in 0..kv {
+                    let dst = (kh * total + tok) * d;
+                    let ks_off = kh * d;
+                    if tok < past {
+                        let page = self.table[tok / blk] as usize;
+                        let src = ((page * blk + tok % blk) * kv + kh) * d;
+                        for j in 0..d {
+                            k_deq[dst + j] =
+                                (self.keys[src + j] as f32) * self.key_scales[ks_off + j];
+                            v_deq[dst + j] =
+                                (self.values[src + j] as f32) * self.value_scales[ks_off + j];
+                        }
+                    } else {
+                        let src = ((tok - past) * kv + kh) * d;
+                        for j in 0..d {
+                            k_deq[dst + j] =
+                                (self.new_key[src + j] as f32) * self.key_scales[ks_off + j];
+                            v_deq[dst + j] =
+                                (self.new_value[src + j] as f32) * self.value_scales[ks_off + j];
+                        }
+                    }
+                }
+            }
+
+            let mut out = vec![0.0f32; nqu * h * d];
+            let mut scores = vec![0.0f32; total];
+            for hi in 0..h {
+                let kh = hi / gqa;
+                for r in 0..nqu {
+                    let causal_len = past + r + 1;
+                    let q_off = (hi * nqu + r) * d;
+                    let mut max_s = f32::NEG_INFINITY;
+                    for (t, slot) in scores.iter_mut().enumerate().take(causal_len) {
+                        let k_off = (kh * total + t) * d;
+                        let mut dot = 0.0f32;
+                        for j in 0..d {
+                            dot += self.query_f32[q_off + j] * k_deq[k_off + j];
+                        }
+                        let s = dot * self.scale;
+                        *slot = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut denom = 0.0f32;
+                    for s in &mut scores[..causal_len] {
+                        let w = (*s - max_s).exp();
+                        *s = w;
+                        denom += w;
+                    }
+                    let out_off = (r * h + hi) * d;
+                    for (t, &score) in scores.iter().enumerate().take(causal_len) {
+                        let w = score / denom;
+                        let v_off = (kh * total + t) * d;
+                        for j in 0..d {
+                            out[out_off + j] += w * v_deq[v_off + j];
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        /// Round an FP32 value to IEEE-754 binary16 (round-to-nearest-even) and return as FP32,
+        /// matching the `MLX_FLOAT16` query cast in `build_arrays`.
+        fn round_f32_to_f16(x: f32) -> f32 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32;
+            let frac = bits & 0x007F_FFFF;
+            let f16_bits = if exp == 0xFF {
+                if frac == 0 {
+                    sign | 0x7C00
+                } else {
+                    sign | 0x7E00 | ((frac >> 13) as u16)
+                }
+            } else {
+                let e16 = exp - 127 + 15;
+                if e16 >= 31 {
+                    sign | 0x7C00
+                } else if e16 <= 0 {
+                    if e16 < -10 {
+                        sign
+                    } else {
+                        let sig = 0x0080_0000u32 | frac;
+                        let shift = (14 - e16) as u32;
+                        let mant = sig >> shift;
+                        let rem = sig & ((1u32 << shift) - 1);
+                        let half = 1u32 << (shift - 1);
+                        let round_up = rem > half || (rem == half && (mant & 1) != 0);
+                        sign | (mant + u32::from(round_up)) as u16
+                    }
+                } else {
+                    let rem = frac & 0x1FFF;
+                    let mut mant = frac >> 13;
+                    let mut e_out = e16 as u32;
+                    if rem > 0x1000 || (rem == 0x1000 && (mant & 1) != 0) {
+                        mant += 1;
+                        if mant == 0x0400 {
+                            mant = 0;
+                            e_out += 1;
+                            if e_out >= 31 {
+                                return f16_bits_to_f32(sign | 0x7C00);
+                            }
+                        }
+                    }
+                    sign | ((e_out as u16) << 10) | (mant as u16)
+                }
+            };
+            f16_bits_to_f32(f16_bits)
+        }
+
+        /// Exact FP64 reference oracle returning `[nq, H * D]` row-major output,
+        /// avoiding FP32 exp/scale underflow or overflow on extreme-range regression tests.
+        /// Queries are rounded through IEEE-754 FP16 to match `build_arrays`.
+        fn reference_fp64(&self) -> Vec<f32> {
+            self.reference_fp64_with_query_rounding(true)
+        }
+
+        /// Exact FP64 reference oracle using unrounded FP32 queries (for tests that replace
+        /// `arrays[0]` with an `MLX_FLOAT32` query tensor).
+        fn reference_fp64_f32_query(&self) -> Vec<f32> {
+            self.reference_fp64_with_query_rounding(false)
+        }
+
+        fn reference_fp64_with_query_rounding(&self, round_query_to_f16: bool) -> Vec<f32> {
+            let h = INT8_HEADS as usize;
+            let kv = INT8_KV_HEADS as usize;
+            let gqa = h / kv;
+            let d = INT8_HEAD as usize;
+            let blk = INT8_BLOCK as usize;
+            let nqu = self.nq as usize;
+            let past = self.past as usize;
+            let total = past + nqu;
+
+            let mut k_deq = vec![0.0f64; kv * total * d];
+            let mut v_raw = vec![0.0f64; kv * total * d];
+            for tok in 0..total {
+                for kh in 0..kv {
+                    let dst = (kh * total + tok) * d;
+                    let ks_off = kh * d;
+                    if tok < past {
+                        let page = self.table[tok / blk] as usize;
+                        let src = ((page * blk + tok % blk) * kv + kh) * d;
+                        for j in 0..d {
+                            k_deq[dst + j] =
+                                (self.keys[src + j] as f64) * (self.key_scales[ks_off + j] as f64);
+                            v_raw[dst + j] = self.values[src + j] as f64;
+                        }
+                    } else {
+                        let src = ((tok - past) * kv + kh) * d;
+                        for j in 0..d {
+                            k_deq[dst + j] = (self.new_key[src + j] as f64)
+                                * (self.key_scales[ks_off + j] as f64);
+                            v_raw[dst + j] = self.new_value[src + j] as f64;
+                        }
+                    }
+                }
+            }
+
+            let mut out = vec![0.0f32; nqu * h * d];
+            let mut scores = vec![0.0f64; total];
+            let mut acc = vec![0.0f64; d];
+            for hi in 0..h {
+                let kh = hi / gqa;
+                let vs_off = kh * d;
+                for r in 0..nqu {
+                    let causal_len = past + r + 1;
+                    let q_off = (hi * nqu + r) * d;
+                    let mut max_s = f64::NEG_INFINITY;
+                    for (t, slot) in scores.iter_mut().enumerate().take(causal_len) {
+                        let k_off = (kh * total + t) * d;
+                        let mut dot = 0.0f64;
+                        for j in 0..d {
+                            let q_val = if round_query_to_f16 {
+                                Self::round_f32_to_f16(self.query_f32[q_off + j]) as f64
+                            } else {
+                                self.query_f32[q_off + j] as f64
+                            };
+                            dot += q_val * k_deq[k_off + j];
+                        }
+                        let s = dot * (self.scale as f64);
+                        *slot = s;
+                        if s.is_nan() {
+                            max_s = f64::NAN;
+                        } else if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut denom = 0.0f64;
+                    for s in &mut scores[..causal_len] {
+                        let w = (*s - max_s).exp();
+                        *s = w;
+                        denom += w;
+                    }
+                    acc.fill(0.0);
+                    for (t, &score) in scores.iter().enumerate().take(causal_len) {
+                        let w = score / denom;
+                        let v_off = (kh * total + t) * d;
+                        for j in 0..d {
+                            let vs = self.value_scales[vs_off + j] as f64;
+                            if vs.is_finite() {
+                                acc[j] += w * v_raw[v_off + j];
+                            } else {
+                                acc[j] += w * (v_raw[v_off + j] * vs);
+                            }
+                        }
+                    }
+                    let out_off = (r * h + hi) * d;
+                    for j in 0..d {
+                        let vs = self.value_scales[vs_off + j] as f64;
+                        out[out_off + j] = if vs.is_finite() {
+                            (acc[j] * vs) as f32
+                        } else {
+                            acc[j] as f32
+                        };
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    fn eval_output_row_major_f32(
+        ctx: &mut TranslationContext,
+        out: mlx::mlx_array,
+        nq: i32,
+    ) -> Vec<f32> {
+        let shape = ctx.shape_of(out);
+        let flat = if shape.len() == 2 {
+            out
+        } else {
+            let t = ctx.transpose(out, &[0, 2, 1, 3]).expect("transpose out");
+            ctx.reshape(t, &[nq, INT8_HEADS * INT8_HEAD])
+                .expect("reshape out")
+        };
+        let f32_out = ctx
+            .astype(flat, mlx::mlx_dtype__MLX_FLOAT32)
+            .expect("cast out to f32");
+        let f32_out = ctx.contiguous(f32_out).expect("contiguous out");
+        let mut vec = VectorArray::new();
+        vec.append(f32_out);
+        mlx_wrap::eval(&vec).expect("eval attention output");
+        let n = (nq * INT8_HEADS * INT8_HEAD) as usize;
+        let ptr = unsafe { mlx::mlx_array_data_float32(f32_out) };
+        assert!(!ptr.is_null());
+        unsafe { std::slice::from_raw_parts(ptr, n) }.to_vec()
+    }
+
+    fn assert_matches_oracle(actual: &[f32], expected: &[f32], max_abs_tol: f32, label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        let mut max_abs = 0.0f32;
+        let mut worst = (0usize, 0.0f32, 0.0f32);
+        for (idx, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(a.is_finite(), "{label}[{idx}]: non-finite value {a}");
+            let diff = (a - e).abs();
+            if diff > max_abs {
+                max_abs = diff;
+                worst = (idx, a, e);
+            }
+        }
+        assert!(
+            max_abs <= max_abs_tol,
+            "{label}: max_abs {max_abs:.6} at idx {} (actual={:.6}, expected={:.6}) exceeds tolerance {max_abs_tol:.6}",
+            worst.0,
+            worst.1,
+            worst.2
+        );
+    }
+
+    fn verify_inplace_scatter(
+        case: &Int8Case,
+        keys_arr: mlx::mlx_array,
+        values_arr: mlx::mlx_array,
+    ) {
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        let blk = INT8_BLOCK as usize;
+        let total_elems = (case.num_blocks as usize) * blk * kv * d;
+        let k_slice =
+            unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_int8(keys_arr), total_elems) };
+        let v_slice = unsafe {
+            std::slice::from_raw_parts(mlx::mlx_array_data_int8(values_arr), total_elems)
+        };
+        let mut expected_k = case.keys.clone();
+        let mut expected_v = case.values.clone();
+        for r in 0..case.nq as usize {
+            let tok = case.past as usize + r;
+            let page = case.table[tok / blk] as usize;
+            let dst = (page * blk + tok % blk) * kv * d;
+            let src = r * kv * d;
+            expected_k[dst..dst + kv * d].copy_from_slice(&case.new_key[src..src + kv * d]);
+            expected_v[dst..dst + kv * d].copy_from_slice(&case.new_value[src..src + kv * d]);
+        }
+        assert_eq!(
+            k_slice,
+            expected_k.as_slice(),
+            "in-place K scatter mismatch"
+        );
+        assert_eq!(
+            v_slice,
+            expected_v.as_slice(),
+            "in-place V scatter mismatch"
+        );
+    }
 
     #[test]
     fn fp32_dense_partition_boundaries() {
@@ -440,6 +3894,6843 @@ mod tests {
             (b'g', 16384, 8, 0),
         ] {
             assert_eq!(partitions(architecture, length, queries), expected);
+        }
+    }
+
+    #[test]
+    fn int8_gather_prefill_matches_fp32_oracle() {
+        let _guard = EnvGuard::set(&[("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None)]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        // Crosses the 256-token page boundary while staying below the 2048 NAX threshold.
+        let case = Int8Case::new(16, 250, 101);
+        let arrays = case.build_arrays(&mut ctx);
+        let (out, scattered) = int8_attention(
+            &mut ctx,
+            &arrays,
+            case.nq,
+            case.past + case.nq,
+            case.scale,
+            true,
+        )
+        .expect("int8 gather prefill");
+        assert!(
+            !scattered,
+            "Metal 3.x gather path must not claim GPU scatter"
+        );
+        let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+        let expected = case.reference_fp32();
+        assert_matches_oracle(&actual, &expected, 2e-2, "int8_gather_prefill");
+    }
+
+    #[test]
+    fn int8_decode_metal3_matches_fp32_oracle() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        for (contiguous, nq, past, seed) in
+            [("0", 1, 260, 201), ("0", 7, 252, 202), ("1", 7, 252, 203)]
+        {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+                (
+                    "ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE",
+                    Some(contiguous),
+                ),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let case = Int8Case::new(nq, past, seed);
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect("metal3 int8 decode");
+            assert!(!scattered, "Metal 3.x decode must not claim GPU scatter");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp32();
+            assert_matches_oracle(
+                &actual,
+                &expected,
+                2e-2,
+                &format!("metal3_decode_c{contiguous}_nq{nq}"),
+            );
+        }
+    }
+
+    #[test]
+    fn int8_decode_nax_matches_fp32_oracle_and_scatters_inplace() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        if !require_nax_or_skip(&ctx) {
+            return;
+        }
+        for (nq, past, scatter_inplace, seed) in [
+            (1, 0, false, 301),
+            (5, 253, false, 302),
+            (8, 252, true, 303),
+        ] {
+            let case = Int8Case::new(nq, past, seed);
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                scatter_inplace,
+            )
+            .expect("nax int8 decode");
+            assert_eq!(scattered, scatter_inplace);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp32();
+            assert_matches_oracle(
+                &actual,
+                &expected,
+                2e-2,
+                &format!("nax_decode_nq{nq}_past{past}_scatter{scatter_inplace}"),
+            );
+            if scatter_inplace {
+                verify_inplace_scatter(&case, arrays[1], arrays[2]);
+            }
+        }
+    }
+
+    #[test]
+    fn int8_prefill_nax_matches_fp32_oracle_and_scatters_inplace() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        for (mode_env, nq, past, scatter_inplace, seed) in [
+            (None, 12, 2044, true, 401),
+            (Some("half"), 40, 2020, false, 402),
+        ] {
+            let _guard = EnvGuard::set(&[("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", mode_env)]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let case = Int8Case::new(nq, past, seed);
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                scatter_inplace,
+            )
+            .expect("nax int8 prefill");
+            assert_eq!(scattered, scatter_inplace);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp32();
+            assert_matches_oracle(
+                &actual,
+                &expected,
+                2.5e-2,
+                &format!(
+                    "nax_prefill_{}_nq{nq}_scatter{scatter_inplace}",
+                    mode_env.unwrap_or("default")
+                ),
+            );
+            if scatter_inplace {
+                verify_inplace_scatter(&case, arrays[1], arrays[2]);
+            }
+        }
+    }
+
+    #[test]
+    fn int8_gather_prefill_large_scales_use_fp32_fallback() {
+        let _guard = EnvGuard::set(&[("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("0"))]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        for (nq, past, seed) in [(16, 250, 501), (12, 2044, 502)] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, seed);
+            // 127 * 600 = 76200 > 65504 (FP16 max), which would overflow to +/-inf without FP32 fallback.
+            case.key_scales.fill(600.0);
+            case.value_scales.fill(0.01);
+            // Keep queries small so dot products stay well-conditioned for softmax while K*scale overflows FP16.
+            for q in &mut case.query_f32 {
+                *q *= 1e-4;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("fp32 gather fallback");
+            assert!(!scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp32();
+            assert_matches_oracle(
+                &actual,
+                &expected,
+                2e-2,
+                &format!("int8_gather_fp32_fallback_nq{nq}_past{past}"),
+            );
+        }
+    }
+
+    #[test]
+    fn int8_nax_extreme_key_scales_preserve_precision() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        for (ks_val, q_mul, label) in [
+            (5000.0f32, 1e-4f32, "huge_scale"),
+            (1e-6f32, 1e3f32, "tiny_scale"),
+        ] {
+            for (nq, past, seed) in [(4, 260, 601), (12, 2044, 602)] {
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                let mut case = Int8Case::new(nq, past, seed);
+                // Without per-row FP32 prescale normalization, q*ks*scale would overflow FP16
+                // (`huge_scale`) or underflow to FP16 zero (`tiny_scale`).
+                case.key_scales.fill(ks_val);
+                for q in &mut case.query_f32 {
+                    *q *= q_mul;
+                }
+                let arrays = case.build_arrays(&mut ctx);
+                let (out, _) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    false,
+                )
+                .expect("nax extreme key scales");
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                let expected = case.reference_fp32();
+                assert_matches_oracle(
+                    &actual,
+                    &expected,
+                    3e-2,
+                    &format!("nax_extreme_{label}_nq{nq}_past{past}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int8_nax_attention_sink_avoids_fp16_prob_underflow() {
+        // Pin `DEC_PARTS=1` so the decode kernel scans all subsequent tiles inside the same
+        // partition that saw the token-0 attention sink, exercising tile-local `ldexp` rescaling.
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("1")),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        // Token 0 (in tile 0, pos 0..127) is an attention sink with score 17.1875 (~24.8 log2 units
+        // above tail tokens: exp(-17.1875) = 3.43e-8 < FP16 min subnormal 5.96e-8). Subsequent
+        // tiles (pos 128..past) carry V = 127 * 400 = 50800 -> expected tail output ~3.35.
+        // Without tile-local `ldexp`, every subsequent tile flushes FP16 probs to 0.0 (error ~3.35).
+        for (nq, past) in [(1, 2048), (12, 2048)] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let kv = INT8_KV_HEADS as usize;
+            let d = INT8_HEAD as usize;
+            let blk = INT8_BLOCK as usize;
+            let mut case = Int8Case::new(nq, past, 701);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(400.0);
+            // Exact FP16 value: 2.75 * 100 / sqrt(256) = 17.1875 (~24.8 log2 units).
+            let q0 = 2.75f32;
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    case.query_f32[(hi * nq as usize + r) * d] = q0;
+                }
+            }
+            // Token 0 (tile 0): K[..., 0] = 100, V = 0 (attention sink).
+            let page0 = case.table[0] as usize;
+            for kh in 0..kv {
+                case.keys[((page0 * blk) * kv + kh) * d] = 100;
+            }
+            // Tokens in subsequent BK=128 tiles (128..past): K = 0, V[..., 1] = 127.
+            for tok in 128..past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                for kh in 0..kv {
+                    case.values[((page * blk + off) * kv + kh) * d + 1] = 127;
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_value[(r * kv + kh) * d + 1] = 127;
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("nax attention sink");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp32();
+            assert!(
+                expected[1] > 3.0,
+                "test setup expected strong tail signal (>3.0), got {}",
+                expected[1]
+            );
+            assert_matches_oracle(
+                &actual,
+                &expected,
+                5e-2,
+                &format!("nax_attention_sink_nq{nq}_past{past}"),
+            );
+        }
+    }
+
+    #[test]
+    fn int8_nax_mixed_extreme_key_scales_fall_back_to_fp32() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        for (nq, past, seed) in [(4, 260, 801), (16, 2040, 802)] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, seed);
+            // Channels 0..1 have 1e6x larger scale than channels 2..255 with canceling K values
+            // (+1 / -1), which would crush channels 2..255 to FP16 zero in NAX prescaling.
+            for kh in 0..kv {
+                case.key_scales[kh * d] = 1e6;
+                case.key_scales[kh * d + 1] = 1e6;
+                for c in 2..d {
+                    case.key_scales[kh * d + c] = 1.0;
+                }
+            }
+            case.query_f32.fill(1.0);
+            for tok in 0..past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                for kh in 0..kv {
+                    let base = ((page * blk + off) * kv + kh) * d;
+                    case.keys[base] = 1;
+                    case.keys[base + 1] = -1;
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    let base = (r * kv + kh) * d;
+                    case.new_key[base] = 1;
+                    case.new_key[base + 1] = -1;
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect("mixed extreme key scales fallback");
+            assert!(
+                !scattered,
+                "mixed extreme key scales must fall back off NAX inplace scatter"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp32();
+            assert_matches_oracle(
+                &actual,
+                &expected,
+                2e-2,
+                &format!("mixed_extreme_key_scales_nq{nq}_past{past}"),
+            );
+        }
+    }
+
+    #[test]
+    fn int8_nax_intratile_attention_sink_preserves_fp32_pv() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("1")),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        // Token 0 is an attention sink inside tile 0 (pos 0..127), and tail tokens 1..127 share
+        // the SAME BK=128 tile (~24.8 log2 units lower, below FP16 min subnormal). Tile-local
+        // FP32 PV promotion keeps their weighted value contribution intact.
+        for (nq, past, scatter) in [(4, 256, true), (16, 2040, false)] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let kv = INT8_KV_HEADS as usize;
+            let d = INT8_HEAD as usize;
+            let blk = INT8_BLOCK as usize;
+            let mut case = Int8Case::new(nq, past, 901);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(400.0);
+            let q0 = 2.75f32;
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    case.query_f32[(hi * nq as usize + r) * d] = q0;
+                }
+            }
+            let page0 = case.table[0] as usize;
+            for kh in 0..kv {
+                case.keys[((page0 * blk) * kv + kh) * d] = 100;
+            }
+            for tok in 1..128usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                for kh in 0..kv {
+                    case.values[((page * blk + off) * kv + kh) * d + 1] = 127;
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                scatter,
+            )
+            .expect("nax intratile attention sink");
+            assert_eq!(scattered, scatter);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp32();
+            assert!(
+                expected[1] > 0.2,
+                "test setup expected visible intratile tail signal (>0.2), got {}",
+                expected[1]
+            );
+            assert_matches_oracle(
+                &actual,
+                &expected,
+                2e-2,
+                &format!("nax_intratile_sink_nq{nq}_past{past}"),
+            );
+        }
+    }
+
+    #[test]
+    fn int8_gather_tiny_scales_fall_back_to_fp32() {
+        let _guard = EnvGuard::set(&[("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("gather"))]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        let mut case = Int8Case::new(16, 250, 951);
+        // 28 * 1e-9 = 2.8e-8 < 0.5 * FP16 min subnormal (2.98e-8): FP16 gather flushes every K
+        // entry to exact 0.0 (producing output 0.0), whereas FP32 gather preserves exact scores
+        // (~+/-0.0269) and separates the positive/negative V halves (~+0.268).
+        case.key_scales.fill(1e-9);
+        case.value_scales.fill(0.1);
+        case.query_f32.fill(60000.0);
+        for tok in 0..case.past as usize {
+            let page = case.table[tok / blk] as usize;
+            let off = tok % blk;
+            let sign: i8 = if tok < 125 { 1 } else { -1 };
+            for kh in 0..kv {
+                let base = ((page * blk + off) * kv + kh) * d;
+                case.keys[base..base + d].fill(28 * sign);
+                case.values[base..base + d].fill(100 * sign);
+            }
+        }
+        case.new_key.fill(0);
+        case.new_value.fill(0);
+        let arrays = case.build_arrays(&mut ctx);
+        let (out, scattered) = int8_attention(
+            &mut ctx,
+            &arrays,
+            case.nq,
+            case.past + case.nq,
+            case.scale,
+            false,
+        )
+        .expect("tiny scale fp32 gather fallback");
+        assert!(!scattered);
+        let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+        let expected = case.reference_fp32();
+        assert!(
+            expected[0] > 0.2,
+            "test setup expected clear separation (>0.2), got {}",
+            expected[0]
+        );
+        assert_matches_oracle(&actual, &expected, 2e-2, "int8_gather_tiny_scales_fp32");
+    }
+
+    #[test]
+    fn int8_nax_extreme_query_dynamic_range_uses_fp32_qk() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("2")),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        // Uniform key_scales=256.0 passes host-side scale checks, while Q[0]=65504 vs
+        // Q[1..65]=2^-16 has 2^32 query dynamic range so FP16 prescaling flushes Q[1..65]
+        // to 0.0. The prescale sentinel must route QK to FP32 and preserve the ~0.96 signal.
+        for (nq, past, scatter) in [(4, 260, true), (16, 2040, false)] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let kv = INT8_KV_HEADS as usize;
+            let d = INT8_HEAD as usize;
+            let blk = INT8_BLOCK as usize;
+            let mut case = Int8Case::new(nq, past, 961);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(256.0);
+            case.value_scales.fill(0.01);
+            let q_small = 1.0f32 / 65536.0;
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let base = (hi * nq as usize + r) * d;
+                    case.query_f32[base] = 65504.0;
+                    for j in 1..65 {
+                        case.query_f32[base + j] = q_small;
+                    }
+                }
+            }
+            for tok in 0..past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                let sign: i8 = if tok % 2 == 0 { 1 } else { -1 };
+                for kh in 0..kv {
+                    let base = ((page * blk + off) * kv + kh) * d;
+                    for j in 1..65 {
+                        case.keys[base + j] = 127 * sign;
+                    }
+                    case.values[base + 1] = 100 * sign;
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            assert_eq!(
+                super::int8_scales_nax_mode(&ctx, arrays[7], arrays[8], case.scale),
+                super::Int8NaxScaleMode::Fast,
+                "uniform key_scales=256.0 must enter NAX and rely on the GPU prescale sentinel"
+            );
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                scatter,
+            )
+            .expect("extreme query dynamic range nax");
+            assert_eq!(scattered, scatter);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            assert!(
+                expected[1] > 0.8,
+                "test setup expected strong signal (>0.8), got {}",
+                expected[1]
+            );
+            assert_matches_oracle(
+                &actual,
+                &expected,
+                2e-2,
+                &format!("extreme_q_range_nq{nq}_past{past}"),
+            );
+        }
+    }
+
+    #[test]
+    fn int8_deep_attention_sink_with_large_value_scales_matches_fp64_oracle() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let has_nax = {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            require_nax_or_skip(&ctx)
+        };
+        // Score gap ~130.18 log2 units (2^-130.18 ~ 6.48e-40 < FP32 min normal 1.18e-38) with
+        // value_scales = 2.5e38 so tail tokens produce an O(1) output (~2.06) that vanishes
+        // under naive exp2/FP32 scaling or overflows if value_scales is multiplied early.
+        let build_case =
+            |nq: i32, past: i32, sink_tok: usize, tail_start: usize, tail_end: usize| {
+                let kv = INT8_KV_HEADS as usize;
+                let d = INT8_HEAD as usize;
+                let blk = INT8_BLOCK as usize;
+                let mut case = Int8Case::new(nq, past, 971);
+                case.query_f32.fill(0.0);
+                case.keys.fill(0);
+                case.values.fill(0);
+                case.new_key.fill(0);
+                case.new_value.fill(0);
+                case.key_scales.fill(1.0);
+                case.value_scales.fill(2.5e38);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        case.query_f32[(hi * nq as usize + r) * d] = 14.4375;
+                    }
+                }
+                let sp = case.table[sink_tok / blk] as usize;
+                let so = sink_tok % blk;
+                for kh in 0..kv {
+                    case.keys[((sp * blk + so) * kv + kh) * d] = 100;
+                }
+                for tok in tail_start..tail_end {
+                    let page = case.table[tok / blk] as usize;
+                    let off = tok % blk;
+                    for kh in 0..kv {
+                        case.values[((page * blk + off) * kv + kh) * d + 1] = 1;
+                    }
+                }
+                case
+            };
+
+        // 1. Portable Metal 3.x decode (interleaved + contiguous multi-partition).
+        for (label, nq, past, sink, t0, t1, dec_nax, contig) in [
+            ("portable_interleaved", 4, 260, 0, 1, 101, Some("0"), None),
+            (
+                "portable_contiguous",
+                4,
+                520,
+                0,
+                260,
+                360,
+                Some("0"),
+                Some("1"),
+            ),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let case = build_case(nq, past, sink, t0, t1);
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(label);
+            assert!(!scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            assert!(
+                expected[1] > 1.0,
+                "{label} expected >1.0, got {}",
+                expected[1]
+            );
+            assert_matches_oracle(&actual, &expected, 3e-2, label);
+        }
+
+        if !has_nax {
+            return;
+        }
+        // 2. NAX decode (intratile, intertile sink-first, intertile sink-second, multi-partition)
+        //    and NAX prefill (intratile, intertile sink-first, intertile sink-second).
+        for (label, nq, past, sink, t0, t1, parts, scatter) in [
+            ("nax_dec_intratile", 4, 260, 0, 1, 101, "1", true),
+            ("nax_dec_sink_first", 4, 260, 0, 130, 230, "1", true),
+            ("nax_dec_sink_second", 4, 260, 130, 0, 100, "1", true),
+            ("nax_dec_multipart", 4, 520, 0, 260, 360, "4", false),
+            ("nax_pref_intratile", 16, 2040, 0, 1, 101, "1", false),
+            ("nax_pref_sink_first", 16, 2040, 0, 130, 230, "1", false),
+            ("nax_pref_sink_second", 16, 2040, 130, 0, 100, "1", false),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some(parts)),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let case = build_case(nq, past, sink, t0, t1);
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                scatter,
+            )
+            .expect(label);
+            assert_eq!(scattered, scatter, "{label} expected NAX path");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            assert!(
+                expected[1] > 1.0,
+                "{label} expected >1.0, got {}",
+                expected[1]
+            );
+            assert_matches_oracle(&actual, &expected, 3e-2, label);
+        }
+    }
+
+    #[test]
+    fn int8_decode_portable_and_nax_canceling_large_value_scales_avoid_nan() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let has_nax = {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            require_nax_or_skip(&ctx)
+        };
+        // Partition-level values sum to +/-large, then cancel to 0 across partitions.
+        // Multiplying by value_scales = 2.5e38 before reduction produces +inf + (-inf) = NaN.
+        let build_case = |nq: i32, past: i32| {
+            let kv = INT8_KV_HEADS as usize;
+            let d = INT8_HEAD as usize;
+            let blk = INT8_BLOCK as usize;
+            let mut case = Int8Case::new(nq, past, 981);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(2.5e38);
+            // Half pages +127, half pages -127 so each 256-token contiguous partition has huge
+            // same-sign magnitude while the total cancels cleanly to 0.
+            let half = past as usize / 2;
+            for tok in 0..past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                let sign: i8 = if tok < half { 1 } else { -1 };
+                for kh in 0..kv {
+                    let base = ((page * blk + off) * kv + kh) * d;
+                    case.values[base..base + d].fill(127 * sign);
+                }
+            }
+            case
+        };
+
+        for (label, nq, past, dec_nax, contig, pref_nax, parts) in [
+            (
+                "portable_interleaved_cancel",
+                4,
+                256,
+                Some("0"),
+                None,
+                None,
+                None,
+            ),
+            (
+                "portable_contiguous_cancel",
+                4,
+                512,
+                Some("0"),
+                Some("1"),
+                None,
+                None,
+            ),
+            ("nax_decode_cancel", 4, 512, None, None, None, Some("4")),
+            ("nax_prefill_cancel", 16, 2048, None, None, None, None),
+            (
+                "gather_prefill_cancel",
+                16,
+                256,
+                Some("0"),
+                None,
+                Some("gather"),
+                None,
+            ),
+        ] {
+            if dec_nax.is_none() && !has_nax {
+                continue;
+            }
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", parts),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let case = build_case(nq, past);
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(label);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            for (idx, &v) in actual.iter().enumerate() {
+                assert!(
+                    v.is_finite() && v.abs() < 1e-3,
+                    "{label}[{idx}] expected finite ~0.0, got {v}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int8_nax_misaligned_sliced_inputs_match_oracle() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("2")),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        for (label, nq, past, scatter, seed) in [
+            ("nax_dec_misaligned", 4, 260, true, 991),
+            ("nax_pref_misaligned", 16, 2040, false, 992),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let case = Int8Case::new(nq, past, seed);
+
+            // Build lazy misaligned sliced views for query (2B offset), new_key (3B), new_value (5B),
+            // table (4B), and position (4B), plus evaluated misaligned slices for key/value scales (4B).
+            let mut q_pad = vec![0.0f32; 1 + case.query_f32.len()];
+            q_pad[1..].copy_from_slice(&case.query_f32);
+            let q_pad_f32 = f32_array(&mut ctx, &q_pad, &[q_pad.len() as i32]);
+            let q_pad_f16 = ctx
+                .astype(q_pad_f32, mlx::mlx_dtype__MLX_FLOAT16)
+                .expect("cast padded q");
+            let q_slice = ctx
+                .slice(q_pad_f16, &[1], &[q_pad.len() as i32])
+                .expect("slice q");
+            let q16 = ctx
+                .reshape(q_slice, &[1, INT8_HEADS, case.nq, INT8_HEAD])
+                .expect("reshape q");
+
+            let keys = i8_array(
+                &mut ctx,
+                &case.keys,
+                &[case.num_blocks, INT8_BLOCK, INT8_KV_HEADS, INT8_HEAD],
+            );
+            let values = i8_array(
+                &mut ctx,
+                &case.values,
+                &[case.num_blocks, INT8_BLOCK, INT8_KV_HEADS, INT8_HEAD],
+            );
+
+            let mut tab_pad = vec![777i32; 1 + case.table.len()];
+            tab_pad[1..].copy_from_slice(&case.table);
+            let tab_raw = i32_array(&mut ctx, &tab_pad, &[tab_pad.len() as i32]);
+            let tab_slice = ctx
+                .slice(tab_raw, &[1], &[tab_pad.len() as i32])
+                .expect("slice table");
+            let table = ctx
+                .reshape(tab_slice, &[1, case.num_blocks])
+                .expect("reshape table");
+
+            let mut nk_pad = vec![42i8; 3 + case.new_key.len()];
+            nk_pad[3..].copy_from_slice(&case.new_key);
+            let nk_raw = i8_array(&mut ctx, &nk_pad, &[nk_pad.len() as i32]);
+            let nk_slice = ctx
+                .slice(nk_raw, &[3], &[nk_pad.len() as i32])
+                .expect("slice new_key");
+            let new_key = ctx
+                .reshape(nk_slice, &[case.nq, 1, INT8_KV_HEADS, INT8_HEAD])
+                .expect("reshape new_key");
+
+            let mut nv_pad = vec![-17i8; 5 + case.new_value.len()];
+            nv_pad[5..].copy_from_slice(&case.new_value);
+            let nv_raw = i8_array(&mut ctx, &nv_pad, &[nv_pad.len() as i32]);
+            let nv_slice = ctx
+                .slice(nv_raw, &[5], &[nv_pad.len() as i32])
+                .expect("slice new_value");
+            let new_value = ctx
+                .reshape(nv_slice, &[case.nq, 1, INT8_KV_HEADS, INT8_HEAD])
+                .expect("reshape new_value");
+
+            let pos_raw = i32_array(&mut ctx, &[999, case.past, 0], &[3]);
+            let position = ctx.slice(pos_raw, &[1], &[3]).expect("slice position");
+
+            let mut ks_pad = vec![0.0f32; 1 + case.key_scales.len()];
+            ks_pad[1..].copy_from_slice(&case.key_scales);
+            let ks_raw = f32_array(&mut ctx, &ks_pad, &[ks_pad.len() as i32]);
+            let ks_slice = ctx
+                .slice(ks_raw, &[1], &[ks_pad.len() as i32])
+                .expect("slice key_scales");
+            let ks = ctx
+                .reshape(ks_slice, &[1, 1, INT8_KV_HEADS, INT8_HEAD])
+                .expect("reshape key_scales");
+
+            let mut vs_pad = vec![0.0f32; 1 + case.value_scales.len()];
+            vs_pad[1..].copy_from_slice(&case.value_scales);
+            let vs_raw = f32_array(&mut ctx, &vs_pad, &[vs_pad.len() as i32]);
+            let vs_slice = ctx
+                .slice(vs_raw, &[1], &[vs_pad.len() as i32])
+                .expect("slice value_scales");
+            let vs = ctx
+                .reshape(vs_slice, &[1, 1, INT8_KV_HEADS, INT8_HEAD])
+                .expect("reshape value_scales");
+
+            // Materialize only the misaligned scale views so `int8_scales_nax_mode` sees them
+            // while keeping query, table, new_key, new_value, and position lazy & misaligned.
+            let mut scale_eval = VectorArray::new();
+            scale_eval.append(ks);
+            scale_eval.append(vs);
+            mlx_wrap::eval(&scale_eval).expect("eval misaligned scale views");
+
+            let arrays = [
+                q16, keys, values, table, new_key, new_value, position, ks, vs,
+            ];
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                scatter,
+            )
+            .expect(label);
+            assert_eq!(scattered, scatter, "{label} expected NAX path");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp32();
+            assert_matches_oracle(&actual, &expected, 2.5e-2, label);
+            if scatter {
+                verify_inplace_scatter(&case, keys, values);
+            }
+        }
+    }
+
+    #[test]
+    fn int8_nax_large_value_scales_preserve_qk_and_pv_precision() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("2")),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        let blk = INT8_BLOCK as usize;
+
+        for (nq, past, scatter) in [(4, 260, true), (16, 2040, false)] {
+            // Subtest A: QK FP16 prescale rounding amplified by value_scales = 400.0 even when
+            // raw tot_score_bound (~0.00039) is well below 0.02. Channels 0..50 (+127) and
+            // 50..100 (-127) differ by 2^-12 in key_scales so FP16 prescale rounds both to 1.0
+            // (collapsing the ~+4.92 output to 0.0) unless the max_vs bound routes QK to FP32.
+            {
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                let mut case = Int8Case::new(nq, past, 1001);
+                case.query_f32.fill(0.0);
+                case.keys.fill(0);
+                case.values.fill(0);
+                case.new_key.fill(0);
+                case.new_value.fill(0);
+                case.key_scales.fill(0.001);
+                for kh in 0..kv {
+                    case.key_scales[kh * d..kh * d + 50].fill(0.001_000_244);
+                }
+                case.value_scales.fill(400.0);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        let base = (hi * nq as usize + r) * d;
+                        case.query_f32[base..base + 100].fill(1.0);
+                    }
+                }
+                for tok in 0..past as usize {
+                    let page = case.table[tok / blk] as usize;
+                    let off = tok % blk;
+                    let sign: i8 = if tok % 2 == 0 { 1 } else { -1 };
+                    for kh in 0..kv {
+                        let base = ((page * blk + off) * kv + kh) * d;
+                        case.keys[base..base + 50].fill(127 * sign);
+                        case.keys[base + 50..base + 100].fill(-127 * sign);
+                        case.values[base + 1] = 127 * sign;
+                    }
+                }
+                let arrays = case.build_arrays(&mut ctx);
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    scatter,
+                )
+                .expect("nax large vs qk precision");
+                assert_eq!(scattered, scatter);
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                let expected = case.reference_fp64();
+                assert!(
+                    expected[1] > 4.0,
+                    "test setup expected strong QK signal (>4.0), got {}",
+                    expected[1]
+                );
+                assert_matches_oracle(
+                    &actual,
+                    &expected,
+                    0.15,
+                    &format!("nax_large_vs_qk_nq{nq}_past{past}"),
+                );
+            }
+
+            // Subtest B: Exact power-of-two QK score difference 1/4096 where FP16 probability
+            // rounding turns exp(-1/4096)=0.999756 into 1.0, collapsing the ~+6.20 signal to 0.0
+            // unless high value_scales promotes PV accumulation to FP32.
+            {
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                let mut case = Int8Case::new(nq, past, 1002);
+                case.query_f32.fill(0.0);
+                case.keys.fill(0);
+                case.values.fill(0);
+                case.new_key.fill(0);
+                case.new_value.fill(0);
+                case.key_scales.fill(1.0);
+                case.value_scales.fill(400.0);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        let base = (hi * nq as usize + r) * d;
+                        case.query_f32[base] = 1.0 / 256.0;
+                        case.query_f32[base + 2] = 64.0;
+                    }
+                }
+                for tok in 0..past as usize {
+                    let page = case.table[tok / blk] as usize;
+                    let off = tok % blk;
+                    for kh in 0..kv {
+                        let base = ((page * blk + off) * kv + kh) * d;
+                        if tok == 0 {
+                            case.keys[base] = 1;
+                            case.values[base + 1] = 127;
+                        } else if tok == 1 {
+                            case.keys[base] = 0;
+                            case.values[base + 1] = -127;
+                        } else {
+                            case.keys[base + 2] = -10;
+                        }
+                    }
+                }
+                for r in 0..nq as usize {
+                    for kh in 0..kv {
+                        case.new_key[(r * kv + kh) * d + 2] = -10;
+                    }
+                }
+                let arrays = case.build_arrays(&mut ctx);
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    scatter,
+                )
+                .expect("nax large vs pv precision");
+                assert_eq!(scattered, scatter);
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                let expected = case.reference_fp64();
+                assert!(
+                    expected[1] > 5.0,
+                    "test setup expected strong PV signal (>5.0), got {}",
+                    expected[1]
+                );
+                assert_matches_oracle(
+                    &actual,
+                    &expected,
+                    0.2,
+                    &format!("nax_large_vs_pv_nq{nq}_past{past}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int8_gather_subnormal_fp16_scales_preserve_fp32_precision() {
+        let _guard = EnvGuard::set(&[("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("gather"))]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        let blk = INT8_BLOCK as usize;
+        let mut case = Int8Case::new(16, 250, 1011);
+        case.query_f32.fill(0.0);
+        case.keys.fill(0);
+        case.values.fill(0);
+        case.new_key.fill(0);
+        case.new_value.fill(0);
+        case.scale = 4.0;
+        case.value_scales.fill(0.1);
+        // Both 8.3e-7 and 8.1e-7 satisfy 127 * ks > 1e-4 (so an FP16-safe heuristic would run
+        // FP16 gather), yet for k = +/-1 both quantize to identical FP16 subnormal 14 * 2^-24,
+        // collapsing the ~+5.47 signal to 0.0. Always-FP32 gather preserves full exponent range.
+        for kh in 0..kv {
+            for j in 0..d {
+                case.key_scales[kh * d + j] = if j % 2 == 0 { 8.3e-7 } else { 8.1e-7 };
+            }
+        }
+        for hi in 0..INT8_HEADS as usize {
+            for r in 0..case.nq as usize {
+                let base = (hi * case.nq as usize + r) * d;
+                case.query_f32[base..base + d].fill(60_000.0);
+            }
+        }
+        for tok in 0..case.past as usize {
+            let page = case.table[tok / blk] as usize;
+            let off = tok % blk;
+            let sign: i8 = if tok % 2 == 0 { 1 } else { -1 };
+            for kh in 0..kv {
+                let base = ((page * blk + off) * kv + kh) * d;
+                for j in 0..d {
+                    case.keys[base + j] = if j % 2 == 0 { sign } else { -sign };
+                }
+                case.values[base + 1] = 100 * sign;
+            }
+        }
+        let arrays = case.build_arrays(&mut ctx);
+        let (out, scattered) = int8_attention(
+            &mut ctx,
+            &arrays,
+            case.nq,
+            case.past + case.nq,
+            case.scale,
+            false,
+        )
+        .expect("gather fp32 subnormal scale precision");
+        assert!(!scattered);
+        let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+        let expected = case.reference_fp64();
+        assert!(
+            expected[1] > 4.0,
+            "test setup expected strong signal (>4.0), got {}",
+            expected[1]
+        );
+        assert_matches_oracle(&actual, &expected, 0.25, "gather_subnormal_fp16_scales");
+    }
+
+    #[test]
+    fn int8_overflowing_key_scale_times_scale_avoids_nan() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let has_nax = {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            require_nax_or_skip(&ctx)
+        };
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        let blk = INT8_BLOCK as usize;
+
+        let build_case = |nq: i32, past: i32| {
+            let mut case = Int8Case::new(nq, past, 1021);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            // key_scales * scale = 1e40 overflows FP32 to +inf; channel 0 has K=0 so naive
+            // prescaling produces (+inf) * 0 = NaN while channel 1 selects token 0 cleanly.
+            case.key_scales.fill(1e20);
+            case.scale = 1e20;
+            case.value_scales.fill(0.01);
+            let q_sub = 1.0f32 / 16_777_216.0; // exact FP16 subnormal 2^-24
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let base = (hi * nq as usize + r) * d;
+                    case.query_f32[base] = 1.0;
+                    case.query_f32[base + 1] = q_sub;
+                }
+            }
+            for tok in 0..past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                for kh in 0..kv {
+                    let base = ((page * blk + off) * kv + kh) * d;
+                    if tok == 0 {
+                        case.keys[base + 1] = 1;
+                        case.values[base] = 100;
+                    } else {
+                        case.values[base] = -100;
+                    }
+                }
+            }
+            case
+        };
+
+        for (label, nq, past, dec_nax, contig, pref_nax, parts) in [
+            (
+                "portable_interleaved_ovf",
+                4,
+                260,
+                Some("0"),
+                None,
+                None,
+                None,
+            ),
+            (
+                "portable_contiguous_ovf",
+                4,
+                520,
+                Some("0"),
+                Some("1"),
+                None,
+                None,
+            ),
+            ("nax_decode_ovf", 4, 520, None, None, None, Some("4")),
+            ("nax_prefill_ovf", 16, 2040, None, None, None, None),
+            (
+                "gather_prefill_ovf",
+                16,
+                250,
+                Some("0"),
+                None,
+                Some("gather"),
+                None,
+            ),
+        ] {
+            if dec_nax.is_none() && !has_nax {
+                continue;
+            }
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", parts),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let case = build_case(nq, past);
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(label);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            assert!(
+                (expected[0] - 1.0).abs() < 1e-3,
+                "{label} expected +1.0, got {}",
+                expected[0]
+            );
+            assert_matches_oracle(&actual, &expected, 2e-2, label);
+        }
+    }
+
+    #[test]
+    fn int8_extreme_natural_log_scores_avoid_log2e_overflow() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let has_nax = {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            require_nax_or_skip(&ctx)
+        };
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // Score = 2.0 * 1 * 1e20 * 1.2e18 = 2.4e38 (finite FP32), whereas 2.4e38 * LOG2E = 3.46e38
+        // overflows FP32 to +inf and makes (+inf) - (+inf) = NaN unless scores stay in natural log.
+        for mixed_signs in [false, true] {
+            for (label, nq, past, dec_nax, contig, parts) in [
+                ("portable_interleaved_nat", 4, 256, Some("0"), None, None),
+                (
+                    "portable_contiguous_nat",
+                    4,
+                    512,
+                    Some("0"),
+                    Some("1"),
+                    None,
+                ),
+                ("nax_decode_nat", 4, 512, None, None, Some("4")),
+                ("nax_prefill_nat", 16, 2048, None, None, None),
+            ] {
+                if dec_nax.is_none() && !has_nax {
+                    continue;
+                }
+                let _guard = EnvGuard::set(&[
+                    ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                    ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+                    ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", parts),
+                ]);
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                let mut case = Int8Case::new(nq, past, 1031);
+                case.query_f32.fill(0.0);
+                case.keys.fill(0);
+                case.values.fill(0);
+                case.new_key.fill(0);
+                case.new_value.fill(0);
+                case.key_scales.fill(1e20);
+                case.scale = 1.2e18;
+                case.value_scales.fill(0.01);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        case.query_f32[(hi * nq as usize + r) * d] = 2.0;
+                    }
+                }
+                for tok in 0..past as usize {
+                    let page = case.table[tok / blk] as usize;
+                    let off = tok % blk;
+                    for kh in 0..kv {
+                        let base = ((page * blk + off) * kv + kh) * d;
+                        if mixed_signs {
+                            case.keys[base] = if tok == 0 { 1 } else { -1 };
+                            case.values[base] = if tok == 0 { 100 } else { -100 };
+                        } else {
+                            case.keys[base] = 1;
+                            case.values[base] = if tok % 2 == 0 { 100 } else { 0 };
+                        }
+                    }
+                }
+                for r in 0..nq as usize {
+                    for kh in 0..kv {
+                        let base = (r * kv + kh) * d;
+                        if mixed_signs {
+                            case.new_key[base] = -1;
+                            case.new_value[base] = -100;
+                        } else {
+                            case.new_key[base] = 1;
+                            case.new_value[base] = if (past as usize + r).is_multiple_of(2) {
+                                100
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                }
+                let arrays = case.build_arrays(&mut ctx);
+                let (out, _) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    false,
+                )
+                .expect(label);
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                let expected = case.reference_fp64();
+                assert_matches_oracle(
+                    &actual,
+                    &expected,
+                    2e-2,
+                    &format!("{label}_mixed{mixed_signs}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int8_nan_inputs_propagate_to_output() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let has_nax = {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            require_nax_or_skip(&ctx)
+        };
+
+        // 1. NaN in query propagates across portable decode, NAX decode, NAX prefill, and gather.
+        for (label, nq, past, dec_nax, contig, pref_nax, parts) in [
+            (
+                "nan_q_portable_interleaved",
+                4,
+                260,
+                Some("0"),
+                None,
+                None,
+                None,
+            ),
+            (
+                "nan_q_portable_contiguous",
+                4,
+                520,
+                Some("0"),
+                Some("1"),
+                None,
+                None,
+            ),
+            ("nan_q_nax_decode", 4, 520, None, None, None, Some("4")),
+            ("nan_q_nax_prefill", 16, 2040, None, None, None, None),
+            (
+                "nan_q_gather",
+                16,
+                250,
+                Some("0"),
+                None,
+                Some("gather"),
+                None,
+            ),
+        ] {
+            if dec_nax.is_none() && !has_nax {
+                continue;
+            }
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", parts),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1041);
+            case.query_f32[0] = f32::NAN;
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(label);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert!(
+                actual[0].is_nan(),
+                "{label}: expected NaN at row 0 head 0 dim 0, got {}",
+                actual[0]
+            );
+        }
+
+        // 2. NaN in key_scales or value_scales propagates across portable decode and gather.
+        for nan_on_key in [true, false] {
+            for (label, nq, past, contig, pref_nax) in [
+                ("nan_scale_portable_interleaved", 4, 260, None, None),
+                ("nan_scale_portable_contiguous", 4, 520, Some("1"), None),
+                ("nan_scale_gather", 16, 250, None, Some("gather")),
+            ] {
+                let _guard = EnvGuard::set(&[
+                    ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                    ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ]);
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                let mut case = Int8Case::new(nq, past, 1042);
+                if nan_on_key {
+                    case.key_scales[0] = f32::NAN;
+                } else {
+                    case.value_scales[0] = f32::NAN;
+                }
+                let arrays = case.build_arrays(&mut ctx);
+                let (out, _) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    false,
+                )
+                .expect(label);
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                assert!(
+                    actual[0].is_nan(),
+                    "{label} (nan_on_key={nan_on_key}): expected NaN at output[0], got {}",
+                    actual[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int8_qk_catastrophic_cancellation_matches_fp64() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        for (label, nq, past, dec_nax, pref_nax, contig) in [
+            ("qk_cancel_portable_dec", 2, 300, Some("0"), None, None),
+            (
+                "qk_cancel_portable_contig",
+                2,
+                300,
+                Some("0"),
+                None,
+                Some("1"),
+            ),
+            ("qk_cancel_nax_dec", 2, 300, None, None, None),
+            ("qk_cancel_nax_pref", 12, 2048, None, None, None),
+            (
+                "qk_cancel_gather_guard",
+                12,
+                300,
+                Some("0"),
+                Some("gather"),
+                None,
+            ),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1101);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            // Large cancelling channels (d=0,1: +/- 1e6 * 127 * scale) plus small signal at d=2.
+            case.key_scales.fill(1.0);
+            for kh in 0..kv {
+                case.key_scales[kh * d] = 1e6;
+                case.key_scales[kh * d + 1] = 1e6;
+                case.key_scales[kh * d + 2] = 1.0;
+            }
+            case.value_scales.fill(1.0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    case.query_f32[off] = 1.0;
+                    case.query_f32[off + 1] = -1.0;
+                    case.query_f32[off + 2] = 1.0;
+                }
+            }
+            // Token 0: +1e6*127 - 1e6*127 + 64*scale = +4.0, V[0] = +100
+            // Token 1: +1e6*127 - 1e6*127 - 64*scale = -4.0, V[0] = -100
+            let page0 = case.table[0] as usize;
+            for kh in 0..kv {
+                let off0 = ((page0 * blk) * kv + kh) * d;
+                case.keys[off0] = 127;
+                case.keys[off0 + 1] = 127;
+                case.keys[off0 + 2] = 64;
+                case.values[off0] = 100;
+
+                let off1 = ((page0 * blk + 1) * kv + kh) * d;
+                case.keys[off1] = 127;
+                case.keys[off1 + 1] = 127;
+                case.keys[off1 + 2] = -64;
+                case.values[off1] = -100;
+            }
+            let expected = case.reference_fp64();
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(label);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_matches_oracle(&actual, &expected, 2e-2, label);
+        }
+    }
+
+    #[test]
+    fn int8_pv_catastrophic_cancellation_matches_fp64() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        for (label, nq, past, dec_nax, pref_nax, contig) in [
+            ("pv_cancel_portable_dec", 2, 512, Some("0"), None, None),
+            (
+                "pv_cancel_portable_contig",
+                2,
+                512,
+                Some("0"),
+                None,
+                Some("1"),
+            ),
+            ("pv_cancel_nax_dec", 2, 512, None, None, None),
+            ("pv_cancel_nax_pref", 12, 2048, None, None, None),
+            (
+                "pv_cancel_gather_guard",
+                12,
+                512,
+                Some("0"),
+                Some("gather"),
+                None,
+            ),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1102);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(1.0);
+            // Large value_scale amplifies FP32 PV cancellation across opposite-signed tokens:
+            // token 0 (score 12.0, V = +127), token 1 (score 12.0, V = -127) cancel exactly,
+            // leaving token 2 (score 0.0, V = +127, weight ~ 3.07e-6) * value_scale(1e6) ~ 390.
+            case.value_scales.fill(1e6);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    case.query_f32[(hi * nq as usize + r) * d] = 2.0;
+                }
+            }
+            let page0 = case.table[0] as usize;
+            let page1 = case.table[1] as usize;
+            for kh in 0..kv {
+                let off0 = ((page0 * blk) * kv + kh) * d;
+                case.keys[off0] = 96; // 2.0 * 96 / 16 = 12.0
+                case.values[off0] = 127;
+
+                // Put the cancelling token in another block/partition to test cross-partition lo.
+                let off1 = ((page1 * blk) * kv + kh) * d;
+                case.keys[off1] = 96;
+                case.values[off1] = -127;
+
+                let off2 = ((page0 * blk + 2) * kv + kh) * d;
+                case.keys[off2] = 0; // score = 0.0
+                case.values[off2] = 127;
+            }
+            let expected = case.reference_fp64();
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(label);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            // Output magnitude is ~390 in FP16 (ULP = 0.25); allow 1.0 abs error.
+            assert_matches_oracle(&actual, &expected, 1.0, label);
+        }
+    }
+
+    #[test]
+    fn int8_infinite_value_scales_follow_ieee_zero_times_inf() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        for (label, nq, past, dec_nax, pref_nax, contig) in [
+            ("inf_vs_portable_dec", 2, 300, Some("0"), None, None),
+            ("inf_vs_portable_contig", 2, 300, Some("0"), None, Some("1")),
+            ("inf_vs_nax_dec", 2, 300, None, None, None),
+            ("inf_vs_nax_pref", 12, 2048, None, None, None),
+            (
+                "inf_vs_gather_guard",
+                12,
+                300,
+                Some("0"),
+                Some("gather"),
+                None,
+            ),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1103);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(1);
+            case.new_key.fill(0);
+            case.new_value.fill(1);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            for kh in 0..kv {
+                // d=0: +inf scale with all V=+1 -> +inf
+                case.value_scales[kh * d] = f32::INFINITY;
+                // d=1: +inf scale with one V=0 -> 0 * inf = NaN
+                case.value_scales[kh * d + 1] = f32::INFINITY;
+                // d=2: +inf scale with both V=+1 and V=-1 -> (+inf) + (-inf) = NaN
+                case.value_scales[kh * d + 2] = f32::INFINITY;
+            }
+            let page0 = case.table[0] as usize;
+            for kh in 0..kv {
+                let off0 = ((page0 * blk) * kv + kh) * d;
+                case.values[off0 + 1] = 0;
+                case.values[off0 + 2] = -1;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(label);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert!(
+                actual[0].is_infinite() && actual[0].is_sign_positive(),
+                "{label}: d=0 expected +inf, got {}",
+                actual[0]
+            );
+            assert!(
+                actual[1].is_nan(),
+                "{label}: d=1 expected NaN (0 * inf), got {}",
+                actual[1]
+            );
+            assert!(
+                actual[2].is_nan(),
+                "{label}: d=2 expected NaN (+inf + -inf), got {}",
+                actual[2]
+            );
+        }
+    }
+
+    #[test]
+    fn int8_gather_fallback_handles_extreme_scales_and_deep_sink() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("gather")),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // 1. Key scales 1e38 * scale 1e-38 (overflows raw `int8 * key_scale` in INT8_GATHER).
+        {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(16, 260, 1104);
+            case.scale = 1e-38 * (1.0 / (INT8_HEAD as f32).sqrt());
+            case.key_scales.fill(1e38);
+            case.value_scales.fill(0.05);
+            let expected = case.reference_fp64();
+            let arrays = case.build_arrays(&mut ctx);
+            assert!(!int8_gather_sdpa_safe(
+                &ctx, arrays[0], arrays[7], arrays[8], case.scale
+            ));
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("gather fallback extreme 1e38 key_scales");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_matches_oracle(&actual, &expected, 2e-2, "gather_fallback_ks_1e38");
+        }
+
+        // 2. Deep attention sink with large value_scales=400.0 (underflows FP16/FP32 SDPA path).
+        {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(12, 600, 1105);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(400.0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..case.nq as usize {
+                    case.query_f32[(hi * case.nq as usize + r) * d] = 2.75;
+                }
+            }
+            let page0 = case.table[0] as usize;
+            for kh in 0..kv {
+                case.keys[((page0 * blk) * kv + kh) * d] = 100;
+            }
+            for tok in 128..case.past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                for kh in 0..kv {
+                    case.values[((page * blk + off) * kv + kh) * d + 1] = 127;
+                }
+            }
+            let expected = case.reference_fp64();
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("gather fallback deep sink");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_matches_oracle(&actual, &expected, 3e-2, "gather_fallback_deep_sink");
+        }
+    }
+
+    #[test]
+    fn int8_decode_portable_qk_cancellation_matches_fp64() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        for (nax_env, label) in [(Some("0"), "portable"), (None, "nax")] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", nax_env),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("2")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if nax_env.is_none() && !require_nax_or_skip(&ctx) {
+                continue;
+            }
+            let mut case = Int8Case::new(4, 260, 1201);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(128.0);
+            case.value_scales.fill(0.1);
+            // 8 channels of +32768 (lane 0: +2.66e8, FP32 ULP = 32) followed by channel 8
+            // (+/-8.0, 1/4 ULP) and 8 channels of -32768 (lane 2: -2.66e8). Plain FP32 dot
+            // products (sequential, SIMD butterfly, or 16-wide MMA) erase channel 8 completely.
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..case.nq as usize {
+                    let base = (hi * case.nq as usize + r) * d;
+                    for c in 0..8 {
+                        case.query_f32[base + c] = 32768.0;
+                        case.query_f32[base + 16 + c] = -32768.0;
+                    }
+                    case.query_f32[base + 8] = 1.0;
+                }
+            }
+            for (tok, k8, v0) in [(0usize, 1i8, 100i8), (1usize, -1i8, -100i8)] {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                for kh in 0..kv {
+                    let base = ((page * blk + off) * kv + kh) * d;
+                    for c in 0..8 {
+                        case.keys[base + c] = 127;
+                        case.keys[base + 16 + c] = 127;
+                    }
+                    case.keys[base + 8] = k8;
+                    case.values[base] = v0;
+                }
+            }
+            let expected = case.reference_fp64();
+            assert!(
+                expected[0] > 7.0,
+                "{label}: expected strong QK cancellation signal (>7.0), got {}",
+                expected[0]
+            );
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("qk cancellation decode");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_matches_oracle(&actual, &expected, 2e-2, &format!("qk_cancel_{label}"));
+        }
+    }
+
+    #[test]
+    fn int8_gather_post_cancelling_query_materialized_and_lazy() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("gather")),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        for materialize in [true, false] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(9, 260, 1202);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(128.0);
+            case.value_scales.fill(0.1);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..case.nq as usize {
+                    let base = (hi * case.nq as usize + r) * d;
+                    for c in 0..8 {
+                        case.query_f32[base + c] = 32768.0;
+                        case.query_f32[base + 16 + c] = -32768.0;
+                    }
+                    case.query_f32[base + 8] = 1.0;
+                }
+            }
+            for (tok, k8, v0) in [(0usize, 1i8, 100i8), (1usize, -1i8, -100i8)] {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                for kh in 0..kv {
+                    let base = ((page * blk + off) * kv + kh) * d;
+                    for c in 0..8 {
+                        case.keys[base + c] = 127;
+                        case.keys[base + 16 + c] = 127;
+                    }
+                    case.keys[base + 8] = k8;
+                    case.values[base] = v0;
+                }
+            }
+            let expected = case.reference_fp64();
+            assert!(expected[0] > 7.0);
+            let mut arrays = case.build_arrays(&mut ctx);
+            if materialize {
+                assert_eq!(unsafe { mlx::mlx_array_eval(arrays[0]) }, 0);
+                assert!(
+                    !int8_gather_sdpa_safe(&ctx, arrays[0], arrays[7], arrays[8], case.scale),
+                    "materialized cancelling query must bypass gather+SDPA"
+                );
+            } else {
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                let zero16 = ctx
+                    .astype(zero, mlx::mlx_dtype__MLX_FLOAT16)
+                    .expect("cast zero");
+                arrays[0] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, arrays[0], zero16, st) })
+                    .expect("lazy query");
+                assert!(
+                    int8_gather_sdpa_safe(&ctx, arrays[0], arrays[7], arrays[8], case.scale),
+                    "lazy query with safe scales enters gather+SDPA+post guard"
+                );
+            }
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("nq=9 cancelling query");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_matches_oracle(
+                &actual,
+                &expected,
+                2e-2,
+                if materialize {
+                    "nq9_cancel_materialized"
+                } else {
+                    "nq9_cancel_lazy_post"
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn int8_large_score_df_preserves_sub_ulp_differences() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        let configs = [
+            (
+                "portable_strided",
+                Some("0"),
+                Some("0"),
+                Some("gather"),
+                4,
+                512,
+            ),
+            (
+                "portable_contig",
+                Some("0"),
+                Some("1"),
+                Some("gather"),
+                4,
+                512,
+            ),
+            (
+                "gather_post_lazy",
+                Some("0"),
+                Some("0"),
+                Some("gather"),
+                12,
+                512,
+            ),
+            ("nax_decode", None, Some("0"), None, 4, 512),
+            ("nax_prefill", None, Some("0"), None, 16, 2040),
+        ];
+        for (label, dec_nax, contig, pref_nax, nq, past) in configs {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("2")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if dec_nax.is_none() && !require_nax_or_skip(&ctx) {
+                continue;
+            }
+            let mut case = Int8Case::new(nq, past, 1203);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(16.0);
+            case.value_scales.fill(0.1);
+            // 17 * 4096 * 127 = 8,843,264 (> 2^23, where FP32 ULP = 1.0).
+            // Token 0 has score 8,843,264.0 (v=-100); token 257 (in a different partition/tile)
+            // has score 8,843,264.25 (v=+100). Dropping score `lo` collapses output from +1.24 to 0.
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..case.nq as usize {
+                    let base = (hi * case.nq as usize + r) * d;
+                    for c in 0..17 {
+                        case.query_f32[base + c] = 4096.0;
+                    }
+                    case.query_f32[base + 17] = 0.25;
+                }
+            }
+            for (tok, k17, v0) in [(0usize, 0i8, -100i8), (257usize, 1i8, 100i8)] {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                for kh in 0..kv {
+                    let base = ((page * blk + off) * kv + kh) * d;
+                    for c in 0..17 {
+                        case.keys[base + c] = 127;
+                    }
+                    case.keys[base + 17] = k17;
+                    case.values[base] = v0;
+                }
+            }
+            let expected = case.reference_fp64();
+            assert!(
+                expected[0] > 1.2,
+                "{label}: expected sub-ULP DF signal (>1.2), got {}",
+                expected[0]
+            );
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("large score DF");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_matches_oracle(&actual, &expected, 2e-2, &format!("large_score_df_{label}"));
+        }
+    }
+
+    #[test]
+    fn int8_biased_ldexp_deep_sink_transition_matches_fp64() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        let configs = [
+            (
+                "portable_contig",
+                Some("0"),
+                Some("1"),
+                Some("gather"),
+                1,
+                256,
+            ),
+            ("nax_decode_exact", None, Some("0"), None, 1, 1026),
+            ("nax_prefill_exact", None, Some("0"), None, 16, 2040),
+        ];
+        for (label, dec_nax, contig, pref_nax, nq, past) in configs {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("1")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if dec_nax.is_none() && !require_nax_or_skip(&ctx) {
+                continue;
+            }
+            let mut case = Int8Case::new(nq, past, 1204);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(3e38);
+            // Token 0: score 0.0; tokens 1..mid: score 50.0 (activates bias=80, out ~ 2^87..2^97);
+            // token mid: score 154.25 (d_exp = -150.4 < -150, requiring normalized frexp+ldexp).
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..case.nq as usize {
+                    let base = (hi * case.nq as usize + r) * d;
+                    case.query_f32[base] = 100.0;
+                    case.query_f32[base + 1] = 17.0;
+                }
+            }
+            let mid = (past as usize).min(1025) - 1;
+            for tok in 1..mid {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                for kh in 0..kv {
+                    let base = ((page * blk + off) * kv + kh) * d;
+                    case.keys[base] = 8;
+                    case.values[base] = 127;
+                }
+            }
+            {
+                let page = case.table[mid / blk] as usize;
+                let off = mid % blk;
+                for kh in 0..kv {
+                    let base = ((page * blk + off) * kv + kh) * d;
+                    case.keys[base] = 24;
+                    case.keys[base + 1] = 4;
+                }
+            }
+            let expected = if dec_nax == Some("0") {
+                case.reference_fp64_f32_query()
+            } else {
+                case.reference_fp64()
+            };
+            assert!(
+                expected[0] > 4e-3,
+                "{label}: expected non-zero biased ldexp output (>4e-3), got {}",
+                expected[0]
+            );
+            let mut arrays = case.build_arrays(&mut ctx);
+            if dec_nax == Some("0") {
+                // Keep FP32 output on the smaller 256-token single-partition case so the ~5.1e-3
+                // signal is verified well above FP16 rounding.
+                arrays[0] = f32_array(
+                    &mut ctx,
+                    &case.query_f32,
+                    &[1, INT8_HEADS, case.nq, INT8_HEAD],
+                );
+            }
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("biased ldexp deep sink");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert!(
+                actual[0] > expected[0] * 0.9 && actual[0] < expected[0] * 1.1,
+                "{label}: biased ldexp flushed or drifted: actual={} expected={}",
+                actual[0],
+                expected[0]
+            );
+        }
+    }
+
+    #[test]
+    fn int8_infinite_value_scale_underflow_returns_nan() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        let configs = [
+            (
+                "portable_strided",
+                Some("0"),
+                Some("0"),
+                Some("gather"),
+                4,
+                512,
+            ),
+            (
+                "portable_contig",
+                Some("0"),
+                Some("1"),
+                Some("gather"),
+                4,
+                512,
+            ),
+            (
+                "portable_single_part",
+                Some("0"),
+                Some("1"),
+                Some("gather"),
+                1,
+                10,
+            ),
+            (
+                "gather_fallback",
+                Some("0"),
+                Some("0"),
+                Some("gather"),
+                12,
+                512,
+            ),
+            ("default_nax_fallback", None, Some("0"), None, 4, 512),
+        ];
+        for (label, dec_nax, contig, pref_nax, nq, past) in configs {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1205);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(10);
+            case.new_key.fill(0);
+            case.new_value.fill(10);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(0.1);
+            for kh in 0..kv {
+                case.value_scales[kh * d] = f32::INFINITY;
+            }
+            // Token 0 has score -2000 (FP64 softmax weight underflows to exact 0.0 -> 0 * inf = NaN);
+            // all remaining tokens have score 0.0 and strictly positive V=+10 (no sign cancellation).
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..case.nq as usize {
+                    case.query_f32[(hi * case.nq as usize + r) * d] = 256.0;
+                }
+            }
+            let page0 = case.table[0] as usize;
+            for kh in 0..kv {
+                case.keys[(page0 * blk * kv + kh) * d] = -125;
+            }
+            let expected = case.reference_fp64();
+            assert!(
+                expected[0].is_nan(),
+                "{label}: FP64 oracle must produce NaN on d=0"
+            );
+            assert!(
+                (expected[1] - 1.0).abs() < 1e-3,
+                "{label}: FP64 oracle expected ~1.0 on d=1, got {}",
+                expected[1]
+            );
+            let arrays = case.build_arrays(&mut ctx);
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("infinite value_scales underflow");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert!(
+                actual[0].is_nan(),
+                "{label}: expected NaN (0 * inf) on d=0, got {}",
+                actual[0]
+            );
+            assert!(
+                (actual[1] - 1.0).abs() < 2e-2,
+                "{label}: expected ~1.0 on d=1, got {}",
+                actual[1]
+            );
+        }
+    }
+
+    #[test]
+    fn int8_huge_finite_qk_logits_above_flt_max_preserve_softmax() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        let configs = [
+            (
+                "portable_strided_fast",
+                Some("0"),
+                Some("0"),
+                Some("gather"),
+                4,
+                512,
+                0.05f32,
+                false,
+            ),
+            (
+                "portable_contig_fast",
+                Some("0"),
+                Some("1"),
+                Some("gather"),
+                4,
+                512,
+                0.05f32,
+                false,
+            ),
+            ("nax_dec_fast", None, Some("0"), None, 4, 512, 0.05f32, true),
+            (
+                "nax_dec_exact_pv",
+                None,
+                Some("0"),
+                None,
+                4,
+                512,
+                4.0f32,
+                true,
+            ),
+            (
+                "nax_pref_fast",
+                None,
+                Some("0"),
+                None,
+                12,
+                2048,
+                0.05f32,
+                true,
+            ),
+            (
+                "nax_pref_exact_pv",
+                None,
+                Some("0"),
+                None,
+                12,
+                2048,
+                4.0f32,
+                true,
+            ),
+        ];
+        for (label, dec_nax, contig, pref_nax, nq, past, vs_val, need_nax) in configs {
+            for sign_neg in [false, true] {
+                let _guard = EnvGuard::set(&[
+                    ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                    ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ]);
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                if need_nax && !require_nax_or_skip(&ctx) {
+                    continue;
+                }
+                let mut case = Int8Case::new(nq, past, 1301 + u64::from(sign_neg));
+                // q=4.0, ks=1e20, scale=1e19, k=±127 -> |logit| = 5.08e41 > FLT_MAX (3.4e38).
+                case.scale = 1e19;
+                case.query_f32.fill(0.0);
+                case.key_scales.fill(1e20);
+                case.value_scales.fill(vs_val);
+                let bg_k = if sign_neg { -127i8 } else { 126i8 };
+                let top_k = if sign_neg { -126i8 } else { 127i8 };
+                case.keys.fill(bg_k);
+                case.new_key.fill(bg_k);
+                case.values.fill(-120);
+                case.new_value.fill(-120);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..case.nq as usize {
+                        case.query_f32[(hi * case.nq as usize + r) * d] = 4.0;
+                    }
+                }
+                // Tie two max-logit tokens across distinct pages/partitions (tok 0 and tok 300).
+                for (tok, v_fill) in [(0usize, 80i8), (300usize, 40i8)] {
+                    let page = case.table[tok / blk] as usize;
+                    let slot = tok % blk;
+                    for kh in 0..kv {
+                        let base = ((page * blk + slot) * kv + kh) * d;
+                        case.keys[base] = top_k;
+                        for j in 0..d {
+                            case.values[base + j] = v_fill;
+                        }
+                    }
+                }
+                let expected = case.reference_fp64();
+                assert!(
+                    (expected[0] - 60.0 * vs_val).abs() < 1e-2,
+                    "{label} (neg={sign_neg}): oracle mismatch {}",
+                    expected[0]
+                );
+                let arrays = case.build_arrays(&mut ctx);
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    need_nax,
+                )
+                .expect("huge finite QK logits");
+                if need_nax {
+                    assert!(scattered, "{label}: expected NAX path");
+                }
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                assert_matches_oracle(
+                    &actual,
+                    &expected,
+                    (60.0 * vs_val * 2e-3).max(2e-2),
+                    &format!("{label}_neg_{sign_neg}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int8_severe_pv_cancellation_across_value_scale_regimes() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        for (mode_label, nq, past) in [("nax_decode", 4, 512), ("nax_prefill", 12, 2048)] {
+            for vs_val in [0.08f32, 0.5f32, 0.95f32, 16.0f32] {
+                let _guard = EnvGuard::set(&[
+                    ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+                    ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+                ]);
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                if !require_nax_or_skip(&ctx) {
+                    return;
+                }
+                let mut case = Int8Case::new(nq, past, 1309);
+                case.scale = 0.008;
+                case.query_f32.fill(0.0);
+                case.keys.fill(-127);
+                case.new_key.fill(-127);
+                case.values.fill(0);
+                case.new_value.fill(0);
+                case.key_scales.fill(1.0);
+                case.value_scales.fill(vs_val);
+                // Tokens 0 and 300 have scores 0.100 and 0.099 (diff -0.001, exp(-0.001) non-dyadic
+                // in FP16) with opposite V=+127 and V=-127 across partitions.
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..case.nq as usize {
+                        case.query_f32[(hi * case.nq as usize + r) * d] = 0.125;
+                    }
+                }
+                for (tok, k0, v_fill) in [(0usize, 100i8, 127i8), (300usize, 99i8, -127i8)] {
+                    let page = case.table[tok / blk] as usize;
+                    let slot = tok % blk;
+                    for kh in 0..kv {
+                        let base = ((page * blk + slot) * kv + kh) * d;
+                        case.keys[base] = k0;
+                        for j in 0..d {
+                            case.values[base + j] = v_fill;
+                        }
+                    }
+                }
+                let expected = case.reference_fp64();
+                let arrays = case.build_arrays(&mut ctx);
+                let expected_mode = if vs_val <= 1.0 {
+                    Int8NaxScaleMode::Fast
+                } else {
+                    Int8NaxScaleMode::ExactPv
+                };
+                assert_eq!(
+                    int8_scales_nax_mode(&ctx, arrays[7], arrays[8], case.scale),
+                    expected_mode,
+                    "{mode_label} vs={vs_val}: unexpected scale mode"
+                );
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    true,
+                )
+                .expect("severe PV cancellation");
+                assert!(scattered, "{mode_label} vs={vs_val}: expected NAX path");
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                assert_matches_oracle(
+                    &actual,
+                    &expected,
+                    5e-3,
+                    &format!("{mode_label}_vs_{vs_val}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int8_lazy_value_scales_nax_conditional_overlay_and_inplace_scatter() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        for (mode_label, nq, past) in [("nax_decode", 4, 512), ("nax_prefill", 12, 2048)] {
+            for (kind, vs_val, inf_d0) in [
+                ("normal_0p5", 0.5f32, false),
+                ("cancel_16p0", 16.0f32, false),
+                ("inf_d0", 0.1f32, true),
+            ] {
+                let _guard = EnvGuard::set(&[
+                    ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+                    ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+                ]);
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                if !require_nax_or_skip(&ctx) {
+                    return;
+                }
+                let mut case = Int8Case::new(nq, past, 1321);
+                case.query_f32.fill(0.0);
+                case.key_scales.fill(1.0);
+                case.value_scales.fill(vs_val);
+                if inf_d0 {
+                    case.keys.fill(0);
+                    case.new_key.fill(0);
+                    case.values.fill(10);
+                    case.new_value.fill(10);
+                    for kh in 0..kv {
+                        case.value_scales[kh * d] = f32::INFINITY;
+                    }
+                    for hi in 0..INT8_HEADS as usize {
+                        for r in 0..case.nq as usize {
+                            case.query_f32[(hi * case.nq as usize + r) * d] = 256.0;
+                        }
+                    }
+                    let page0 = case.table[0] as usize;
+                    for kh in 0..kv {
+                        case.keys[(page0 * blk * kv + kh) * d] = -125;
+                    }
+                } else {
+                    case.scale = 0.008;
+                    case.keys.fill(-127);
+                    case.new_key.fill(-127);
+                    case.values.fill(0);
+                    case.new_value.fill(0);
+                    for hi in 0..INT8_HEADS as usize {
+                        for r in 0..case.nq as usize {
+                            case.query_f32[(hi * case.nq as usize + r) * d] = 0.125;
+                        }
+                    }
+                    for (tok, k0, v_fill) in [(0usize, 100i8, 127i8), (300usize, 99i8, -127i8)] {
+                        let page = case.table[tok / blk] as usize;
+                        let slot = tok % blk;
+                        for kh in 0..kv {
+                            let base = ((page * blk + slot) * kv + kh) * d;
+                            case.keys[base] = k0;
+                            for j in 0..d {
+                                case.values[base + j] = v_fill;
+                            }
+                        }
+                    }
+                }
+                let expected = case.reference_fp64();
+                let mut arrays = case.build_arrays(&mut ctx);
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                arrays[8] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, arrays[8], zero, st) })
+                    .expect("lazy value_scales");
+                assert_eq!(
+                    int8_scales_nax_mode(&ctx, arrays[7], arrays[8], case.scale),
+                    Int8NaxScaleMode::FastConditional,
+                    "{mode_label}/{kind}: expected FastConditional for lazy value_scales"
+                );
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    true,
+                )
+                .expect("lazy value_scales NAX conditional overlay");
+                assert!(
+                    scattered,
+                    "{mode_label}/{kind}: expected in-place NAX scatter"
+                );
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                verify_inplace_scatter(&case, arrays[1], arrays[2]);
+                if inf_d0 {
+                    assert!(
+                        actual[0].is_nan(),
+                        "{mode_label}/{kind}: expected NaN on d=0, got {}",
+                        actual[0]
+                    );
+                    assert!(
+                        (actual[1] - 1.0).abs() < 2e-2,
+                        "{mode_label}/{kind}: expected ~1.0 on d=1, got {}",
+                        actual[1]
+                    );
+                } else {
+                    assert_matches_oracle(
+                        &actual,
+                        &expected,
+                        5e-3,
+                        &format!("{mode_label}_{kind}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int8_infinite_value_scale_empty_and_underflow_partitions() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        let configs = [
+            ("portable_strided", Some("0"), Some("0"), false),
+            ("portable_contig", Some("0"), Some("1"), false),
+            ("nax_exact_pv", None, Some("0"), true),
+            ("nax_lazy_overlay", None, Some("0"), true),
+        ];
+        // Case A: empty partitions (past=0, nq=1, parts=4) with vs[d=0]=+inf and positive V -> +inf, not NaN.
+        for (label, dec_nax, contig, need_nax) in configs {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("4")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if need_nax && !require_nax_or_skip(&ctx) {
+                continue;
+            }
+            let mut case = Int8Case::new(1, 0, 1341);
+            case.query_f32.fill(0.0);
+            case.new_key.fill(0);
+            case.new_value.fill(10);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(0.1);
+            for kh in 0..kv {
+                case.value_scales[kh * d] = f32::INFINITY;
+            }
+            let mut arrays = case.build_arrays(&mut ctx);
+            if label == "nax_lazy_overlay" {
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                arrays[8] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, arrays[8], zero, st) })
+                    .expect("lazy vs");
+            }
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("empty partitions with +inf vs");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert!(
+                actual[0].is_infinite() && actual[0].is_sign_positive(),
+                "{label} (empty parts): expected +inf on d=0, got {}",
+                actual[0]
+            );
+            assert!(
+                (actual[1] - 1.0).abs() < 2e-2,
+                "{label} (empty parts): expected ~1.0 on d=1, got {}",
+                actual[1]
+            );
+        }
+
+        // Case B: whole second partition underflows relative to partition 0 (score -2000 vs 0)
+        // with vs[d=0]=+inf -> IEEE 0 * inf = NaN on d=0, ~1.0 on d=1.
+        for (label, dec_nax, contig, need_nax) in configs {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("2")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if need_nax && !require_nax_or_skip(&ctx) {
+                continue;
+            }
+            let mut case = Int8Case::new(4, 512, 1347);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.new_key.fill(-125);
+            case.values.fill(10);
+            case.new_value.fill(10);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(0.1);
+            for kh in 0..kv {
+                case.value_scales[kh * d] = f32::INFINITY;
+            }
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..case.nq as usize {
+                    case.query_f32[(hi * case.nq as usize + r) * d] = 256.0;
+                }
+            }
+            for tok in 256..512 {
+                let page = case.table[tok / blk] as usize;
+                let slot = tok % blk;
+                for kh in 0..kv {
+                    case.keys[((page * blk + slot) * kv + kh) * d] = -125;
+                }
+            }
+            let mut arrays = case.build_arrays(&mut ctx);
+            if label == "nax_lazy_overlay" {
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                arrays[8] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, arrays[8], zero, st) })
+                    .expect("lazy vs");
+            }
+            let (out, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("underflowed partition with +inf vs");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert!(
+                actual[0].is_nan(),
+                "{label} (underflow part): expected NaN on d=0, got {}",
+                actual[0]
+            );
+            assert!(
+                (actual[1] - 1.0).abs() < 2e-2,
+                "{label} (underflow part): expected ~1.0 on d=1, got {}",
+                actual[1]
+            );
+        }
+    }
+
+    #[test]
+    fn int8_qk_extreme_cancellation_kulisch_matches_exact_softmax() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        for (label, nq, past, dec_nax, pref_nax, contig, route_kind) in [
+            (
+                "kulisch_portable_dec",
+                2,
+                300,
+                Some("0"),
+                None,
+                None,
+                "portable",
+            ),
+            (
+                "kulisch_portable_contig",
+                2,
+                300,
+                Some("0"),
+                None,
+                Some("1"),
+                "portable",
+            ),
+            ("kulisch_nax_dec", 2, 300, None, None, None, "nax"),
+            ("kulisch_nax_pref", 12, 2048, None, None, None, "nax"),
+            (
+                "kulisch_gather_guard",
+                12,
+                300,
+                Some("0"),
+                Some("gather"),
+                None,
+                "gather_post",
+            ),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if route_kind == "nax" && !require_nax_or_skip(&ctx) {
+                continue;
+            }
+            let mut case = Int8Case::new(nq, past, 1399);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(if route_kind == "gather_post" {
+                0.5
+            } else {
+                1.0
+            });
+            if route_kind == "gather_post" {
+                // Keep key_scales/value_scales safe and put +/-1e30 in a lazy FP32 query so
+                // `int8_gather_sdpa_safe` returns true and `INT8_SDPA_POST` runs its GPU Kulisch guard.
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        let off = (hi * nq as usize + r) * d;
+                        case.query_f32[off] = 1e30;
+                        case.query_f32[off + 64] = 1.0;
+                        case.query_f32[off + 255] = -1e30;
+                    }
+                }
+            } else {
+                // Put +1e30 at d=0 (lane 0), small signal at d=64 (lane 8), and
+                // -1e30 at d=255 (lane 31) so both single-thread and cross-lane
+                // reductions span ~100 bits beyond double-float precision.
+                for kh in 0..kv {
+                    case.key_scales[kh * d] = 1e30;
+                    case.key_scales[kh * d + 64] = 1.0;
+                    case.key_scales[kh * d + 255] = 1e30;
+                }
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        let off = (hi * nq as usize + r) * d;
+                        case.query_f32[off] = 1.0;
+                        case.query_f32[off + 64] = 1.0;
+                        case.query_f32[off + 255] = -1.0;
+                    }
+                }
+            }
+            // Token 0: +1e30*127 + 64*1.0 - 1e30*127 => exact +64 * scale (+4.0), V[0] = +100
+            // Token 1: +1e30*127 - 128*1.0 - 1e30*127 => exact -128 * scale (-8.0), V[0] = -100
+            // Exercises both positive and negative finalized Kulisch sums and int8 -128.
+            let page0 = case.table[0] as usize;
+            for kh in 0..kv {
+                let off0 = ((page0 * blk) * kv + kh) * d;
+                case.keys[off0] = 127;
+                case.keys[off0 + 64] = 64;
+                case.keys[off0 + 255] = 127;
+                case.values[off0] = 100;
+
+                let off1 = ((page0 * blk + 1) * kv + kh) * d;
+                case.keys[off1] = 127;
+                case.keys[off1 + 64] = -128;
+                case.keys[off1 + 255] = 127;
+                case.values[off1] = -100;
+            }
+            let mut arrays = case.build_arrays(&mut ctx);
+            let scatter = route_kind == "nax";
+            if route_kind == "nax" {
+                // Lazy key_scales forces FastConditional so the NAX GPU prescale sentinel and
+                // NAX Kulisch fallback execute instead of host-side Unsafe routing.
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                arrays[7] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, arrays[7], zero, st) })
+                    .expect("lazy key_scales");
+                assert_eq!(
+                    int8_scales_nax_mode(&ctx, arrays[7], arrays[8], case.scale),
+                    Int8NaxScaleMode::FastConditional,
+                    "{label}: expected NAX FastConditional route"
+                );
+            } else if route_kind == "gather_post" {
+                let q32 = f32_array(
+                    &mut ctx,
+                    &case.query_f32,
+                    &[1, INT8_HEADS, case.nq, INT8_HEAD],
+                );
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                arrays[0] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, q32, zero, st) })
+                    .expect("lazy fp32 query");
+                assert!(
+                    int8_gather_sdpa_safe(&ctx, arrays[0], arrays[7], arrays[8], case.scale),
+                    "{label}: expected INT8_GATHER + INT8_SDPA_POST route"
+                );
+            }
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                scatter,
+            )
+            .expect(label);
+            assert_eq!(
+                scattered, scatter,
+                "{label}: unexpected NAX scatter dispatch state"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let s0 = 64.0f64 * f64::from(case.scale);
+            let s1 = -128.0f64 * f64::from(case.scale);
+            let vs0 = f64::from(case.value_scales[0]);
+            for r in 0..nq as usize {
+                let total = (past as usize) + r + 1;
+                let w0 = s0.exp();
+                let w1 = s1.exp();
+                let w_rest = (total - 2) as f64;
+                let expected_d0 = (((w0 * 100.0 - w1 * 100.0) / (w0 + w1 + w_rest)) * vs0) as f32;
+                for hi in 0..INT8_HEADS as usize {
+                    let got = actual[(r * INT8_HEADS as usize + hi) * d];
+                    assert!(
+                        (got - expected_d0).abs() < 2e-2,
+                        "{label} row={r} head={hi}: got {got}, expected {expected_d0}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int8_large_logit_exact_diff_all_routes() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        // Two competing tokens with S_0 = 2^E and S_1 = 2^E + 1 (E in {50, 100}),
+        // where 48-bit DfScore/OrtScore loses the +1 difference completely.
+        // Test both single-partition (tok 0 vs tok 1) and cross-partition (tok 0 vs tok 300).
+        for logit_exp in [50i32, 100i32] {
+            let big = 2.0f32.powi(logit_exp);
+            for (label, nq, past, tok_a, tok_b, dec_nax, pref_nax, contig, route_kind) in [
+                (
+                    "portable_dec_single",
+                    1,
+                    2,
+                    0usize,
+                    1usize,
+                    Some("0"),
+                    None,
+                    None,
+                    "portable",
+                ),
+                (
+                    "portable_dec_multi",
+                    2,
+                    512,
+                    0usize,
+                    300usize,
+                    Some("0"),
+                    None,
+                    None,
+                    "portable",
+                ),
+                (
+                    "portable_contig_single",
+                    1,
+                    2,
+                    0usize,
+                    1usize,
+                    Some("0"),
+                    None,
+                    Some("1"),
+                    "portable",
+                ),
+                (
+                    "portable_contig_multi",
+                    2,
+                    512,
+                    0usize,
+                    300usize,
+                    Some("0"),
+                    None,
+                    Some("1"),
+                    "portable",
+                ),
+                (
+                    "nax_dec_single",
+                    1,
+                    2,
+                    0usize,
+                    1usize,
+                    None,
+                    None,
+                    None,
+                    "nax",
+                ),
+                (
+                    "nax_dec_multi",
+                    2,
+                    512,
+                    0usize,
+                    300usize,
+                    None,
+                    None,
+                    None,
+                    "nax",
+                ),
+                (
+                    "nax_pref_multi",
+                    12,
+                    2048,
+                    0usize,
+                    300usize,
+                    None,
+                    None,
+                    None,
+                    "nax",
+                ),
+                (
+                    "gather_post_single",
+                    12,
+                    2,
+                    0usize,
+                    1usize,
+                    Some("0"),
+                    Some("gather"),
+                    None,
+                    "gather_post",
+                ),
+                (
+                    "gather_post_multi",
+                    12,
+                    512,
+                    0usize,
+                    300usize,
+                    Some("0"),
+                    Some("gather"),
+                    None,
+                    "gather_post",
+                ),
+            ] {
+                let _guard = EnvGuard::set(&[
+                    ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                    ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ]);
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                if route_kind == "nax" && !require_nax_or_skip(&ctx) {
+                    continue;
+                }
+                let mut case = Int8Case::new(nq, past, 1423);
+                case.scale = 1.0;
+                case.query_f32.fill(0.0);
+                case.keys.fill(0);
+                case.values.fill(0);
+                case.new_key.fill(0);
+                case.new_value.fill(0);
+                case.key_scales.fill(1.0);
+                case.value_scales.fill(0.5);
+                if route_kind == "gather_post" {
+                    for hi in 0..INT8_HEADS as usize {
+                        for r in 0..nq as usize {
+                            let off = (hi * nq as usize + r) * d;
+                            case.query_f32[off] = big;
+                            case.query_f32[off + 64] = 1.0;
+                        }
+                    }
+                } else {
+                    for kh in 0..kv {
+                        case.key_scales[kh * d] = big;
+                        case.key_scales[kh * d + 64] = 1.0;
+                    }
+                    for hi in 0..INT8_HEADS as usize {
+                        for r in 0..nq as usize {
+                            let off = (hi * nq as usize + r) * d;
+                            case.query_f32[off] = 1.0;
+                            case.query_f32[off + 64] = 1.0;
+                        }
+                    }
+                }
+                for (tok, k64, val) in [(tok_a, 0i8, -100i8), (tok_b, 1i8, 100i8)] {
+                    let page = case.table[tok / blk] as usize;
+                    let slot = tok % blk;
+                    for kh in 0..kv {
+                        let off = ((page * blk + slot) * kv + kh) * d;
+                        case.keys[off] = 1;
+                        case.keys[off + 64] = k64;
+                        case.values[off] = val;
+                    }
+                }
+                let mut arrays = case.build_arrays(&mut ctx);
+                let scatter = route_kind == "nax";
+                if route_kind == "nax" {
+                    let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                    arrays[7] = ctx
+                        .emit(|res, st| unsafe { mlx::mlx_add(res, arrays[7], zero, st) })
+                        .expect("lazy key_scales");
+                    assert_eq!(
+                        int8_scales_nax_mode(&ctx, arrays[7], arrays[8], case.scale),
+                        Int8NaxScaleMode::FastConditional,
+                        "{label}/2^{logit_exp}: expected NAX FastConditional"
+                    );
+                } else if route_kind == "gather_post" {
+                    let q32 = f32_array(
+                        &mut ctx,
+                        &case.query_f32,
+                        &[1, INT8_HEADS, case.nq, INT8_HEAD],
+                    );
+                    let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                    arrays[0] = ctx
+                        .emit(|res, st| unsafe { mlx::mlx_add(res, q32, zero, st) })
+                        .expect("lazy fp32 query");
+                    assert!(
+                        int8_gather_sdpa_safe(&ctx, arrays[0], arrays[7], arrays[8], case.scale),
+                        "{label}/2^{logit_exp}: expected INT8_GATHER + INT8_SDPA_POST"
+                    );
+                }
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    scatter,
+                )
+                .expect(label);
+                assert_eq!(
+                    scattered, scatter,
+                    "{label}/2^{logit_exp}: unexpected scatter state"
+                );
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                // S_b - S_a = +1.0 => p_b = e / (1 + e), p_a = 1 / (1 + e), all other tokens have weight 0.
+                let e = 1.0f64.exp();
+                let expected_d0 = (((e - 1.0) / (e + 1.0)) * 100.0 * 0.5) as f32;
+                for r in 0..nq as usize {
+                    for hi in 0..INT8_HEADS as usize {
+                        let got = actual[(r * INT8_HEADS as usize + hi) * d];
+                        assert!(
+                            (got - expected_d0).abs() < 5e-2,
+                            "{label}/2^{logit_exp} row={r} head={hi}: got {got}, expected {expected_d0}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int8_subnormal_fp32_scales_and_outputs_all_routes() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+        let sub_2m127 = f32::from_bits(0x0040_0000); // exact 2^-127 (subnormal FP32)
+        let huge_2p127 = f32::from_bits(0x7F00_0000); // exact 2^+127
+        assert!(sub_2m127.is_subnormal());
+
+        // 1. Subnormal scale * huge key_scales = 1.0 and subnormal key_scales * huge scale = 1.0
+        //    across portable paged, portable contiguous, NAX decode, and NAX prefill.
+        for (sub_label, scale_val, ks_val) in [
+            ("subnormal_scale", sub_2m127, huge_2p127),
+            ("subnormal_ks", huge_2p127, sub_2m127),
+        ] {
+            for (route_label, nq, past, dec_nax, pref_nax, contig, is_nax) in [
+                ("portable_dec", 2, 300, Some("0"), None, None, false),
+                ("portable_contig", 2, 300, Some("0"), None, Some("1"), false),
+                ("nax_dec", 2, 300, None, None, None, true),
+                ("nax_pref", 12, 2048, None, None, None, true),
+            ] {
+                let _guard = EnvGuard::set(&[
+                    ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                    ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ]);
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                if is_nax && !require_nax_or_skip(&ctx) {
+                    continue;
+                }
+                let mut case = Int8Case::new(nq, past, 1451);
+                case.scale = scale_val;
+                case.query_f32.fill(0.0);
+                case.keys.fill(0);
+                case.values.fill(0);
+                case.new_key.fill(0);
+                case.new_value.fill(0);
+                case.key_scales.fill(ks_val);
+                case.value_scales.fill(0.5);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        case.query_f32[(hi * nq as usize + r) * d] = 1.0;
+                    }
+                }
+                let page0 = case.table[0] as usize;
+                for kh in 0..kv {
+                    let off0 = ((page0 * blk) * kv + kh) * d;
+                    case.keys[off0] = 8;
+                    case.values[off0] = 100;
+                    let off1 = ((page0 * blk + 1) * kv + kh) * d;
+                    case.keys[off1] = -8;
+                    case.values[off1] = -100;
+                }
+                let mut arrays = case.build_arrays(&mut ctx);
+                if is_nax {
+                    // Use bitwise UINT32 view round-trip to make key_scales lazy without
+                    // running an FP32 GPU op that would flush subnormal bits to 0 under FTZ.
+                    let ks_u32 = ctx
+                        .emit(|res, st| unsafe {
+                            mlx::mlx_view(res, arrays[7], mlx::mlx_dtype__MLX_UINT32, st)
+                        })
+                        .expect("u32 view key_scales");
+                    arrays[7] = ctx
+                        .emit(|res, st| unsafe {
+                            mlx::mlx_view(res, ks_u32, mlx::mlx_dtype__MLX_FLOAT32, st)
+                        })
+                        .expect("lazy f32 view key_scales");
+                    assert_eq!(
+                        int8_scales_nax_mode(&ctx, arrays[7], arrays[8], case.scale),
+                        Int8NaxScaleMode::FastConditional,
+                        "{sub_label}/{route_label}: expected NAX FastConditional"
+                    );
+                }
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    is_nax,
+                )
+                .expect(route_label);
+                assert_eq!(
+                    scattered, is_nax,
+                    "{sub_label}/{route_label}: unexpected scatter state"
+                );
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                let w0 = 8.0f64.exp();
+                let w1 = (-8.0f64).exp();
+                for r in 0..nq as usize {
+                    let total = (past as usize) + r + 1;
+                    let w_rest = (total - 2) as f64;
+                    let expected_d0 =
+                        (((w0 * 100.0 - w1 * 100.0) / (w0 + w1 + w_rest)) * 0.5) as f32;
+                    for hi in 0..INT8_HEADS as usize {
+                        let got = actual[(r * INT8_HEADS as usize + hi) * d];
+                        assert!(
+                            (got - expected_d0).abs() < 5e-2,
+                            "{sub_label}/{route_label} row={r} head={hi}: got {got}, expected {expected_d0}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Subnormal FP32 value_scales output preservation (must NOT flush to 0.0 under Metal FTZ).
+        for (route_label, nq, past, contig, route_kind) in [
+            ("portable_dec_sub_out", 2, 300, None, "portable"),
+            ("portable_contig_sub_out", 2, 300, Some("1"), "portable"),
+            ("gather_post_sub_out", 12, 2, None, "gather_post"),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("gather")),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1471);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(1);
+            case.new_key.fill(0);
+            case.new_value.fill(1);
+            case.key_scales.fill(1.0);
+            let expected_bits: u32 = if route_kind == "gather_post" {
+                // Use normal value_scale = 2^-99 (~1.58e-30 >= 1e-30) and a lazy FP32 query with
+                // S_0 = 0, S_1 = 28*ln(2) so token 0 contributes weight ~2^-28 * v=1 * 2^-99 = 2^-127
+                // (subnormal FP32!) while triggering INT8_SDPA_POST's slow path via row_l1 > 2048.
+                case.scale = 1.0;
+                case.value_scales.fill(2.0f32.powi(-99));
+                case.values.fill(0);
+                case.new_value.fill(0);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        let off = (hi * nq as usize + r) * d;
+                        case.query_f32[off] = 28.0 * std::f32::consts::LN_2;
+                        case.query_f32[off + 1] = 2000.0; // pushes row_l1 > 2048 with k[1] = 0
+                    }
+                }
+                let page0 = case.table[0] as usize;
+                for kh in 0..kv {
+                    let off0 = ((page0 * blk) * kv + kh) * d;
+                    case.keys[off0] = 0;
+                    case.values[off0] = 1;
+                    let off1 = ((page0 * blk + 1) * kv + kh) * d;
+                    case.keys[off1] = 1;
+                    case.values[off1] = 0;
+                }
+                sub_2m127.to_bits()
+            } else {
+                case.value_scales.fill(sub_2m127);
+                sub_2m127.to_bits()
+            };
+            let mut arrays = case.build_arrays(&mut ctx);
+            let q32 = f32_array(
+                &mut ctx,
+                &case.query_f32,
+                &[1, INT8_HEADS, case.nq, INT8_HEAD],
+            );
+            if route_kind == "gather_post" {
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                arrays[0] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, q32, zero, st) })
+                    .expect("lazy fp32 query");
+                assert!(
+                    int8_gather_sdpa_safe(&ctx, arrays[0], arrays[7], arrays[8], case.scale),
+                    "{route_label}: expected INT8_GATHER + INT8_SDPA_POST"
+                );
+            } else {
+                arrays[0] = q32;
+            }
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(route_label);
+            assert!(!scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let got = actual[0];
+            assert!(
+                got.is_subnormal(),
+                "{route_label}: expected non-zero subnormal FP32 output, got {got:e} (bits=0x{:08x})",
+                got.to_bits()
+            );
+            let expected_f = f32::from_bits(expected_bits);
+            let rel_err = ((got - expected_f) / expected_f).abs();
+            assert!(
+                rel_err < 1e-2,
+                "{route_label}: subnormal output {got:e} (0x{:08x}) vs expected {expected_f:e} (0x{expected_bits:08x})",
+                got.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_mode_flagged_row_cancellation_matches_oracle() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        for (label, nq, past, is_prefill) in [
+            ("nax_fast_decode", 4, 260, false),
+            ("nax_fast_prefill", 16, 2040, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                continue;
+            }
+            let mut case = Int8Case::new(nq, past, 1511);
+            case.scale = 1.0;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+
+            // Row 0 is flagged (row_l1 > 2048) with 2^-13 score separation and cancelling
+            // v = (+127, -127); FP16 PV rounds exp(-2^-13) to 1.0h and yields 0.0 instead of
+            // 127 * tanh(2^-14) ~= 0.007751. Row 1 stays unflagged to verify mixed rows.
+            let delta = 2.0f32.powi(-13);
+            for hi in 0..INT8_HEADS as usize {
+                let r0 = (hi * nq as usize) * d;
+                case.query_f32[r0] = delta;
+                case.query_f32[r0 + 1] = 2048.0;
+                case.query_f32[r0 + 2] = 2048.0;
+
+                let r1 = (hi * nq as usize + 1) * d;
+                case.query_f32[r1] = 1.0;
+            }
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.keys[off] = 1;
+                        case.keys[off + 1] = 1;
+                        case.keys[off + 2] = -1;
+                        case.values[off] = 127;
+                    } else if t == 1 {
+                        case.keys[off] = 0;
+                        case.keys[off + 1] = 1;
+                        case.keys[off + 2] = -1;
+                        case.values[off] = -127;
+                    } else {
+                        case.keys[off + 1] = -1;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    let off = (r * kv + kh) * d;
+                    case.new_key[off + 1] = -1;
+                }
+            }
+
+            let arrays = case.build_arrays(&mut ctx);
+            assert_eq!(
+                int8_scales_nax_mode(&ctx, arrays[7], arrays[8], case.scale),
+                Int8NaxScaleMode::Fast,
+                "{label}: expected Int8NaxScaleMode::Fast (pv_mode == 0)"
+            );
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX route dispatch");
+            assert!(scattered, "{label}: expected in-place NAX scatter");
+
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            let expected_r0 = (127.0f64 * (f64::from(delta) * 0.5).tanh()) as f32;
+            for hi in 0..INT8_HEADS as usize {
+                let got0 = actual[hi * d];
+                assert!(
+                    (got0 - expected_r0).abs() < 2e-4,
+                    "{label} row=0 head={hi}: got {got0}, expected {expected_r0} (FP16 PV bug returns 0.0)"
+                );
+                let got1 = actual[(INT8_HEADS as usize + hi) * d];
+                let exp1 = expected[(INT8_HEADS as usize + hi) * d];
+                assert!(
+                    (got1 - exp1).abs() < 5e-2,
+                    "{label} row=1 head={hi}: got {got1}, expected {exp1}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int8_close_probability_cancellation_matches_oracle() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // 1. Metal 3.x decode (interleaved & contiguous), NAX decode, and NAX prefill:
+        //    scores (2^-30, 0), v = (+1, -1), value_scales = 2^30 -> expected ~0.5.
+        //    FP32 exp2(-2^-30 * LOG2E) rounds to 1.0f and cancels to 0.0.
+        for (label, nq, past, dec_nax, pref_nax, contig, route) in [
+            ("portable_dec", 2, 300, Some("0"), None, None, "portable"),
+            (
+                "portable_contig",
+                2,
+                300,
+                Some("0"),
+                None,
+                Some("1"),
+                "portable",
+            ),
+            ("nax_dec", 4, 260, Some("1"), None, None, "nax_dec"),
+            ("nax_pref", 16, 2040, None, Some("1"), None, "nax_pref"),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
+                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let is_nax = route != "portable";
+            if is_nax && !require_nax_or_skip(&ctx) {
+                continue;
+            }
+            let mut case = Int8Case::new(nq, past, 1523);
+            case.scale = 1.0;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(2.0f32.powi(30));
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+
+            for kh in 0..kv {
+                case.key_scales[kh * d] = 2.0f32.powi(-16);
+            }
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    case.query_f32[off] = 2.0f32.powi(-14); // exact FP16; * ks[0] = 2^-30
+                    case.query_f32[off + 1] = 100.0;
+                }
+            }
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.keys[off] = 1;
+                        case.values[off] = 1;
+                    } else if t == 1 {
+                        case.values[off] = -1;
+                    } else {
+                        case.keys[off + 1] = -1;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d + 1] = -1;
+                }
+            }
+
+            let mut arrays = case.build_arrays(&mut ctx);
+            if is_nax {
+                // Keep key_scales lazy so 1.0 / 2^-16 (> MAX_HEAD_SCALE_RATIO) exercises the
+                // GPU NAX ExactPv route rather than being rejected on the host as Unsafe.
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                let ks = arrays[7];
+                arrays[7] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, ks, zero, st) })
+                    .expect("lazy key_scales");
+            }
+            let dec_before = TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get);
+            let pref_before = TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                is_nax,
+            )
+            .expect(label);
+            assert_eq!(scattered, is_nax, "{label}: unexpected scatter flag");
+            if route == "nax_dec" {
+                assert_eq!(
+                    TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get),
+                    dec_before + 1,
+                    "{label}: expected NAX decode dispatch"
+                );
+            } else if route == "nax_pref" {
+                assert_eq!(
+                    TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get),
+                    pref_before + 1,
+                    "{label}: expected NAX prefill dispatch"
+                );
+            }
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected_d0 = (2.0f64.powi(30) * (2.0f64.powi(-31)).tanh()) as f32;
+            for hi in 0..INT8_HEADS as usize {
+                let got = actual[hi * d];
+                assert!(
+                    (got - expected_d0).abs() < 2e-3,
+                    "{label} head={hi}: got {got}, expected {expected_d0}"
+                );
+            }
+        }
+
+        // 2. Gather + INT8_SDPA_POST slow path with lazy FP32 query (vs = 0.5 satisfies
+        //    int8_gather_sdpa_safe; row_l1 > 2048 triggers INT8_SDPA_POST exact DF path).
+        {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("gather")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let nq = 12;
+            let past = 4;
+            let mut case = Int8Case::new(nq, past, 1531);
+            case.scale = 1.0;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(0.5);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    case.query_f32[off] = 2.0f32.powi(-30);
+                    case.query_f32[off + 1] = 2000.0;
+                }
+            }
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.keys[off] = 1;
+                        case.values[off] = 1;
+                    } else if t == 1 {
+                        case.values[off] = -1;
+                    } else {
+                        case.keys[off + 1] = -1;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d + 1] = -1;
+                }
+            }
+            let mut arrays = case.build_arrays(&mut ctx);
+            let q32 = f32_array(
+                &mut ctx,
+                &case.query_f32,
+                &[1, INT8_HEADS, case.nq, INT8_HEAD],
+            );
+            let zero = f32_array(&mut ctx, &[0.0], &[1]);
+            arrays[0] = ctx
+                .emit(|res, st| unsafe { mlx::mlx_add(res, q32, zero, st) })
+                .expect("lazy fp32 query");
+            let gather_before = TEST_INT8_GATHER_DISPATCHES.with(Cell::get);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("gather_post close prob");
+            assert!(!scattered);
+            assert_eq!(
+                TEST_INT8_GATHER_DISPATCHES.with(Cell::get),
+                gather_before + 1,
+                "expected gather+SDPA-post route dispatch"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected_d0 = (0.5f64 * (2.0f64.powi(-31)).tanh()) as f32;
+            let got = actual[0];
+            let rel_err = ((got - expected_d0) / expected_d0).abs();
+            assert!(
+                rel_err < 1e-3,
+                "gather_post close prob: got {got:e}, expected {expected_d0:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn int8_deep_sink_ftz_and_cross_partition_cancellation_match_oracle() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // 1. Metal 3.x decode (interleaved & contiguous):
+        //    (a) single-partition deep-sink diff = -208*ln(2) (below old bias-80 FTZ -206),
+        //        vs = 2^125 -> normal FP32 ~1.313e-23;
+        //    (b) cross-partition deep-sink diff = -261*ln(2) (below old -260 cutoff),
+        //        vs = 2^127 -> subnormal FP32 ~5.83e-39.
+        for (sub_label, past, live_tok, shift_bits, vs_exp, expect_subnormal) in [
+            ("single_part_ftz", 300, 128usize, 208.0f32, 125, false),
+            ("cross_part_261", 600, 257usize, 261.0f32, 127, true),
+        ] {
+            for (contig_label, contig) in [("interleaved", None), ("contiguous", Some("1"))] {
+                let _guard = EnvGuard::set(&[
+                    ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ]);
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                let mut case = Int8Case::new(1, past, 1543);
+                case.scale = 1.0;
+                case.key_scales.fill(1.0);
+                case.value_scales.fill(2.0f32.powi(vs_exp));
+                case.query_f32.fill(0.0);
+                case.keys.fill(0);
+                case.values.fill(0);
+                case.new_key.fill(0);
+                case.new_value.fill(0);
+                for hi in 0..INT8_HEADS as usize {
+                    case.query_f32[hi * d] = shift_bits * std::f32::consts::LN_2;
+                }
+                for t in 0..past as usize {
+                    let page = case.table[t / blk] as usize;
+                    let off_tok = t % blk;
+                    for kh in 0..kv {
+                        let off = ((page * blk + off_tok) * kv + kh) * d;
+                        if t == 0 {
+                            case.keys[off] = 1;
+                        } else if t == live_tok {
+                            case.values[off] = 127;
+                        } else {
+                            case.keys[off] = -1;
+                        }
+                    }
+                }
+                for kh in 0..kv {
+                    case.new_key[kh * d] = -1;
+                }
+                let mut arrays = case.build_arrays(&mut ctx);
+                arrays[0] = f32_array(
+                    &mut ctx,
+                    &case.query_f32,
+                    &[1, INT8_HEADS, case.nq, INT8_HEAD],
+                );
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    false,
+                )
+                .expect(sub_label);
+                assert!(!scattered);
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                let expected = (127.0f64 * 2.0f64.powi(vs_exp - (shift_bits as i32))) as f32;
+                let got = actual[0];
+                if expect_subnormal {
+                    assert!(
+                        got.is_subnormal(),
+                        "{sub_label}/{contig_label}: expected subnormal output, got {got:e} (0x{:08x})",
+                        got.to_bits()
+                    );
+                }
+                let rel_err = ((got - expected) / expected).abs();
+                assert!(
+                    rel_err < 1e-2,
+                    "{sub_label}/{contig_label}: got {got:e}, expected {expected:e}"
+                );
+            }
+        }
+
+        // 2. Gather + INT8_SDPA_POST deep-sink subnormal (diff = -135*ln(2), vs = 0.5).
+        {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("gather")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let nq = 12;
+            let past = 4;
+            let mut case = Int8Case::new(nq, past, 1553);
+            case.scale = 1.0;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(0.5);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    case.query_f32[off] = 135.0 * std::f32::consts::LN_2;
+                    case.query_f32[off + 1] = 2000.0;
+                }
+            }
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.keys[off] = 1;
+                    } else if t == 1 {
+                        case.values[off] = 127;
+                    } else {
+                        case.keys[off] = -1;
+                        case.keys[off + 1] = -1;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d] = -1;
+                    case.new_key[(r * kv + kh) * d + 1] = -1;
+                }
+            }
+            let mut arrays = case.build_arrays(&mut ctx);
+            let q32 = f32_array(
+                &mut ctx,
+                &case.query_f32,
+                &[1, INT8_HEADS, case.nq, INT8_HEAD],
+            );
+            let zero = f32_array(&mut ctx, &[0.0], &[1]);
+            arrays[0] = ctx
+                .emit(|res, st| unsafe { mlx::mlx_add(res, q32, zero, st) })
+                .expect("lazy fp32 query");
+            let gather_before = TEST_INT8_GATHER_DISPATCHES.with(Cell::get);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("gather_post deep sink");
+            assert!(!scattered);
+            assert_eq!(
+                TEST_INT8_GATHER_DISPATCHES.with(Cell::get),
+                gather_before + 1,
+                "expected gather+SDPA-post route dispatch"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = (127.0f64 * 2.0f64.powi(-136)) as f32;
+            let got = actual[0];
+            assert!(
+                got.is_subnormal(),
+                "gather_post deep sink: expected subnormal output, got {got:e}"
+            );
+            let rel_err = ((got - expected) / expected).abs();
+            assert!(
+                rel_err < 1e-2,
+                "gather_post deep sink: got {got:e}, expected {expected:e}"
+            );
+        }
+
+        // 3. NAX decode (cross-partition) & NAX prefill deep-sink diff = -140*ln(2), vs = 2^127
+        //    -> normal FP16 output 127 * 2^-13 ~= 0.015503.
+        for (label, nq, past, is_prefill) in [
+            ("nax_dec_deep_sink", 4, 600, false),
+            ("nax_pref_deep_sink", 16, 2040, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                continue;
+            }
+            let mut case = Int8Case::new(nq, past, 1559);
+            case.scale = 1.0;
+            case.key_scales.fill(1.0);
+            for kh in 0..kv {
+                case.key_scales[kh * d] = 140.0 * std::f32::consts::LN_2;
+            }
+            case.value_scales.fill(2.0f32.powi(127));
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    case.query_f32[(hi * nq as usize + r) * d] = 1.0;
+                }
+            }
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.keys[off] = 1;
+                    } else if t == 257 {
+                        case.values[off] = 127;
+                    } else {
+                        case.keys[off] = -1;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d] = -1;
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX route dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = (127.0f64 * 2.0f64.powi(-13)) as f32;
+            let got = actual[0];
+            let rel_err = ((got - expected) / expected).abs();
+            assert!(
+                rel_err < 1e-2,
+                "{label}: got {got:e}, expected {expected:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn int8_fp32_query_rejects_nax_and_preserves_precision() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        for (label, nq, past, is_prefill) in [
+            ("fp32_query_decode", 4, 260, false),
+            ("fp32_query_prefill", 16, 2040, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1571);
+            case.scale = 1e-5;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(0.5);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            // 1e5 exceeds FP16 max (65504); if wrongly cast to FP16 NAX, QK saturates to +-inf/NaN.
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    case.query_f32[(hi * nq as usize + r) * d] = 1e5;
+                }
+            }
+            let page0 = case.table[0] as usize;
+            for kh in 0..kv {
+                let off0 = ((page0 * blk) * kv + kh) * d;
+                case.keys[off0] = 2;
+                case.values[off0] = 100;
+                let off1 = ((page0 * blk + 1) * kv + kh) * d;
+                case.keys[off1] = -2;
+                case.values[off1] = -100;
+            }
+            let mut arrays = case.build_arrays(&mut ctx);
+            arrays[0] = f32_array(
+                &mut ctx,
+                &case.query_f32,
+                &[1, INT8_HEADS, case.nq, INT8_HEAD],
+            );
+            let dec_before = TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get);
+            let pref_before = TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(label);
+            assert_eq!(
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get),
+                dec_before,
+                "{label}: FP32 query must not dispatch NAX decode"
+            );
+            assert_eq!(
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get),
+                pref_before,
+                "{label}: FP32 query must not dispatch NAX prefill"
+            );
+            assert!(
+                !scattered,
+                "{label}: FP32 query fallback must not scatter in-place"
+            );
+            assert_eq!(
+                ctx.dtype_of(out),
+                mlx::mlx_dtype__MLX_FLOAT32,
+                "{label}: expected FP32 output dtype"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64_f32_query();
+            assert!(
+                expected[0] > 0.1,
+                "{label}: expected non-trivial output (>0.1), got {}",
+                expected[0]
+            );
+            // Decode runs exact DF (`1e-5`); prefill runs MLX fused FP32 SDPA, which uses TF32
+            // (`relaxed_precision=true` on M5 NAX, ~1e-3 tolerance vs NaN/inf if cast to FP16).
+            let tol = if is_prefill { 1e-3 } else { 1e-5 };
+            assert_matches_oracle(&actual, &expected, tol, label);
+
+            // Sanity-check that the same geometry with FP16 query DOES dispatch NAX on Metal 4.
+            if require_nax_or_skip(&ctx) {
+                case.query_f32.fill(0.0);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        case.query_f32[(hi * nq as usize + r) * d] = 1.0;
+                    }
+                }
+                let f16_arrays = case.build_arrays(&mut ctx);
+                let before = if is_prefill {
+                    TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+                } else {
+                    TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+                };
+                let (_out16, scattered16) = int8_attention(
+                    &mut ctx,
+                    &f16_arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    true,
+                )
+                .expect("fp16 nax control");
+                let after = if is_prefill {
+                    TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+                } else {
+                    TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+                };
+                assert!(scattered16);
+                assert_eq!(after, before + 1, "{label}: FP16 control must dispatch NAX");
+            }
+        }
+    }
+
+    #[test]
+    fn int8_pv_over_60bit_cancellation_kulisch_all_routes() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // Build a deterministic >60-bit PV cancellation fixture with exact analytical oracle:
+        //   q[0]=1, q[1]=1; key_scales[0]=80*ln(2), key_scales[1]=30*ln(2)
+        //   - t_pos:    k=(+1,+1) -> logit +110*ln(2) (w = 1),       v[0]=+100, v[1]=+100, v[2]=+100
+        //   - t_res80:  k=( 0,+1) -> logit  +30*ln(2) (w = 2^-80),   v[0]= +64
+        //   - t_res110: k=( 0, 0) -> logit    0       (w = 2^-110),  v[1]= -64
+        //   - t_neg:    k=(+1,+1) -> logit +110*ln(2) (w = 1),       v[0]=-100, v[1]=-100, v[2]=-100
+        //   - others:   k=(-1,-1) -> logit -110*ln(2) (w = 2^-220),  v=0
+        // Softmax sum = 2 + 2^-80 + 2^-110 + O(2^-220), so with vs[0]=2^75, vs[1]=2^105, vs[2]=2^105:
+        //   out[0] = (+64 * 2^-80 / 2) * 2^75  = +1.0  (80-bit cancellation; DF yields 0.0)
+        //   out[1] = (-64 * 2^-110 / 2) * 2^105 = -1.0 (110-bit cancellation; DF yields 0.0)
+        //   out[2] = 0.0 (exact cancellation control)
+        let make_case =
+            |nq: i32, past: i32, t_pos: usize, t_r80: usize, t_r110: usize, t_neg: usize| {
+                let mut case = Int8Case::new(nq, past, 1597);
+                case.scale = 1.0;
+                case.key_scales.fill(1.0);
+                case.value_scales.fill(1.0);
+                for kh in 0..kv {
+                    case.key_scales[kh * d] = 80.0 * std::f32::consts::LN_2;
+                    case.key_scales[kh * d + 1] = 30.0 * std::f32::consts::LN_2;
+                    case.value_scales[kh * d] = 2.0f32.powi(75);
+                    case.value_scales[kh * d + 1] = 2.0f32.powi(105);
+                    case.value_scales[kh * d + 2] = 2.0f32.powi(105);
+                }
+                case.query_f32.fill(0.0);
+                case.keys.fill(0);
+                case.values.fill(0);
+                case.new_key.fill(0);
+                case.new_value.fill(0);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        let off = (hi * nq as usize + r) * d;
+                        case.query_f32[off] = 1.0;
+                        case.query_f32[off + 1] = 1.0;
+                    }
+                }
+                for t in 0..past as usize {
+                    let page = case.table[t / blk] as usize;
+                    let off_tok = t % blk;
+                    for kh in 0..kv {
+                        let off = ((page * blk + off_tok) * kv + kh) * d;
+                        if t == t_pos {
+                            case.keys[off] = 1;
+                            case.keys[off + 1] = 1;
+                            case.values[off] = 100;
+                            case.values[off + 1] = 100;
+                            case.values[off + 2] = 100;
+                        } else if t == t_r80 {
+                            case.keys[off] = 0;
+                            case.keys[off + 1] = 1;
+                            case.values[off] = 64;
+                        } else if t == t_r110 {
+                            case.keys[off] = 0;
+                            case.keys[off + 1] = 0;
+                            case.values[off + 1] = -64;
+                        } else if t == t_neg {
+                            case.keys[off] = 1;
+                            case.keys[off + 1] = 1;
+                            case.values[off] = -100;
+                            case.values[off + 1] = -100;
+                            case.values[off + 2] = -100;
+                        } else {
+                            case.keys[off] = -1;
+                            case.keys[off + 1] = -1;
+                        }
+                    }
+                }
+                for r in 0..nq as usize {
+                    for kh in 0..kv {
+                        let off = (r * kv + kh) * d;
+                        case.new_key[off] = -1;
+                        case.new_key[off + 1] = -1;
+                    }
+                }
+                case
+            };
+
+        let check_outputs = |actual: &[f32], nq: i32, label: &str| {
+            for r in 0..nq as usize {
+                for hi in 0..INT8_HEADS as usize {
+                    let base = (r * INT8_HEADS as usize + hi) * d;
+                    let g0 = actual[base];
+                    let g1 = actual[base + 1];
+                    let g2 = actual[base + 2];
+                    assert!(
+                        (g0 - 1.0).abs() < 1e-2,
+                        "{label} row {r} head {hi} d=0 (80-bit cancel): got {g0:e}, expected 1.0"
+                    );
+                    assert!(
+                        (g1 + 1.0).abs() < 1e-2,
+                        "{label} row {r} head {hi} d=1 (110-bit cancel): got {g1:e}, expected -1.0"
+                    );
+                    assert_eq!(
+                        g2, 0.0,
+                        "{label} row {r} head {hi} d=2 (exact cancel): got {g2:e}, expected 0.0"
+                    );
+                }
+            }
+        };
+
+        // 1. Portable decode: within-partition (FP16 + FP32) and cross-partition (FP16 + FP32).
+        for (label, past, t_pos, t_r80, t_r110, t_neg, fp32_query) in [
+            ("portable_decode_f16_within_part", 200, 0, 1, 2, 3, false),
+            ("portable_decode_f16_cross_part", 600, 0, 1, 2, 400, false),
+            ("portable_decode_f32_cross_part", 600, 0, 1, 2, 400, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("0")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let case = make_case(4, past, t_pos, t_r80, t_r110, t_neg);
+            let mut arrays = case.build_arrays(&mut ctx);
+            if fp32_query {
+                arrays[0] = f32_array(
+                    &mut ctx,
+                    &case.query_f32,
+                    &[1, INT8_HEADS, case.nq, INT8_HEAD],
+                );
+            }
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(label);
+            assert!(!scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            check_outputs(&actual, case.nq, label);
+        }
+
+        // 2. Portable prefill / gather + INT8_SDPA_POST (OVERLAY_MODE = 0) with safe
+        //    value_scales = 0.5 and lazy FP32 query (row_l1 > 2048 triggers exact overlay;
+        //    80-bit and 110-bit residuals +2^-76 and -2^-106 remain normal FP32 values).
+        {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("gather")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = make_case(12, 8, 0, 1, 2, 3);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(0.5);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..case.nq as usize {
+                    let off = (hi * case.nq as usize + r) * d;
+                    case.query_f32[off] = 80.0 * std::f32::consts::LN_2;
+                    case.query_f32[off + 1] = 30.0 * std::f32::consts::LN_2;
+                    case.query_f32[off + 2] = 2000.0;
+                }
+            }
+            let mut arrays = case.build_arrays(&mut ctx);
+            let q32 = f32_array(
+                &mut ctx,
+                &case.query_f32,
+                &[1, INT8_HEADS, case.nq, INT8_HEAD],
+            );
+            let zero = f32_array(&mut ctx, &[0.0], &[1]);
+            arrays[0] = ctx
+                .emit(|res, st| unsafe { mlx::mlx_add(res, q32, zero, st) })
+                .expect("lazy fp32 query");
+            let gather_before = TEST_INT8_GATHER_DISPATCHES.with(Cell::get);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect("portable_sdpa_post");
+            assert!(!scattered);
+            assert_eq!(
+                TEST_INT8_GATHER_DISPATCHES.with(Cell::get),
+                gather_before + 1,
+                "expected gather+SDPA-post route dispatch"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let exp0 = 2.0f32.powi(-76);
+            let exp1 = -2.0f32.powi(-106);
+            for r in 0..case.nq as usize {
+                for hi in 0..INT8_HEADS as usize {
+                    let base = (r * INT8_HEADS as usize + hi) * d;
+                    let g0 = actual[base];
+                    let g1 = actual[base + 1];
+                    let g2 = actual[base + 2];
+                    assert!(
+                        ((g0 - exp0) / exp0).abs() < 1e-2,
+                        "portable_sdpa_post row {r} head {hi} d=0: got {g0:e}, expected {exp0:e}"
+                    );
+                    assert!(
+                        ((g1 - exp1) / exp1).abs() < 1e-2,
+                        "portable_sdpa_post row {r} head {hi} d=1: got {g1:e}, expected {exp1:e}"
+                    );
+                    assert_eq!(
+                        g2, 0.0,
+                        "portable_sdpa_post row {r} head {hi} d=2: got {g2:e}, expected 0.0"
+                    );
+                }
+            }
+        }
+
+        // 3. NAX decode (ExactPv within-part, ExactPv cross-part, FastConditional lazy vs) and
+        //    NAX prefill (ExactPv).
+        for (label, nq, past, t_pos, t_r80, t_r110, t_neg, lazy_vs, is_prefill) in [
+            (
+                "nax_dec_exact_within_part",
+                4,
+                600,
+                0,
+                1,
+                2,
+                3,
+                false,
+                false,
+            ),
+            (
+                "nax_dec_exact_cross_part",
+                4,
+                600,
+                0,
+                1,
+                2,
+                400,
+                false,
+                false,
+            ),
+            (
+                "nax_dec_fast_cond_cross_part",
+                4,
+                600,
+                0,
+                1,
+                2,
+                400,
+                true,
+                false,
+            ),
+            ("nax_pref_exact", 16, 2040, 0, 1, 2, 1000, false, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                continue;
+            }
+            let case = make_case(nq, past, t_pos, t_r80, t_r110, t_neg);
+            let mut arrays = case.build_arrays(&mut ctx);
+            if lazy_vs {
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                let vs = arrays[8];
+                arrays[8] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, vs, zero, st) })
+                    .expect("lazy value_scales");
+            }
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX route dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            check_outputs(&actual, case.nq, label);
+        }
+    }
+
+    #[test]
+    fn int8_pv_kulisch_edge_cancellation_all_routes() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // Case A: 2-term zero-sum cancellation with tiny diff (2^-125) and equal-score exact zero.
+        //   scores: t_a = 0, t_b = -2^-125, t_c = 0, t_d = 0; others = -254 (weight ~ 2^-366).
+        //   d=0: v=(+1, -1, 0, 0), vs=2^125 -> (2^-125 / 4) * 2^125 = +0.25
+        //   d=1: v=(+3, 0, -1, -2), vs=2^125 -> 0.0 (exact)
+        let make_case_a = |nq: i32, past: i32, t_a: usize, t_b: usize, t_c: usize, t_d: usize| {
+            let mut case = Int8Case::new(nq, past, 2029);
+            case.scale = 1.0;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            for kh in 0..kv {
+                case.key_scales[kh * d] = 2.0;
+                case.key_scales[kh * d + 1] = 2.0f32.powi(-125);
+                case.value_scales[kh * d] = 2.0f32.powi(125);
+                case.value_scales[kh * d + 1] = 2.0f32.powi(125);
+            }
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    case.query_f32[off] = 1.0;
+                    case.query_f32[off + 1] = 1.0;
+                }
+            }
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == t_a {
+                        case.values[off] = 1;
+                        case.values[off + 1] = 3;
+                    } else if t == t_b {
+                        case.keys[off + 1] = -1;
+                        case.values[off] = -1;
+                    } else if t == t_c {
+                        case.values[off + 1] = -1;
+                    } else if t == t_d {
+                        case.values[off + 1] = -2;
+                    } else {
+                        case.keys[off] = -127;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    let off = (r * kv + kh) * d;
+                    case.new_key[off] = -127;
+                }
+            }
+            case
+        };
+
+        // Case B: sub-DF close logit difference away from max (-1 vs -1 - 2^-60) AND
+        //   equal non-max score exact cancellation (3*exp(-1) - 1*exp(-1) - 2*exp(-1) == 0).
+        //   scores: t_a=0, t_b=-1, t_c=-1-2^-60, t_d=-1, t_e=-1; others = -254.
+        //   sum = 1 + 4*exp(-1) - 2^-60*exp(-1)
+        //   d=0: v=(0, +1, -1, 0, 0), vs=2^60 -> exp(-1) / (1 + 4*exp(-1))
+        //   d=1: v=(0, +3, 0, -1, -2), vs=2^125 -> 0.0 (exact, even with non-trivial exp(-1) limbs)
+        let make_case_b =
+            |nq: i32, past: i32, t_a: usize, t_b: usize, t_c: usize, t_d: usize, t_e: usize| {
+                let mut case = Int8Case::new(nq, past, 2039);
+                case.scale = 1.0;
+                case.key_scales.fill(1.0);
+                case.value_scales.fill(1.0);
+                for kh in 0..kv {
+                    case.key_scales[kh * d] = 2.0;
+                    case.key_scales[kh * d + 1] = 1.0;
+                    case.key_scales[kh * d + 2] = 2.0f32.powi(-60);
+                    case.value_scales[kh * d] = 2.0f32.powi(60);
+                    case.value_scales[kh * d + 1] = 2.0f32.powi(125);
+                }
+                case.query_f32.fill(0.0);
+                case.keys.fill(0);
+                case.values.fill(0);
+                case.new_key.fill(0);
+                case.new_value.fill(0);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        let off = (hi * nq as usize + r) * d;
+                        case.query_f32[off] = 1.0;
+                        case.query_f32[off + 1] = 1.0;
+                        case.query_f32[off + 2] = 1.0;
+                    }
+                }
+                for t in 0..past as usize {
+                    let page = case.table[t / blk] as usize;
+                    let off_tok = t % blk;
+                    for kh in 0..kv {
+                        let off = ((page * blk + off_tok) * kv + kh) * d;
+                        if t == t_a {
+                            // logit = 0, v = 0
+                        } else if t == t_b {
+                            case.keys[off + 1] = -1;
+                            case.values[off] = 1;
+                            case.values[off + 1] = 3;
+                        } else if t == t_c {
+                            case.keys[off + 1] = -1;
+                            case.keys[off + 2] = -1;
+                            case.values[off] = -1;
+                        } else if t == t_d {
+                            case.keys[off + 1] = -1;
+                            case.values[off + 1] = -1;
+                        } else if t == t_e {
+                            case.keys[off + 1] = -1;
+                            case.values[off + 1] = -2;
+                        } else {
+                            case.keys[off] = -127;
+                        }
+                    }
+                }
+                for r in 0..nq as usize {
+                    for kh in 0..kv {
+                        let off = (r * kv + kh) * d;
+                        case.new_key[off] = -127;
+                    }
+                }
+                case
+            };
+
+        let exp_b0 = ((-1.0f64).exp() / (1.0 + 4.0 * (-1.0f64).exp())) as f32;
+        let check_pair = |actual: &[f32], nq: i32, expected_d0: f32, label: &str| {
+            for r in 0..nq as usize {
+                for hi in 0..INT8_HEADS as usize {
+                    let base = (r * INT8_HEADS as usize + hi) * d;
+                    let g0 = actual[base];
+                    let g1 = actual[base + 1];
+                    assert!(
+                        (g0 - expected_d0).abs() < 2e-3,
+                        "{label} row {r} head {hi} d=0: got {g0:e}, expected {expected_d0:e}"
+                    );
+                    assert_eq!(
+                        g1, 0.0,
+                        "{label} row {r} head {hi} d=1 (exact 3-1-2 cancel): got {g1:e}, expected 0.0"
+                    );
+                }
+            }
+        };
+
+        // Portable decode (FP16 within-part, FP16 cross-part, FP32 cross-part)
+        for (label, past, cross, fp32_query) in [
+            ("portable_f16_within_part", 200, false, false),
+            ("portable_f16_cross_part", 600, true, false),
+            ("portable_f32_cross_part", 600, true, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("0")),
+            ]);
+            let (t_c, t_d, t_e) = if cross { (400, 401, 402) } else { (2, 3, 4) };
+            for (kind, case, expected_d0) in [
+                ("case_a", make_case_a(4, past, 0, 1, t_c, t_d), 0.25f32),
+                ("case_b", make_case_b(4, past, 0, 1, t_c, t_d, t_e), exp_b0),
+            ] {
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                let mut arrays = case.build_arrays(&mut ctx);
+                if fp32_query {
+                    arrays[0] = f32_array(
+                        &mut ctx,
+                        &case.query_f32,
+                        &[1, INT8_HEADS, case.nq, INT8_HEAD],
+                    );
+                }
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    false,
+                )
+                .expect(label);
+                assert!(!scattered);
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                check_pair(&actual, case.nq, expected_d0, &format!("{label}/{kind}"));
+            }
+        }
+
+        // Portable gather + INT8_SDPA_POST (value_scales = 0.5, lazy FP32 query with
+        // row_l1 > 2048 to exercise the exact Kulisch replay path on normal FP32 outputs).
+        {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("gather")),
+            ]);
+            // Case A scaled to 2^-120 via lazy FP32 query (key_scales=1.0 satisfies
+            // MAX_HEAD_SCALE_RATIO) so (2^-120 / 4) * 0.5 = 2^-123 stays normal FP32.
+            let mut case_a = make_case_a(12, 8, 0, 1, 2, 3);
+            case_a.key_scales.fill(1.0);
+            case_a.value_scales.fill(0.5);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..case_a.nq as usize {
+                    let off = (hi * case_a.nq as usize + r) * d;
+                    case_a.query_f32[off] = 2.0;
+                    case_a.query_f32[off + 1] = 2.0f32.powi(-120);
+                    case_a.query_f32[off + 3] = 2049.0;
+                }
+            }
+            let mut case_b = make_case_b(12, 8, 0, 1, 2, 3, 4);
+            case_b.key_scales.fill(1.0);
+            case_b.value_scales.fill(0.5);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..case_b.nq as usize {
+                    let off = (hi * case_b.nq as usize + r) * d;
+                    case_b.query_f32[off] = 2.0;
+                    case_b.query_f32[off + 1] = 1.0;
+                    case_b.query_f32[off + 2] = 2.0f32.powi(-60);
+                    case_b.query_f32[off + 3] = 2049.0;
+                }
+            }
+            let exp_a0 = 2.0f32.powi(-123);
+            let exp_b0_post = (exp_b0 as f64 * 2.0f64.powi(-61)) as f32;
+            for (kind, case, expected_d0) in
+                [("case_a", case_a, exp_a0), ("case_b", case_b, exp_b0_post)]
+            {
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                let mut arrays = case.build_arrays(&mut ctx);
+                let q32 = f32_array(
+                    &mut ctx,
+                    &case.query_f32,
+                    &[1, INT8_HEADS, case.nq, INT8_HEAD],
+                );
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                arrays[0] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, q32, zero, st) })
+                    .expect("lazy fp32 query");
+                let gather_before = TEST_INT8_GATHER_DISPATCHES.with(Cell::get);
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    false,
+                )
+                .expect("portable_sdpa_post");
+                assert!(!scattered);
+                assert_eq!(
+                    TEST_INT8_GATHER_DISPATCHES.with(Cell::get),
+                    gather_before + 1,
+                    "portable_sdpa_post/{kind}: expected gather+SDPA-post route dispatch"
+                );
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                for r in 0..case.nq as usize {
+                    for hi in 0..INT8_HEADS as usize {
+                        let base = (r * INT8_HEADS as usize + hi) * d;
+                        let g0 = actual[base];
+                        let g1 = actual[base + 1];
+                        assert!(
+                            ((g0 - expected_d0) / expected_d0).abs() < 1e-2,
+                            "portable_sdpa_post/{kind} row {r} head {hi} d=0: got {g0:e}, expected {expected_d0:e}"
+                        );
+                        assert_eq!(
+                            g1, 0.0,
+                            "portable_sdpa_post/{kind} row {r} head {hi} d=1: got {g1:e}, expected 0.0"
+                        );
+                    }
+                }
+            }
+        }
+
+        // NAX decode (ExactPv within-part, ExactPv cross-part, FastConditional) and NAX prefill.
+        for (label, nq, past, cross, lazy_vs, is_prefill) in [
+            ("nax_dec_exact_within_part", 4, 600, false, false, false),
+            ("nax_dec_exact_cross_part", 4, 600, true, false, false),
+            ("nax_dec_fast_cond_cross_part", 4, 600, true, true, false),
+            ("nax_pref_exact", 16, 2040, true, false, true),
+            ("nax_pref_fast_cond", 16, 2040, true, true, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let (t_c, t_d, t_e) = if cross {
+                (
+                    past as usize / 2,
+                    past as usize / 2 + 1,
+                    past as usize / 2 + 2,
+                )
+            } else {
+                (2, 3, 4)
+            };
+            for (kind, case, expected_d0) in [
+                ("case_a", make_case_a(nq, past, 0, 1, t_c, t_d), 0.25f32),
+                ("case_b", make_case_b(nq, past, 0, 1, t_c, t_d, t_e), exp_b0),
+            ] {
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                if !require_nax_or_skip(&ctx) {
+                    continue;
+                }
+                let mut arrays = case.build_arrays(&mut ctx);
+                // Keep key_scales lazy so host inspection does not reject 2^-125 / 2^-60 as
+                // Unsafe and instead exercises NAX ExactPv / FastConditional on GPU.
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                let ks = arrays[7];
+                arrays[7] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, ks, zero, st) })
+                    .expect("lazy key_scales");
+                if lazy_vs {
+                    let vs = arrays[8];
+                    arrays[8] = ctx
+                        .emit(|res, st| unsafe { mlx::mlx_add(res, vs, zero, st) })
+                        .expect("lazy value_scales");
+                }
+                let before = if is_prefill {
+                    TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+                } else {
+                    TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+                };
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    true,
+                )
+                .expect(label);
+                let after = if is_prefill {
+                    TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+                } else {
+                    TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+                };
+                assert_eq!(
+                    after,
+                    before + 1,
+                    "{label}/{kind}: expected NAX route dispatch"
+                );
+                assert!(scattered);
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                check_pair(&actual, case.nq, expected_d0, &format!("{label}/{kind}"));
+            }
+        }
+    }
+
+    fn nax_required() -> bool {
+        std::env::var_os("ONNXRUNTIME_EP_MLX_REQUIRE_NAX").as_deref() == Some(OsStr::new("1"))
+    }
+
+    fn require_gpu_stream_or_skip() -> Option<GpuStream> {
+        let stream = GpuStream::new();
+        assert!(
+            stream.is_some() || !nax_required(),
+            "ONNXRUNTIME_EP_MLX_REQUIRE_NAX=1 set, but Metal GPU stream is unavailable"
+        );
+        stream
+    }
+
+    fn require_nax_or_skip(ctx: &TranslationContext) -> bool {
+        if supports_metal4_nax(ctx) {
+            return true;
+        }
+        assert!(
+            !nax_required(),
+            "ONNXRUNTIME_EP_MLX_REQUIRE_NAX=1 set, but Metal 4.0 NAX is unavailable"
+        );
+        false
+    }
+
+    fn probe_nax_prescale(
+        ctx: &mut TranslationContext,
+        arrays: &[mlx::mlx_array],
+        nq: i32,
+        scale: f32,
+        is_prefill: bool,
+    ) -> (Vec<f32>, Vec<u8>) {
+        let mut row_scale = unsafe { mlx::mlx_array_new() };
+        let mut need_exact = unsafe { mlx::mlx_array_new() };
+        let mut err = [0 as std::ffi::c_char; 512];
+        let rc = unsafe {
+            onnxrt_mlx_int8_nax_prescale_probe(
+                &mut row_scale,
+                &mut need_exact,
+                arrays[0],
+                arrays[7],
+                arrays[8],
+                scale,
+                i32::from(is_prefill),
+                ctx.stream(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "onnxrt_mlx_int8_nax_prescale_probe failed: {}",
+            c_error_string(&err)
+        );
+        let rs_c = ctx.contiguous(row_scale).expect("contiguous row_scale");
+        let ne_c = ctx.contiguous(need_exact).expect("contiguous need_exact");
+        let mut vec = VectorArray::new();
+        vec.append(rs_c);
+        vec.append(ne_c);
+        mlx_wrap::eval(&vec).expect("eval prescale probe");
+
+        let nq_pad = if is_prefill { ((nq + 7) / 8) * 8 } else { 8 };
+        let rs_ptr = unsafe { mlx::mlx_array_data_float32(rs_c) };
+        assert!(!rs_ptr.is_null());
+        let rs_all =
+            unsafe { std::slice::from_raw_parts(rs_ptr, (INT8_KV_HEADS * nq_pad * 6) as usize) };
+        let mut active_rs = Vec::with_capacity((INT8_HEADS * nq) as usize);
+        for kh in 0..INT8_KV_HEADS as usize {
+            for r in 0..nq as usize {
+                for g in 0..6usize {
+                    let idx = if is_prefill {
+                        (kh * (nq_pad as usize) + r) * 6 + g
+                    } else {
+                        kh * 48 + g * 8 + r
+                    };
+                    active_rs.push(rs_all[idx]);
+                }
+            }
+        }
+        let ne_ptr = unsafe { mlx::mlx_array_data_uint8(ne_c) };
+        assert!(!ne_ptr.is_null());
+        let ne_vec =
+            unsafe { std::slice::from_raw_parts(ne_ptr, (INT8_HEADS * nq) as usize) }.to_vec();
+        unsafe {
+            mlx::mlx_array_free(row_scale);
+            mlx::mlx_array_free(need_exact);
+        }
+        (active_rs, ne_vec)
+    }
+
+    fn assert_prescale_fast_path(
+        ctx: &mut TranslationContext,
+        arrays: &[mlx::mlx_array],
+        nq: i32,
+        scale: f32,
+        is_prefill: bool,
+        label: &str,
+    ) {
+        let (row_scale, need_exact) = probe_nax_prescale(ctx, arrays, nq, scale, is_prefill);
+        assert!(
+            row_scale.iter().all(|&s| s.is_finite() && s > 0.0),
+            "{label}: expected positive radix row_scale on NAX fast path, got min={:?}",
+            row_scale.iter().copied().reduce(f32::min)
+        );
+        assert!(
+            need_exact.iter().all(|&f| f == 0),
+            "{label}: expected need_exact_row == 0 on NAX fast path, got {} flagged rows",
+            need_exact.iter().filter(|&&f| f != 0).count()
+        );
+    }
+
+    #[derive(Debug, Clone, Copy, Default)]
+    struct NaxPvStats {
+        nax_1pass_tiles: u64,
+        nax_2pass_tiles: u64,
+        scalar_tiles: u64,
+        need_exact_rows: usize,
+    }
+
+    fn int8_nax_decode_part_stride(past: i32, nq: i32, parts: i32) -> usize {
+        let total = (past + nq) as usize;
+        let page = INT8_BLOCK as usize;
+        let total_pages = total.div_ceil(page).max(1);
+        let pages_per_part = total_pages.div_ceil(parts as usize).max(1);
+        pages_per_part * page
+    }
+
+    fn probe_nax_pv_stats(
+        ctx: &mut TranslationContext,
+        arrays: &[mlx::mlx_array; 9],
+        nq: i32,
+        scale: f32,
+        partitions: i32,
+        scatter_inplace: bool,
+        is_prefill: bool,
+    ) -> (Vec<f32>, NaxPvStats) {
+        let inputs = prepare_nax_inputs(ctx, arrays, scatter_inplace).expect("prepare_nax_inputs");
+        let mut out_arr = unsafe { mlx::mlx_array_new() };
+        let mut stats_arr = unsafe { mlx::mlx_array_new() };
+        let mut need_exact = unsafe { mlx::mlx_array_new() };
+        let mut err = [0 as std::ffi::c_char; 512];
+        let rc = unsafe {
+            onnxrt_mlx_int8_nax_pv_stats_probe(
+                &mut out_arr,
+                &mut stats_arr,
+                &mut need_exact,
+                inputs.as_ptr(),
+                scale,
+                partitions,
+                i32::from(scatter_inplace),
+                i32::from(is_prefill),
+                ctx.stream(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "onnxrt_mlx_int8_nax_pv_stats_probe failed: {}",
+            c_error_string(&err)
+        );
+        let flat = if ctx.shape_of(out_arr).len() == 2 {
+            out_arr
+        } else {
+            let t = ctx.transpose(out_arr, &[0, 2, 1, 3]).expect("transpose");
+            ctx.reshape(t, &[nq, INT8_HEADS * INT8_HEAD])
+                .expect("reshape")
+        };
+        let out_f32 = ctx
+            .astype(flat, mlx::mlx_dtype__MLX_FLOAT32)
+            .expect("cast out f32");
+        let out_c = ctx.contiguous(out_f32).expect("contiguous out");
+        let stats_c = ctx.contiguous(stats_arr).expect("contiguous pv_stats");
+        let ne_c = ctx.contiguous(need_exact).expect("contiguous need_exact");
+        let mut vec = VectorArray::new();
+        vec.append(out_c);
+        vec.append(stats_c);
+        vec.append(ne_c);
+        mlx_wrap::eval(&vec).expect("eval pv_stats probe");
+
+        let out_len = (nq * INT8_HEADS * INT8_HEAD) as usize;
+        let out_ptr = unsafe { mlx::mlx_array_data_float32(out_c) };
+        assert!(!out_ptr.is_null());
+        let out_vec = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+
+        let nq_pad = ((nq + 7) / 8) * 8;
+        let num_tgs = if is_prefill {
+            ((nq_pad / 8) * INT8_KV_HEADS) as usize
+        } else {
+            (INT8_KV_HEADS * partitions) as usize
+        };
+        let stats_ptr = unsafe { mlx::mlx_array_data_uint32(stats_c) };
+        assert!(!stats_ptr.is_null());
+        let stats_raw = unsafe { std::slice::from_raw_parts(stats_ptr, num_tgs * 3) };
+        let mut totals = NaxPvStats::default();
+        for tg in 0..num_tgs {
+            totals.nax_1pass_tiles += u64::from(stats_raw[tg * 3]);
+            totals.nax_2pass_tiles += u64::from(stats_raw[tg * 3 + 1]);
+            totals.scalar_tiles += u64::from(stats_raw[tg * 3 + 2]);
+        }
+
+        let ne_ptr = unsafe { mlx::mlx_array_data_uint8(ne_c) };
+        assert!(!ne_ptr.is_null());
+        let ne_raw = unsafe { std::slice::from_raw_parts(ne_ptr, (INT8_HEADS * nq) as usize) };
+        totals.need_exact_rows = ne_raw.iter().filter(|&&f| f != 0).count();
+
+        unsafe {
+            mlx::mlx_array_free(out_arr);
+            mlx::mlx_array_free(stats_arr);
+            mlx::mlx_array_free(need_exact);
+        }
+        (out_vec, totals)
+    }
+
+    fn assert_prescale_exact_fallback(
+        ctx: &mut TranslationContext,
+        arrays: &[mlx::mlx_array],
+        nq: i32,
+        scale: f32,
+        is_prefill: bool,
+        label: &str,
+    ) {
+        let (row_scale, need_exact) = probe_nax_prescale(ctx, arrays, nq, scale, is_prefill);
+        assert!(
+            row_scale.iter().all(|&s| s == -1.0),
+            "{label}: expected row_scale == -1.0 for exact DF fallback, got {:?}",
+            row_scale.first()
+        );
+        assert!(
+            need_exact.iter().all(|&f| f == 1),
+            "{label}: expected need_exact_row == 1 for exact DF fallback"
+        );
+    }
+
+    #[test]
+    fn int8_nax_available_when_required() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let ctx = make_gpu_ctx(&mut plan, &stream);
+        let _ = require_nax_or_skip(&ctx);
+    }
+
+    #[test]
+    fn int8_nax_prescale_cancellation_and_real_scale_fast_path() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // 1. Small-residual score cancellation repro:
+        //    q = [16, 1, 2^-7, 0...], key_scales = [1, 1.0078405, 1, ...], scale = 0.0625,
+        //    value_scales = 1.0.
+        //    k[0]=[0,0,0] (v=+127), k[1]=[-8,127,1] (v=-127), k[2]=[0,0,0] (v=0),
+        //    all remaining tokens have k[0]=-127 (score=-127, negligible weight).
+        //    Single-half prescaling rounds 1.0078405/16 to 1.0078125/16, yielding 0.0 instead
+        //    of the true ~-0.009415. Two-term split-half NAX QK preserves the exact residual.
+        let make_cancel_case = |nq: i32, past: i32| {
+            let mut case = Int8Case::new(nq, past, 3001);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            for kh in 0..kv {
+                case.key_scales[kh * d + 1] = 1.0078405;
+            }
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    case.query_f32[off] = 16.0;
+                    case.query_f32[off + 1] = 1.0;
+                    case.query_f32[off + 2] = 2.0f32.powi(-7);
+                }
+            }
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.values[off] = 127;
+                    } else if t == 1 {
+                        case.keys[off] = -8;
+                        case.keys[off + 1] = 127;
+                        case.keys[off + 2] = 1;
+                        case.values[off] = -127;
+                    } else if t == 2 {
+                        // score = 0, v = 0
+                    } else {
+                        case.keys[off] = -127;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    let off = (r * kv + kh) * d;
+                    case.new_key[off] = -127;
+                }
+            }
+            case
+        };
+
+        for (label, nq, past, lazy_vs, is_prefill) in [
+            ("dec_nax_full_fast", 1, 128, false, false),
+            ("dec_nax_full_fast_cond", 1, 128, true, false),
+            ("dec_nax_partial_fast", 1, 4, false, false),
+            ("pref_nax_fast", 16, 2048, false, true),
+            ("pref_nax_fast_cond", 16, 2048, true, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let case = make_cancel_case(nq, past);
+            let expected = case.reference_fp64();
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+            let mut arrays = case.build_arrays(&mut ctx);
+            if lazy_vs {
+                let zero = f32_array(&mut ctx, &[0.0], &[1]);
+                let vs = arrays[8];
+                arrays[8] = ctx
+                    .emit(|res, st| unsafe { mlx::mlx_add(res, vs, zero, st) })
+                    .expect("lazy value_scales");
+            }
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, is_prefill, label);
+            assert_matches_oracle(&actual, &expected, 1e-4, label);
+            assert!(
+                expected[0] < -0.008 && actual[0] < -0.008,
+                "{label}: cancellation residual lost (actual={}, expected={})",
+                actual[0],
+                expected[0]
+            );
+        }
+
+        // 2. Residual below 2-term split-half ULP (2^-19 under e_hi=8) where 2-term q_hi+q_lo
+        //    drops the residue (error ~1.30): exact 3-term radix-512 NAX QK represents it
+        //    with zero residue and stays on the NAX fast path (need_exact_row == 0).
+        for (label, nq, past, is_prefill) in [
+            ("adv_below_2term_dec_nax", 1, 128, false),
+            ("adv_below_2term_pref_nax", 16, 2048, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let mut case = Int8Case::new(nq, past, 3007);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0 + 2.0f32.powi(-15));
+            for kh in 0..kv {
+                case.key_scales[kh * d] = 1.0;
+            }
+            case.value_scales.fill(0.99);
+            case.query_f32.fill(1.0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    case.query_f32[(hi * nq as usize + r) * d] = 128.0;
+                }
+            }
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.values[off] = 127;
+                    } else if t == 1 {
+                        // -127 * 128 + 128 * 127 * (1 + 2^-15) = +0.49609375 (score = +0.031006).
+                        case.keys[off] = -127;
+                        for c in 1..=128 {
+                            case.keys[off + c] = 127;
+                        }
+                        case.values[off] = -127;
+                    } else if t == 2 {
+                        // score = 0, v = 0
+                    } else {
+                        case.keys[off] = -127;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d] = -127;
+                }
+            }
+            let expected = case.reference_fp64();
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, is_prefill, label);
+            assert_matches_oracle(&actual, &expected, 1e-3, label);
+            assert!(
+                expected[0] < -1.0 && actual[0] < -1.0,
+                "{label}: 3-term radix residual lost (actual={}, expected={})",
+                actual[0],
+                expected[0]
+            );
+        }
+
+        // 3. Real Qwen3.8-27B calibrated INT8 KV scale spread (ks in [0.0002, 0.18],
+        //    vs in [0.007, 0.92]) on NAX decode and prefill Fast paths.
+        for (label, nq, past, is_prefill) in [
+            ("qwen_calibrated_dec_nax", 8, 512, false),
+            ("qwen_calibrated_pref_nax", 16, 2048, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let mut case = Int8Case::new(nq, past, 3011);
+            case.scale = 0.0625;
+            for kh in 0..kv {
+                for c in 0..d {
+                    let frac = (c as f32) / ((d - 1) as f32);
+                    case.key_scales[kh * d + c] = 0.0002 * (900.0f32).powf(frac);
+                    case.value_scales[kh * d + c] = 0.0075 * (120.0f32).powf(frac);
+                }
+            }
+            let expected = case.reference_fp64();
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, is_prefill, label);
+            assert_matches_oracle(&actual, &expected, 3e-3, label);
+        }
+
+        // 4. Swapped-halves equal-logit invariance on the NAX fast path:
+        //    Non-associative FP32 accumulation in 2-term NAX matmul2d drifts by ~3-4e-3 when
+        //    two mathematically equal logits have opposite halves swapped (v = +127 vs -127).
+        //    Exact 3-term radix-512 integer NAX QK stays on the fast path (need_exact_row == 0)
+        //    and must be order-invariant (exact 0.0).
+        for (label, nq, past, is_prefill) in [
+            ("swapped_halves_dec_nax", 1, 128, false),
+            ("swapped_halves_dec_nax_multipart", 1, 600, false),
+            ("swapped_halves_pref_nax", 16, 2048, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let mut case = Int8Case::new(nq, past, 3017);
+            case.scale = 0.0625;
+            case.value_scales.fill(1.0);
+            for kh in 0..kv {
+                for c in 0..128 {
+                    let ks = 1.0 + 2.0f32.powi(-10) + ((c & 7) as f32) * 2.0f32.powi(-14);
+                    case.key_scales[kh * d + c] = ks;
+                    case.key_scales[kh * d + 128 + c] = ks;
+                }
+            }
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    for c in 0..128 {
+                        let qv = if c % 4 == 0 {
+                            16.0
+                        } else if c % 4 == 1 {
+                            1.0
+                        } else if c % 4 == 2 {
+                            0.125
+                        } else {
+                            1.0 + 2.0f32.powi(-6)
+                        };
+                        case.query_f32[off + c] = qv;
+                        case.query_f32[off + 128 + c] = qv;
+                    }
+                }
+            }
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            let t1 = if past > 256 { past as usize / 2 } else { 1 };
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        for c in 0..128 {
+                            case.keys[off + c] = 127;
+                            case.keys[off + 128 + c] = -127;
+                        }
+                        case.values[off] = 127;
+                    } else if t == t1 {
+                        for c in 0..128 {
+                            case.keys[off + c] = -127;
+                            case.keys[off + 128 + c] = 127;
+                        }
+                        case.values[off] = -127;
+                    } else {
+                        for c in 0..d {
+                            case.keys[off + c] = -127;
+                        }
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    let off = (r * kv + kh) * d;
+                    for c in 0..d {
+                        case.new_key[off + c] = -127;
+                    }
+                }
+            }
+            let expected = case.reference_fp64();
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, is_prefill, label);
+            assert_matches_oracle(&actual, &expected, 1e-5, label);
+        }
+
+        // 5. Large-magnitude close-logit difference below single-float score ULP:
+        //    score_0 ~ +32391.9375 (ulp = 2^-8 = 0.00390625), score_1 = score_0 - 2^-11 (~0.000488).
+        //    Single-float score rounding collapses score_0 == score_1 (output 0.0 instead of ~0.031).
+        //    Direct DfScore from exact 3-term NAX (d_hi, d_lo) preserves the sub-ULP gap.
+        for (label, nq, past, is_prefill) in [
+            ("large_score_sub_ulp_dec_nax", 1, 128, false),
+            ("large_score_sub_ulp_dec_nax_multipart", 1, 600, false),
+            ("large_score_sub_ulp_pref_nax", 16, 2048, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let mut case = Int8Case::new(nq, past, 3023);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0 + 2.0f32.powi(-12));
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(16.0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    case.query_f32[(hi * nq as usize + r) * d + (d - 1)] = 2.0f32.powi(-7);
+                }
+            }
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            let t1 = if past > 256 { past as usize / 2 } else { 1 };
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        for c in 0..d {
+                            case.keys[off + c] = 127;
+                        }
+                        case.values[off] = 127;
+                    } else if t == t1 {
+                        for c in 0..d {
+                            case.keys[off + c] = 127;
+                        }
+                        case.keys[off + (d - 1)] = 126;
+                        case.values[off] = -127;
+                    } else {
+                        for c in 0..d {
+                            case.keys[off + c] = -127;
+                        }
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    let off = (r * kv + kh) * d;
+                    for c in 0..d {
+                        case.new_key[off + c] = -127;
+                    }
+                }
+            }
+            let expected = case.reference_fp64();
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, is_prefill, label);
+            assert_matches_oracle(&actual, &expected, 1e-3, label);
+            assert!(
+                expected[0] > 0.025 && actual[0] > 0.025,
+                "{label}: sub-ULP score bias collapsed (actual={}, expected={})",
+                actual[0],
+                expected[0]
+            );
+        }
+
+        // 6. Adversarial residual strictly below 3-term radix-512 precision (2^-20 under e_hi=9):
+        //    verifies need_fp32_qk -> safe_qk_dot_df fallback on GPU for decode and prefill.
+        for (label, nq, past, is_prefill) in [
+            ("adv_below_3term_dec_nax", 1, 128, false),
+            ("adv_below_3term_pref_nax", 16, 2048, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let mut case = Int8Case::new(nq, past, 3029);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0 + 2.0f32.powi(-20));
+            for kh in 0..kv {
+                case.key_scales[kh * d] = 1.0;
+            }
+            case.value_scales.fill(0.99);
+            case.query_f32.fill(1.0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    case.query_f32[(hi * nq as usize + r) * d] = 255.0;
+                }
+            }
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.values[off] = 127;
+                    } else if t == 1 {
+                        // -127 * 255 + 255 * 127 * (1 + 2^-20) = +0.030884 (score = +0.001930).
+                        case.keys[off] = -127;
+                        for c in 1..256 {
+                            case.keys[off + c] = 127;
+                        }
+                        case.values[off] = -127;
+                    } else {
+                        case.keys[off] = -127;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d] = -127;
+                }
+            }
+            let expected = case.reference_fp64();
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_exact_fallback(
+                &mut ctx, &arrays, case.nq, case.scale, is_prefill, label,
+            );
+            assert_matches_oracle(&actual, &expected, 1e-3, label);
+            assert!(
+                expected[0] < -0.05 && actual[0] < -0.05,
+                "{label}: sub-3-term residual lost (actual={}, expected={})",
+                actual[0],
+                expected[0]
+            );
+        }
+    }
+
+    #[test]
+    fn int8_nax_pv_cancelling_tiny_weights_matches_oracle() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // Regime A: past = 32768 cancelling +127/-127 pair with 510 middle tiles containing
+        //   logit -6.625 (keeps pk - row_max < NAT_SHIFT_10 so post_k == 0) and 63 tokens at
+        //   logit -18.6875 (~ -27 ln(2), r_fp32 == true) with v = -127.
+        //   Naive FP32 PV accumulation loses every -9.4e-7 contribution inside +127 (0.5 ulp ~
+        //   3.81e-6), returning 0.0 instead of ~-0.01156. Tile-wise 48-bit (out, out_lo)
+        //   preserves the exact residual on the NAX fast path (need_exact_row == 0).
+        let build_mixed_scalar_cancel = |nq: i32, past: i32| {
+            let mut case = Int8Case::new(nq, past, 3037);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    case.query_f32[off] = 16.0;
+                    case.query_f32[off + 1] = 1.0;
+                }
+            }
+            let last_tile_start = (past as usize) - 64;
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        // logit 0.0, v = +127
+                        case.values[off] = 127;
+                    } else if t == last_tile_start {
+                        // logit 0.0, v = -127 (cancels t == 0)
+                        case.values[off] = -127;
+                    } else if t >= 64 && t < last_tile_start {
+                        if t % 64 == 0 {
+                            // logit -6.625, v = 0
+                            case.keys[off] = -6;
+                            case.keys[off + 1] = -10;
+                        } else {
+                            // logit -18.6875 (~ -26.96 * ln 2), v = -127
+                            case.keys[off] = -18;
+                            case.keys[off + 1] = -11;
+                            case.values[off] = -127;
+                        }
+                    } else {
+                        case.keys[off] = -127;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d] = -127;
+                }
+            }
+            let mid_tiles = ((past as usize) / 64 - 2) as f64;
+            let w_mid = (-6.625f64).exp();
+            let w_lo = (-18.6875f64).exp();
+            let denom = 2.0 + mid_tiles * w_mid + (mid_tiles * 63.0) * w_lo;
+            let expected_d0 = ((mid_tiles * 63.0) * w_lo * (-127.0) / denom) as f32;
+            (case, expected_d0)
+        };
+
+        // Cross-check closed-form oracle against full reference_fp64() on past = 2048.
+        {
+            let (small_case, expected_d0) = build_mixed_scalar_cancel(1, 2048);
+            let ref_out = small_case.reference_fp64();
+            assert!(
+                (ref_out[0] - expected_d0).abs() < 1e-6,
+                "closed-form oracle mismatch: ref={} vs closed={}",
+                ref_out[0],
+                expected_d0
+            );
+        }
+
+        for (label, nq, past, dec_parts, is_prefill) in [
+            ("pv_scalar_cancel_dec_1part", 1, 32768, Some("1"), false),
+            ("pv_scalar_cancel_dec_multipart", 1, 32768, None, false),
+            ("pv_scalar_cancel_pref_32k", 16, 32768, None, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", dec_parts),
+            ]);
+            let (case, expected_d0) = build_mixed_scalar_cancel(nq, past);
+            let mut expected = vec![0.0f32; (nq * INT8_HEADS * INT8_HEAD) as usize];
+            for r in 0..nq as usize {
+                for hi in 0..INT8_HEADS as usize {
+                    expected[(r * INT8_HEADS as usize + hi) * d] = expected_d0;
+                }
+            }
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, is_prefill, label);
+            assert_matches_oracle(&actual, &expected, 1e-4, label);
+            assert!(
+                expected_d0 < -0.010 && actual[0] < -0.010,
+                "{label}: tiny-weight PV residual lost (actual={}, expected={})",
+                actual[0],
+                expected_d0
+            );
+        }
+
+        // Regime B: 100% pure NAX pv.run fast-path cancellation (new_bias == 0 and
+        //   r_fp32 == false on EVERY single past tile):
+        //   All tokens stay within [0.0, -18.0] (span 18.0 <= NAT_SPAN_64 = 44.36 -> bias == 0).
+        //   - Tile 0: t = 0 at logit -5.5 (v = 0, anchors pk = -5.5), t = 1..63 at -12.0
+        //     (p = exp(-6.5) = 1.5e-3 >= 2^-14 -> pure NAX pv.run).
+        //   - Tile 1: t = 64 at logit 0.0 (v = +127, p = exp(5.5) = 244.69, out[0] = +31076,
+        //     0.5 ulp = 9.77e-4), t = 65..127 at -8.0 (p = exp(-2.5) = 0.0821 >= 2^-14).
+        //   - 509 middle tiles: ALL 64 tokens at logit -18.0 -> post_k = -18 shifts every
+        //     token to pv_val = 0.9769 >= 2^-14 (pure NAX pv.run); two tokens per tile have
+        //     v = -127 so each tile contributes -9.47e-4 < 0.5 ulp of out[0] (dropped to 0
+        //     by naive FP32 inter-tile accumulation).
+        //   - Last tile: t = 32704 at logit 0.0 (v = -127, cancels t = 64), rest at -8.0.
+        //   - new_key: logit -8.0 (v = 0).
+        let build_nax_pv_cancel = |nq: i32, past: i32| {
+            let mut case = Int8Case::new(nq, past, 3041);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    case.query_f32[off] = 16.0;
+                    case.query_f32[off + 1] = 1.0;
+                }
+            }
+            let last_tile_start = (past as usize) - 64;
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        // logit -5.5, v = 0 -> anchors pk = -5.5
+                        case.keys[off] = -5;
+                        case.keys[off + 1] = -8;
+                    } else if t < 64 {
+                        // logit -12.0, v = 0 -> pv_val = exp(-6.5) >= 2^-14
+                        case.keys[off] = -12;
+                    } else if t == 64 {
+                        // logit 0.0, v = +127
+                        case.values[off] = 127;
+                    } else if t < 128 {
+                        // logit -8.0, v = 0 -> pv_val = exp(-2.5) >= 2^-14
+                        case.keys[off] = -8;
+                    } else if t == last_tile_start {
+                        // logit 0.0, v = -127 (cancels t == 64)
+                        case.values[off] = -127;
+                    } else if t > last_tile_start {
+                        // logit -8.0, v = 0 -> pv_val = exp(-2.5) >= 2^-14
+                        case.keys[off] = -8;
+                    } else {
+                        // Middle tiles: all 64 tokens at logit -18.0 -> post_k = -18 shifts
+                        // every token to pv_val = 0.9769 >= 2^-14 (pure NAX pv.run).
+                        case.keys[off] = -18;
+                        if t % 64 < 2 {
+                            case.values[off] = -127;
+                        }
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d] = -8;
+                }
+            }
+            // Verify every single past tile stays strictly on the pure NAX pv.run branch:
+            // new_bias == 0 (span <= NAT_SPAN_64) and every token's pv_val >= 2^-14.
+            const NAT_SPAN_64: f64 = 44.3614195558365;
+            const NAT_SHIFT_8: f64 = 8.0 * std::f64::consts::LN_2;
+            const NAT_SHIFT_10: f64 = 10.0 * std::f64::consts::LN_2;
+            let mut pk = f64::NEG_INFINITY;
+            let mut true_max = f64::NEG_INFINITY;
+            let mut min_pk = f64::INFINITY;
+            for tile in 0..(past as usize / 64) {
+                let mut row_max = f64::NEG_INFINITY;
+                let mut row_min = f64::INFINITY;
+                let mut tile_logits = [0.0f64; 64];
+                for (col, slot) in tile_logits.iter_mut().enumerate() {
+                    let t = tile * 64 + col;
+                    let page = case.table[t / blk] as usize;
+                    let off = ((page * blk + (t % blk)) * kv) * d;
+                    let logit = f64::from(case.keys[off]) + f64::from(case.keys[off + 1]) * 0.0625;
+                    *slot = logit;
+                    row_max = row_max.max(logit);
+                    row_min = row_min.min(logit);
+                }
+                true_max = true_max.max(row_max);
+                min_pk = min_pk.min(row_min);
+                assert!(
+                    true_max - min_pk <= NAT_SPAN_64,
+                    "Regime B tile {tile} tripped new_bias=80 (span={})",
+                    true_max - min_pk
+                );
+                let new_pk = if !pk.is_finite() || (row_max - pk) > NAT_SHIFT_8 {
+                    row_max
+                } else {
+                    pk
+                };
+                let shift_l2_int = if pk.is_finite() && (pk - row_max) > NAT_SHIFT_10 {
+                    ((pk - row_max) * std::f64::consts::LOG2_E)
+                        .min(64.0)
+                        .floor() as i32
+                } else {
+                    0
+                };
+                for (col, &logit) in tile_logits.iter().enumerate() {
+                    let raw_diff = (logit - new_pk) * std::f64::consts::LOG2_E;
+                    let pv_val = (raw_diff + f64::from(shift_l2_int)).exp2();
+                    assert!(
+                        pv_val >= 6.103515625e-5,
+                        "Regime B tile {tile} col {col} tripped scalar PV (pv_val={pv_val})"
+                    );
+                }
+                pk = new_pk;
+            }
+            let mid_tiles = ((past as usize) / 64 - 3) as f64;
+            let base_denom = 2.0
+                + (-5.5f64).exp()
+                + 63.0 * (-12.0f64).exp()
+                + 126.0 * (-8.0f64).exp()
+                + (mid_tiles * 64.0) * (-18.0f64).exp();
+            let numer = (mid_tiles * 2.0) * (-18.0f64).exp() * (-127.0);
+            let expected_per_row: Vec<f32> = (0..nq as usize)
+                .map(|r| {
+                    let denom = base_denom + ((r + 1) as f64) * (-8.0f64).exp();
+                    (numer / denom) as f32
+                })
+                .collect();
+            (case, expected_per_row)
+        };
+
+        // Cross-check Regime B closed-form oracle against full reference_fp64() on past = 2048.
+        {
+            let (small_case, expected_rows) = build_nax_pv_cancel(4, 2048);
+            let ref_out = small_case.reference_fp64();
+            for (r, &exp_d0) in expected_rows.iter().enumerate() {
+                let actual_ref = ref_out[(r * INT8_HEADS as usize) * d];
+                assert!(
+                    (actual_ref - exp_d0).abs() < 1e-6,
+                    "Regime B closed-form oracle mismatch at row {r}: ref={actual_ref} vs closed={exp_d0}"
+                );
+            }
+        }
+
+        for (label, nq, past, dec_parts, is_prefill) in [
+            ("pv_nax_run_cancel_dec_1part", 1, 32768, Some("1"), false),
+            ("pv_nax_run_cancel_dec_multipart", 1, 32768, None, false),
+            ("pv_nax_run_cancel_pref_32k", 16, 32768, None, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", dec_parts),
+            ]);
+            let (case, expected_rows) = build_nax_pv_cancel(nq, past);
+            let mut expected = vec![0.0f32; (nq * INT8_HEADS * INT8_HEAD) as usize];
+            for r in 0..nq as usize {
+                for hi in 0..INT8_HEADS as usize {
+                    expected[(r * INT8_HEADS as usize + hi) * d] = expected_rows[r];
+                }
+            }
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, is_prefill, label);
+            // Direct on-GPU proof via hardware PV branch counters that EVERY tile executed
+            // 2-pass NAX pv.run with zero scalar PV tiles and zero exact-overlay rows.
+            let probe_arrays = case.build_arrays(&mut ctx);
+            let parts = if is_prefill {
+                1
+            } else {
+                int8_nax_decode_parts(case.past + case.nq)
+            };
+            let (probe_out, pv_stats) = probe_nax_pv_stats(
+                &mut ctx,
+                &probe_arrays,
+                case.nq,
+                case.scale,
+                parts,
+                true,
+                is_prefill,
+            );
+            let expected_tiles = if is_prefill {
+                let q_blocks = ((case.nq + 7) / 8) as u64;
+                let tiles_per_qb = ((case.past + case.nq + 63) / 64) as u64;
+                q_blocks * (INT8_KV_HEADS as u64) * tiles_per_qb
+            } else {
+                ((case.past + case.nq + 63) / 64) as u64 * (INT8_KV_HEADS as u64)
+            };
+            assert_eq!(
+                pv_stats.need_exact_rows, 0,
+                "{label}: expected zero exact-overlay rows on GPU (stats={pv_stats:?})"
+            );
+            assert_eq!(
+                pv_stats.nax_1pass_tiles, 0,
+                "{label}: expected zero 1-pass NAX PV tiles on GPU (stats={pv_stats:?})"
+            );
+            assert_eq!(
+                pv_stats.scalar_tiles, 0,
+                "{label}: expected zero scalar PV fallback tiles on GPU (stats={pv_stats:?})"
+            );
+            assert_eq!(
+                pv_stats.nax_2pass_tiles, expected_tiles,
+                "{label}: expected every tile to execute 2-pass NAX pv.run on GPU \
+                 (stats={pv_stats:?}, expected={expected_tiles})"
+            );
+            assert_eq!(
+                probe_out, actual,
+                "{label}: pv_stats probe output diverged from production NAX output"
+            );
+            assert_matches_oracle(&actual, &expected, 2e-5, label);
+            assert!(
+                expected_rows[0] < -9.0e-4 && actual[0] < -9.0e-4,
+                "{label}: pure NAX pv.run inter-tile residual lost (actual={}, expected={})",
+                actual[0],
+                expected_rows[0]
+            );
+        }
+
+        // Regime C: high_vs boundary (0.004 single-pass half t_prob vs 0.005 2-pass t_prob_lo)
+        //   verified against full reference_fp64() AND proved directly on GPU via FP16 prob
+        //   quantization: with logits 0.0 (v=+127) and -24*2^-15 = -0.000732421875 (v=-127),
+        //   single-pass pv.run rounds exp(-0.000732421875)=0.99926785 to half(0.99951172),
+        //   producing ~1.24e-4 (vs true FP32 / 2-pass pv.run ~1.86e-4). Observing that exact
+        //   shift proves GPU execution stayed on NAX pv.run rather than falling back to scalar PV.
+        for (label, nq, past, is_prefill) in [
+            ("pv_nax_branch_proof_dec", 1, 256, false),
+            ("pv_nax_branch_proof_pref", 16, 2048, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("1")),
+            ]);
+            let run_branch_probe = |vs_val: f32| {
+                let mut case = Int8Case::new(nq, past, 3047);
+                case.scale = 0.0625;
+                case.key_scales.fill(1.0);
+                case.key_scales[1] = 0.5;
+                case.value_scales.fill(vs_val);
+                case.query_f32.fill(0.0);
+                case.keys.fill(0);
+                case.values.fill(0);
+                case.new_key.fill(0);
+                case.new_value.fill(0);
+                for hi in 0..INT8_HEADS as usize {
+                    for r in 0..nq as usize {
+                        let off = (hi * nq as usize + r) * d;
+                        case.query_f32[off] = 16.0;
+                        case.query_f32[off + 1] = 1.0 / 1024.0; // * 0.5 * 0.0625 = 2^-15 per k[1]
+                    }
+                }
+                for t in 0..past as usize {
+                    let page = case.table[t / blk] as usize;
+                    let off_tok = t % blk;
+                    for kh in 0..kv {
+                        let off = ((page * blk + off_tok) * kv + kh) * d;
+                        if t == 0 {
+                            case.values[off] = 127;
+                        } else if t == 1 {
+                            case.keys[off + 1] = -24; // logit = -24 * 2^-15 = -0.000732421875
+                            case.values[off] = -127;
+                        } else {
+                            case.keys[off] = -9; // pv_val = exp(-9) = 1.23e-4 >= 2^-14
+                        }
+                    }
+                }
+                for r in 0..nq as usize {
+                    for kh in 0..kv {
+                        case.new_key[(r * kv + kh) * d] = -9;
+                    }
+                }
+                let expected = case.reference_fp64();
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                if !require_nax_or_skip(&ctx) {
+                    return None;
+                }
+                let arrays = case.build_arrays(&mut ctx);
+                let before = if is_prefill {
+                    TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+                } else {
+                    TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+                };
+                let (out, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    true,
+                )
+                .expect(label);
+                let after = if is_prefill {
+                    TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+                } else {
+                    TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+                };
+                assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+                assert!(scattered);
+                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+                assert_prescale_fast_path(
+                    &mut ctx, &arrays, case.nq, case.scale, is_prefill, label,
+                );
+                let probe_arrays = case.build_arrays(&mut ctx);
+                let (probe_out, pv_stats) = probe_nax_pv_stats(
+                    &mut ctx,
+                    &probe_arrays,
+                    case.nq,
+                    case.scale,
+                    1,
+                    true,
+                    is_prefill,
+                );
+                let expected_tiles = if is_prefill {
+                    let q_blocks = ((case.nq + 7) / 8) as u64;
+                    let tiles_per_qb = ((case.past + case.nq + 63) / 64) as u64;
+                    q_blocks * (INT8_KV_HEADS as u64) * tiles_per_qb
+                } else {
+                    ((case.past + case.nq + 63) / 64) as u64 * (INT8_KV_HEADS as u64)
+                };
+                assert_eq!(
+                    pv_stats.need_exact_rows, 0,
+                    "{label} (vs={vs_val}): expected zero exact-overlay rows ({pv_stats:?})"
+                );
+                assert_eq!(
+                    pv_stats.scalar_tiles, 0,
+                    "{label} (vs={vs_val}): expected zero scalar PV tiles ({pv_stats:?})"
+                );
+                if vs_val <= 0.0045 {
+                    assert_eq!(
+                        pv_stats.nax_1pass_tiles, expected_tiles,
+                        "{label} (vs={vs_val}): expected 1-pass NAX pv.run ({pv_stats:?})"
+                    );
+                    assert_eq!(
+                        pv_stats.nax_2pass_tiles, 0,
+                        "{label} (vs={vs_val}): expected zero 2-pass NAX pv.run ({pv_stats:?})"
+                    );
+                } else {
+                    assert_eq!(
+                        pv_stats.nax_1pass_tiles, 0,
+                        "{label} (vs={vs_val}): expected zero 1-pass NAX pv.run ({pv_stats:?})"
+                    );
+                    assert_eq!(
+                        pv_stats.nax_2pass_tiles, expected_tiles,
+                        "{label} (vs={vs_val}): expected 2-pass NAX pv.run ({pv_stats:?})"
+                    );
+                }
+                assert_eq!(
+                    probe_out, actual,
+                    "{label} (vs={vs_val}): pv_stats probe output diverged"
+                );
+                Some((actual, expected))
+            };
+            let Some((act_004, exp_004)) = run_branch_probe(0.004) else {
+                return;
+            };
+            let Some((act_005, exp_005)) = run_branch_probe(0.005) else {
+                return;
+            };
+            assert_matches_oracle(&act_004, &exp_004, 1e-4, label);
+            assert_matches_oracle(&act_005, &exp_005, 5e-6, label);
+            // Single-pass pv.run (vs=0.004) uses half(p) -> ~2/3 of true FP64 value;
+            // 2-pass pv.run (vs=0.005) uses t_prob_lo -> matches FP64 (~1.00x).
+            let ratio_004 = act_004[0] / exp_004[0];
+            let ratio_005 = (act_005[0] * (0.004 / 0.005)) / exp_004[0];
+            assert!(
+                ratio_004 < 0.75 && ratio_005 > 0.98,
+                "{label}: expected single-pass half pv.run vs 2-pass t_prob_lo separation \
+                 (act_004={}, exp_004={}, ratio_004={}, ratio_005={})",
+                act_004[0],
+                exp_004[0],
+                ratio_004,
+                ratio_005
+            );
+        }
+
+        for (label, nq, past, vs_val, is_prefill) in [
+            ("pv_vs_boundary_004_dec", 4, 512, 0.004f32, false),
+            ("pv_vs_boundary_005_dec", 4, 512, 0.005f32, false),
+            ("pv_vs_boundary_004_pref", 16, 2048, 0.004f32, true),
+            ("pv_vs_boundary_005_pref", 16, 2048, 0.005f32, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+            ]);
+            let mut case = Int8Case::new(nq, past, 3049);
+            case.scale = 0.0625;
+            case.key_scales.fill(0.125);
+            case.value_scales.fill(vs_val);
+            let expected = case.reference_fp64();
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, is_prefill, label);
+            assert_matches_oracle(&actual, &expected, 5e-4, label);
+        }
+    }
+
+    /// Regression for separating integer exponent bias (`new_bias = 80`, `bias_shift = -80`)
+    /// from float log2 score differences before `exp2` in `dec_nax`, `pref_nax`, and
+    /// `dec_reduce_any`:
+    /// Adding `80.0f` before `exp2` rounds away a `2^-19` logit difference (since
+    /// `1 ulp(80.0f) = 2^-17`), turning cancelling `+127 / -127` values with a third `-127`
+    /// logit from `~+1.21e-4` into `0.0`.
+    #[test]
+    fn int8_nax_bias80_close_logit_difference_preserves_precision() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // Helper: q[0]=16.0 (ks=1.0) -> 1.0 per k[0]; q[1]=2^-14 (ks=0.5) -> 2^-19 per k[1]
+        // (exact 3-term prescale decomposition with zero quantization error).
+        let make_base = |nq: i32, past: i32, seed: u64| {
+            let mut case = Int8Case::new(nq, past, seed);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0);
+            case.key_scales[1] = 0.5;
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    case.query_f32[off] = 16.0;
+                    case.query_f32[off + 1] = 1.0 / 16384.0;
+                }
+            }
+            case
+        };
+
+        let run_case = |label: &str,
+                        case: &Int8Case,
+                        dec_parts: Option<&str>,
+                        is_prefill: bool,
+                        min_expected_abs: f32| {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", dec_parts),
+            ]);
+            let expected = case.reference_fp64();
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return false;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, is_prefill, label);
+            assert_matches_oracle(&actual, &expected, 2e-5, label);
+            assert!(
+                expected[0].abs() >= min_expected_abs && actual[0].abs() >= min_expected_abs,
+                "{label}: close-logit 2^-19 difference rounded away under bias=80 \
+                 (actual={}, expected={})",
+                actual[0],
+                expected[0]
+            );
+            true
+        };
+
+        // Case 1: Same-tile bias == 80 (`pv_val` path) — logits 0.0 (+127), -2^-19 (-127), -127 (0).
+        for (label, nq, past, dec_parts, is_prefill) in [
+            ("bias80_same_tile_dec_1p", 1, 256, Some("1"), false),
+            ("bias80_same_tile_dec_mp", 1, 511, Some("2"), false),
+            ("bias80_same_tile_pref", 16, 2048, None, true),
+        ] {
+            let mut case = make_base(nq, past, 3061);
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.values[off] = 127;
+                    } else if t == 1 {
+                        case.keys[off + 1] = -1; // logit = -2^-19
+                        case.values[off] = -127;
+                    } else {
+                        case.keys[off] = -127; // triggers new_bias = 80
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d] = -127;
+                }
+            }
+            if !run_case(label, &case, dec_parts, is_prefill, 1.0e-4) {
+                return;
+            }
+        }
+
+        // Case 2: Inter-tile transition old_bias=0 -> new_bias=80 with 2^-19 peak step (`pre`/`pre_k`).
+        for (label, nq, past, dec_parts, is_prefill) in [
+            ("bias80_tile_flip_dec_1p", 1, 256, Some("1"), false),
+            ("bias80_tile_flip_pref", 16, 2048, None, true),
+        ] {
+            let mut case = make_base(nq, past, 3067);
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        // Tile 0 stays unbiased (span 30 <= NAT_SPAN_64), pk = -2^-19
+                        case.keys[off + 1] = -1;
+                        case.values[off] = -127;
+                    } else if t < 64 {
+                        case.keys[off] = -30;
+                    } else if t == 64 {
+                        // Tile 1 raises peak by +2^-19 AND flips new_bias = 80 via t >= 65
+                        case.values[off] = 127;
+                    } else {
+                        case.keys[off] = -127;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d] = -127;
+                }
+            }
+            if !run_case(label, &case, dec_parts, is_prefill, 1.0e-4) {
+                return;
+            }
+        }
+
+        // Case 3: Cross-partition `dec_reduce_any` where Partition 0 is biased (bias=80,
+        //   mx = -2^-19, v = -127) and Partition 1 is unbiased (mx = 0.0, v = +127).
+        //   past = 511, nq = 1, parts = 2 -> total = 512 -> 2 pages -> part_stride = 256,
+        //   putting t = 0 strictly in Partition 0 and t = 256 strictly in Partition 1.
+        {
+            let mut case = make_base(1, 511, 3079);
+            let stride = int8_nax_decode_part_stride(case.past, case.nq, 2);
+            assert_eq!(
+                stride, 256,
+                "expected part_stride=256 so t=0 is in Partition 0 and t=256 is in Partition 1"
+            );
+            assert_eq!(
+                256 / stride,
+                1,
+                "t=256 must be in Partition 1 (stride={stride})"
+            );
+            for t in 0..511usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.keys[off + 1] = -1; // Partition 0 peak = -2^-19
+                        case.values[off] = -127;
+                    } else if t < 256 {
+                        case.keys[off] = -127; // Partition 0 biased (bias=80)
+                    } else if t == 256 {
+                        case.values[off] = 127; // Partition 1 peak = 0.0
+                    } else {
+                        case.keys[off] = -30; // Partition 1 unbiased
+                    }
+                }
+            }
+            for kh in 0..kv {
+                case.new_key[kh * d] = -30;
+            }
+            let _ = run_case("bias80_cross_part_reduce", &case, Some("2"), false, 1.0e-4);
+        }
+    }
+
+    /// Regression for preserving 48-bit `(partials, partials_lo)` and `(sums, sums_lo)` across
+    /// decode partition boundaries into `ort_mlx_int8_dec_reduce_any`:
+    /// Partition 0 holds `+127` (logit `0.0`) plus `-127 * exp(-18)` (`< 0.5 ulp(127.0)`),
+    /// and Partition 1 cancels `+127` with `-127` (logit `0.0`). Collapsing `out + out_lo`
+    /// before `dec_reduce_any` returns `0.0` instead of `~-9.67e-7`.
+    #[test]
+    fn int8_nax_decode_cross_partition_pv_cancellation_matches_oracle() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        for (label, bg_key, large_cluster) in [
+            ("dec_xpart_cancel_fast_exact_1tok", -40i8, false),
+            ("dec_xpart_cancel_biased_1tok", -127i8, false),
+            ("dec_xpart_cancel_fast_cluster", -40i8, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("2")),
+            ]);
+            // past = 511, nq = 1, parts = 2 -> total = 512 -> 2 pages -> part_stride = 256:
+            // Partition 0 owns [0, 256) and Partition 1 owns [256, 512).
+            let mut case = Int8Case::new(1, 511, 3083);
+            let stride = int8_nax_decode_part_stride(case.past, case.nq, 2);
+            assert_eq!(stride, 256, "{label}: expected part_stride=256");
+            assert_eq!(191 / stride, 0, "{label}: t=191 must be in Partition 0");
+            assert_eq!(256 / stride, 1, "{label}: t=256 must be in Partition 1");
+            assert_eq!(319 / stride, 1, "{label}: t=319 must be in Partition 1");
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                case.query_f32[hi * d] = 16.0;
+            }
+            for t in 0..511usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if !large_cluster {
+                        if t == 0 {
+                            case.values[off] = 127;
+                        } else if t == 1 {
+                            case.keys[off] = -18;
+                            case.values[off] = -127;
+                        } else if t == 256 {
+                            case.values[off] = -127;
+                        } else {
+                            case.keys[off] = bg_key;
+                        }
+                    } else if t < 64 {
+                        // Partition 0 dominant sum: 64 * 127 = +8128 (0.5 ulp = 2.44e-4)
+                        case.values[off] = 127;
+                    } else if t < 192 {
+                        // 128 tiny tokens each -127 * exp(-14) = -1.056e-4 < 0.5 ulp(8128)
+                        case.keys[off] = -14;
+                        case.values[off] = -127;
+                    } else if (256..320).contains(&t) {
+                        // Partition 1 cancels +8128 with -8128
+                        case.values[off] = -127;
+                    } else {
+                        case.keys[off] = bg_key;
+                    }
+                }
+            }
+            for kh in 0..kv {
+                case.new_key[kh * d] = bg_key;
+            }
+            let expected = case.reference_fp64();
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            let after = TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get);
+            assert_eq!(after, before + 1, "{label}: expected NAX decode dispatch");
+            assert!(scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, false, label);
+            assert_matches_oracle(&actual, &expected, 2e-6, label);
+            let min_neg = if large_cluster { -9.0e-5 } else { -8.0e-7 };
+            assert!(
+                expected[0] < min_neg && actual[0] < min_neg,
+                "{label}: cross-partition out_lo lost (actual={}, expected={})",
+                actual[0],
+                expected[0]
+            );
+        }
+    }
+
+    /// Regression for sub-FP32 close-logit residual (`delta = -2^-25`) in Fast NAX mode across
+    /// `dec_nax` (2-pass NAX `pv.run`, partial-tile scalar PV, biased same-tile & inter-tile),
+    /// `dec_reduce_any` (cross-partition unbiased & biased), and `pref_nax` (pure 2-pass NAX
+    /// `pv.run` & biased inter-tile).
+    ///
+    /// FP32 `exp2(-2^-25 * LOG2E)` rounds to `1.0f`, cancelling `+127` and `-127` to exact `0.0`
+    /// even though `vs = 1.0` (within Fast NAX `max_vs <= 1.0`, `need_exact_row == 0`) produces a
+    /// true FP16 output of `~1.8e-6` (~30 FP16 ULPs above `0.0`). Splitting `exp(d)` into
+    /// double-float `(p_hi, p_lo)` preserves the exact `-2^-25` tail on the Fast NAX path.
+    #[test]
+    fn int8_nax_close_logit_2m25_residual_matches_oracle() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let d = INT8_HEAD as usize;
+        let kv = INT8_KV_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        let make_base = |nq: i32, past: i32, seed: u64| {
+            let mut case = Int8Case::new(nq, past, seed);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0);
+            case.key_scales[1] = 1.0 / 128.0; // 2^-7
+            case.value_scales.fill(1.0); // max_vs <= 1.0 -> stays on Fast NAX path (`need_exact_row == 0`)
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                for r in 0..nq as usize {
+                    let off = (hi * nq as usize + r) * d;
+                    case.query_f32[off] = 16.0; // * 1.0 * 0.0625 = 1.0 per k[0]
+                    // 2^-14 is exact in FP16; * 2^-7 * 2^-4 = 2^-25 per k[1]
+                    case.query_f32[off + 1] = 1.0 / 16384.0;
+                }
+            }
+            case
+        };
+
+        let run_case = |label: &str,
+                        case: &Int8Case,
+                        dec_parts: Option<&str>,
+                        scatter_inplace: bool,
+                        is_prefill: bool,
+                        expect_pure_nax_2pass: bool,
+                        expect_nonzero_scalar: bool|
+         -> bool {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", dec_parts),
+            ]);
+            let expected = case.reference_fp64();
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return false;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                scatter_inplace,
+            )
+            .expect(label);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(after, before + 1, "{label}: expected NAX dispatch");
+            assert_eq!(scattered, scatter_inplace);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+
+            let probe_arrays = case.build_arrays(&mut ctx);
+            let parts = if is_prefill {
+                1
+            } else {
+                int8_nax_decode_parts(case.past + case.nq)
+            };
+            let (probe_out, pv_stats) = probe_nax_pv_stats(
+                &mut ctx,
+                &probe_arrays,
+                case.nq,
+                case.scale,
+                parts,
+                scatter_inplace,
+                is_prefill,
+            );
+            assert_eq!(
+                pv_stats.need_exact_rows, 0,
+                "{label}: expected Fast NAX path (need_exact_rows == 0, got {pv_stats:?})"
+            );
+            assert_eq!(
+                pv_stats.nax_1pass_tiles, 0,
+                "{label}: expected zero 1-pass tiles at vs=1.0 ({pv_stats:?})"
+            );
+            if expect_pure_nax_2pass {
+                assert_eq!(
+                    pv_stats.scalar_tiles, 0,
+                    "{label}: expected pure 2-pass NAX pv.run ({pv_stats:?})"
+                );
+                assert!(
+                    pv_stats.nax_2pass_tiles > 0,
+                    "{label}: expected positive 2-pass NAX tiles ({pv_stats:?})"
+                );
+            }
+            if expect_nonzero_scalar {
+                assert!(
+                    pv_stats.scalar_tiles > 0,
+                    "{label}: expected scalar PV tiles ({pv_stats:?})"
+                );
+            }
+            assert_eq!(
+                probe_out, actual,
+                "{label}: pv_stats probe output diverged from production output"
+            );
+            assert_matches_oracle(&actual, &expected, 1e-7, label);
+            assert!(
+                expected[0] > 1.5e-6 && actual[0] > 1.5e-6,
+                "{label}: -2^-25 close-logit residual lost (actual={}, expected={})",
+                actual[0],
+                expected[0]
+            );
+            true
+        };
+
+        // 1. Decode 1-part pure 2-pass NAX pv.run (`scatter_inplace = true`, bg -9 -> pv >= 2^-14).
+        {
+            let mut case = make_base(1, 255, 3089);
+            for t in 0..255usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.values[off] = 127;
+                    } else if t == 1 {
+                        case.keys[off + 1] = -1; // logit = -2^-25
+                        case.values[off] = -127;
+                    } else {
+                        case.keys[off] = -9;
+                    }
+                }
+            }
+            for kh in 0..kv {
+                case.new_key[kh * d] = -9;
+            }
+            if !run_case(
+                "close2m25_dec_nax_2pass",
+                &case,
+                Some("1"),
+                true,
+                false,
+                true,
+                false,
+            ) {
+                return;
+            }
+        }
+
+        // 2. Decode partial-tile scalar PV (`scatter_inplace = false`, new_key at t = 255 carries -2^-25).
+        {
+            let mut case = make_base(1, 255, 3109);
+            for t in 0..255usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 254 {
+                        case.values[off] = 127;
+                    } else {
+                        case.keys[off] = -9;
+                    }
+                }
+            }
+            for kh in 0..kv {
+                case.new_key[kh * d + 1] = -1; // logit = -2^-25 in partial tail tile
+                case.new_value[kh * d] = -127;
+            }
+            if !run_case(
+                "close2m25_dec_partial_scalar",
+                &case,
+                Some("1"),
+                false,
+                false,
+                false,
+                true,
+            ) {
+                return;
+            }
+        }
+
+        // 3. Decode & Prefill biased (`new_bias = 80`) inter-tile (`carry_lo_tg`) and same-tile (`sp_tg.fprob.lo`).
+        for (label, nq, past, dec_parts, is_prefill, same_tile) in [
+            (
+                "close2m25_dec_biased_intertile",
+                1,
+                255,
+                Some("1"),
+                false,
+                false,
+            ),
+            (
+                "close2m25_pref_biased_intertile",
+                16,
+                2048,
+                None,
+                true,
+                false,
+            ),
+            (
+                "close2m25_dec_biased_sametile",
+                1,
+                255,
+                Some("1"),
+                false,
+                true,
+            ),
+            ("close2m25_pref_biased_sametile", 16, 2048, None, true, true),
+        ] {
+            let mut case = make_base(nq, past, 3119);
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if same_tile {
+                        if t == 0 {
+                            case.values[off] = 127; // Tile 0 peak = 0.0, bias = 80
+                        } else if t == 1 {
+                            case.keys[off + 1] = -1; // Tile 0 sp_tg.fprob.lo carries -2^-25 * 2^80
+                            case.values[off] = -127;
+                        } else {
+                            case.keys[off] = -127;
+                        }
+                    } else if t == 0 {
+                        case.keys[off + 1] = -1; // Tile 0 peak = -2^-25 (unbiased)
+                        case.values[off] = -127;
+                    } else if t < 64 {
+                        case.keys[off] = -9;
+                    } else if t == 64 {
+                        case.values[off] = 127; // Tile 1 peak = 0.0 & flips bias = 80
+                    } else {
+                        case.keys[off] = -127;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d] = -127;
+                }
+            }
+            if !run_case(label, &case, dec_parts, true, is_prefill, false, true) {
+                return;
+            }
+        }
+
+        // 4. Decode cross-partition `dec_reduce_any` (unbiased & biased Partition 0 -> `fac_lo_tg`).
+        for (label, p0_bg, expect_pure_nax, expect_scalar) in [
+            ("close2m25_dec_xpart_unbiased", -9i8, true, false),
+            ("close2m25_dec_xpart_biased", -127i8, false, true),
+        ] {
+            let mut case = make_base(1, 511, 3121);
+            let stride = int8_nax_decode_part_stride(case.past, case.nq, 2);
+            assert_eq!(stride, 256, "{label}: expected part_stride=256");
+            assert_eq!(256 / stride, 1, "{label}: t=256 must be in Partition 1");
+            for t in 0..511usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.keys[off + 1] = -1; // Partition 0 peak = -2^-25
+                        case.values[off] = -127;
+                    } else if t < 256 {
+                        case.keys[off] = p0_bg;
+                    } else if t == 256 {
+                        case.values[off] = 127; // Partition 1 peak = 0.0
+                    } else {
+                        case.keys[off] = -9;
+                    }
+                }
+            }
+            for kh in 0..kv {
+                case.new_key[kh * d] = -9;
+            }
+            if !run_case(
+                label,
+                &case,
+                Some("2"),
+                true,
+                false,
+                expect_pure_nax,
+                expect_scalar,
+            ) {
+                return;
+            }
+        }
+
+        // 5. Prefill pure 2-pass NAX `pv.run` (`nq = 16, past = 2048, scatter_inplace = true`).
+        {
+            let mut case = make_base(16, 2048, 3137);
+            for t in 0..2048usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.values[off] = 127;
+                    } else if t == 1 {
+                        case.keys[off + 1] = -1; // logit = -2^-25
+                        case.values[off] = -127;
+                    } else {
+                        case.keys[off] = -9;
+                    }
+                }
+            }
+            for r in 0..16usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d] = -9;
+                }
+            }
+            let _ = run_case(
+                "close2m25_pref_nax_2pass",
+                &case,
+                None,
+                true,
+                true,
+                true,
+                false,
+            );
         }
     }
 }
