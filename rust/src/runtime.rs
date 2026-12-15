@@ -3,7 +3,8 @@
 //! A [`SubgraphComputeInfo`] owns exactly one [`Plan`]. Its run gate serializes
 //! mutable plan/cache access and prevents MLX's thread-affine evaluator from being
 //! called by a foreign thread. The plan contains no raw ORT pointer; ABI pointers
-//! are used only for the duration of one Compute call.
+//! for individual graph/context views are used only during their callback;
+//! negotiated immutable host API tables belong to the compiled callback owner.
 
 use std::ffi::{CString, c_void};
 use std::ptr;
@@ -14,13 +15,23 @@ use crate::engine::{Plan, Slot, TranslationContext};
 use crate::factory::ORT_API_VERSION;
 use crate::mlx::Stream;
 use crate::plan_builder;
-use crate::sys::{mlx, ort};
+use crate::sys::ort;
 
 /// Session-owned execution settings copied into each fused plan.
 pub(crate) struct CompileOptions {
-    pub gpu_stream: mlx::mlx_stream,
-    pub cpu_stream: mlx::mlx_stream,
     pub enable_compile: bool,
+}
+
+impl CompileOptions {
+    /// Apply the session-wide off switch to every capture family before publishing a plan.
+    pub(crate) fn apply(&self, plan: &mut Plan) {
+        if !self.enable_compile {
+            plan.compiled.enabled = false;
+            plan.prefill.enabled = false;
+            plan.general.enabled = false;
+            plan.regional = None;
+        }
+    }
 }
 
 /// Allocate ORT compute-info callback state for compiled fused subgraphs.
@@ -38,22 +49,18 @@ pub(crate) unsafe fn compile(
 ) -> *mut ort::OrtStatus {
     unsafe {
         let api = &*ort_api;
+        let host = match crate::resources::HostApis::negotiate(ort_api) {
+            Ok(host) => host,
+            Err(message) => return ep_fail_status(api, message),
+        };
         for index in 0..count {
             let graph = *graphs.add(index);
             let fused_node = *fused_nodes.add(index);
-            match plan_builder::build_plan(api, graph, fused_node) {
+            match plan_builder::build_plan(api, graph, fused_node, host.has_immutable_source_api())
+            {
                 Ok(mut plan) => {
-                    if !options.enable_compile {
-                        plan.compiled.enabled = false;
-                        plan.prefill.enabled = false;
-                        plan.general.enabled = false;
-                    }
-                    let stream = if plan.requires_cpu_stream {
-                        options.cpu_stream
-                    } else {
-                        options.gpu_stream
-                    };
-                    *node_compute_infos.add(index) = SubgraphComputeInfo::new(ort_api, stream, plan)
+                    options.apply(&mut plan);
+                    *node_compute_infos.add(index) = SubgraphComputeInfo::new(ort_api, host, plan)
                         as *mut ort::OrtNodeComputeInfo;
                 }
                 Err(message) => {
@@ -92,7 +99,10 @@ pub(crate) unsafe fn release_node_compute_infos(
 struct SubgraphComputeInfo {
     base: ort::OrtNodeComputeInfo,
     ort_api: *const ort::OrtApi,
-    stream: mlx::mlx_stream,
+    host: crate::resources::HostApis,
+    // MLX default streams are thread-local, so the run-owner thread resolves its own on first
+    // Compute; a stream from the EP-construction thread fails to evaluate on any other thread.
+    run_stream: Mutex<Option<Stream>>,
     decode_stream: Mutex<Option<Stream>>,
     run_gate: RunGate,
     // Held only while `run_gate` is held. This second lock makes the mutation
@@ -103,7 +113,7 @@ struct SubgraphComputeInfo {
 impl SubgraphComputeInfo {
     fn new(
         ort_api: *const ort::OrtApi,
-        stream: mlx::mlx_stream,
+        host: crate::resources::HostApis,
         plan: Plan,
     ) -> *mut SubgraphComputeInfo {
         let mut base: ort::OrtNodeComputeInfo = unsafe { std::mem::zeroed() };
@@ -114,12 +124,38 @@ impl SubgraphComputeInfo {
         Box::into_raw(Box::new(Self {
             base,
             ort_api,
-            stream,
+            host,
+            run_stream: Mutex::new(None),
             decode_stream: Mutex::new(None),
             run_gate: RunGate::new(),
             plan: Mutex::new(plan),
         }))
     }
+}
+
+/// Inspect this library's actual callback owner after Compile and before Run.
+/// Never acquires the run gate or establishes evaluator thread ownership.
+#[cfg(any(nxrt_resources, test))]
+pub(crate) unsafe fn semantic_state(
+    info: *const ort::OrtNodeComputeInfo,
+) -> Result<(crate::registry::SemanticState, String), String> {
+    let base = unsafe { info.as_ref() }.ok_or_else(|| "MLX semantic query: compute info is null; pass the live result of this plugin's Compile callback".to_string())?;
+    type Compute = unsafe extern "C" fn(
+        *mut ort::OrtNodeComputeInfo,
+        *mut c_void,
+        *mut ort::OrtKernelContext,
+    ) -> *mut ort::OrtStatus;
+    if !base
+        .Compute
+        .is_some_and(|callback| std::ptr::fn_addr_eq(callback, compute as Compute))
+    {
+        return Err("MLX semantic query: compute info belongs to a different callback implementation; query the plugin that compiled this partition".into());
+    }
+    // SAFETY: the host supplies a live Compile result. The callback check rejects
+    // other providers before interpreting our repr(C) owner following its base.
+    let owner = unsafe { &*info.cast::<SubgraphComputeInfo>() };
+    let plan = owner.plan.try_lock().map_err(|_| "MLX semantic query: compiled plan is busy or poisoned; query only after Compile and before execution".to_string())?;
+    Ok(plan.semantic_state())
 }
 
 /// Run ownership and serialization for one fused subgraph.
@@ -128,14 +164,20 @@ impl SubgraphComputeInfo {
 /// calls, but a fused subgraph's cache and eager arena are mutable, so each call
 /// first enters this gate and only then borrows the plan.
 struct RunGate {
-    owner_thread: Mutex<Option<ThreadId>>,
+    owner_thread: Mutex<RunOwner>,
     serial: Mutex<()>,
+}
+
+enum RunOwner {
+    Unbound,
+    Bound(ThreadId),
+    CompletionFailed,
 }
 
 impl RunGate {
     fn new() -> Self {
         Self {
-            owner_thread: Mutex::new(None),
+            owner_thread: Mutex::new(RunOwner::Unbound),
             serial: Mutex::new(()),
         }
     }
@@ -147,9 +189,10 @@ impl RunGate {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         match *owner {
-            None => *owner = Some(current),
-            Some(thread) if thread == current => {}
-            Some(thread) => {
+            RunOwner::CompletionFailed => return Err("onnxruntime-mlx: this compiled state is quarantined because device completion failed; recreate the InferenceSession before submitting more work".into()),
+            RunOwner::Unbound => *owner = RunOwner::Bound(current),
+            RunOwner::Bound(thread) if thread == current => {}
+            RunOwner::Bound(thread) => {
                 return Err(format!(
                     "onnxruntime-mlx: this InferenceSession first ran on thread {thread:?} but Run() \
                      was called from {current:?}. MLX eval is thread-affine — use one \
@@ -159,6 +202,13 @@ impl RunGate {
         }
         drop(owner);
         Ok(self.acquire_serial())
+    }
+
+    fn invalidate_completion(&self) {
+        *self
+            .owner_thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = RunOwner::CompletionFailed;
     }
 
     fn acquire_serial(&self) -> MutexGuard<'_, ()> {
@@ -196,12 +246,115 @@ unsafe fn compute_impl(
 ) -> *mut ort::OrtStatus {
     unsafe {
         let info = &*(state as *const SubgraphComputeInfo);
-        let api = &*info.ort_api;
+        let api = info.ort_api;
+        // Keep serialization and thread affinity through exception completion,
+        // not merely until the evaluator returns its first error.
         let _run = match info.run_gate.enter() {
             Ok(guard) => guard,
-            Err(message) => return ep_fail_status(api, message),
+            Err(message) => return ep_fail_status(&*api, message),
         };
+        let resources = match crate::resources::OperationResources::from_context(&info.host, kctx) {
+            Ok(resources) => resources,
+            Err(error) => return ep_fail_status(&*api, error),
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resources.with_scope(crate::resources::Class::Step, || {
+                let status = compute_body(state, kctx, &resources);
+                if status.is_null() {
+                    return Ok(());
+                }
+                // Consume the body status before scope finalization can fail.
+                let text = ((*api).GetErrorMessage.unwrap())(status);
+                let message = if text.is_null() {
+                    "MLX Compute returned an error without a diagnostic".into()
+                } else {
+                    std::ffi::CStr::from_ptr(text)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                ((*api).ReleaseStatus.unwrap())(status);
+                Err(message)
+            })
+        }));
+        let error = match outcome {
+            Ok(Ok(())) => return ptr::null_mut(),
+            Ok(Err(error)) => error,
+            Err(payload) => format!(
+                "MLX Compute panicked: {}",
+                crate::panic_payload_message(&payload)
+            ),
+        };
+        match complete_failed_compute(info) {
+            Ok(()) => ep_fail_status(&*api, error),
+            Err(completion) => {
+                info.run_gate.invalidate_completion();
+                let quarantine = resources
+                    .invalidate_input_completion()
+                    .err()
+                    .map(|error| format!("; {error}"))
+                    .unwrap_or_default();
+                ep_fail_status(
+                    &*api,
+                    format!(
+                        "{error}; {completion}; invalidation requested for every registered original input{quarantine}; unregistered storage has no host quarantine guarantee; recreate the provider and do not reuse storage with unproven completion"
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// Failure-only barrier for the streams this EP can submit to. Never hold the
+/// plan lock while waiting, and attempt every stream even after a failed join.
+fn complete_failed_compute(info: &SubgraphComputeInfo) -> Result<(), String> {
+    #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+    if crate::completion_probe::fail_join() {
+        return Err("injected completion join failure after async encode".into());
+    }
+    let mut failures = Vec::new();
+    for (name, stream) in [("run", &info.run_stream), ("decode", &info.decode_stream)] {
+        let stream = stream.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(stream) = stream.as_ref()
+            && unsafe { crate::sys::mlx::mlx_synchronize(stream.as_raw()) } != 0
+        {
+            failures.push(name);
+        }
+    }
+    // CPU import/fallback work and default GPU operations may precede work on
+    // the dedicated decode stream. These defaults belong to this run thread.
+    let cpu = Stream::new_default_cpu();
+    if unsafe { crate::sys::mlx::mlx_synchronize(cpu.as_raw()) } != 0 {
+        failures.push("default CPU");
+    }
+    let mut gpu_available = false;
+    if unsafe { crate::sys::mlx::mlx_metal_is_available(&mut gpu_available) } != 0 {
+        failures.push("Metal availability query");
+    } else if gpu_available {
+        let gpu = Stream::new_default_gpu();
+        if unsafe { crate::sys::mlx::mlx_synchronize(gpu.as_raw()) } != 0 {
+            failures.push("default GPU");
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "MLX could not prove completion on {} streams",
+            failures.join(", ")
+        ))
+    }
+}
+
+unsafe fn compute_body(
+    state: *mut c_void,
+    kctx: *mut ort::OrtKernelContext,
+    resources: &crate::resources::OperationResources,
+) -> *mut ort::OrtStatus {
+    unsafe {
+        let info = &*(state as *const SubgraphComputeInfo);
+        let api = &*info.ort_api;
         let mut plan = info.plan.lock().unwrap_or_else(|error| error.into_inner());
+        plan.input_wraps.prune();
         let seq_len = crate::compiled::detect_seq_len(info.ort_api, kctx, &plan);
         let generation_key =
             crate::compiled::detect_attention_generation_key(info.ort_api, kctx, &plan);
@@ -211,6 +364,10 @@ unsafe fn compute_impl(
         if new_generation {
             reset_stable_cross_caches(&mut plan, generation_key);
         }
+        let mut run_stream = info
+            .run_stream
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut decode_stream = info
             .decode_stream
             .lock()
@@ -218,9 +375,27 @@ unsafe fn compute_impl(
         let stream = if use_dedicated_decode_stream(plan.dedicated_decode_stream, seq_len) {
             decode_stream.get_or_insert_with(Stream::new_gpu).as_raw()
         } else {
-            info.stream
+            run_stream
+                .get_or_insert_with(|| {
+                    if plan.requires_cpu_stream {
+                        Stream::new_default_cpu()
+                    } else {
+                        Stream::new_default_gpu()
+                    }
+                })
+                .as_raw()
         };
 
+        #[cfg(all(feature = "completion-test-probe", nxrt_resources))]
+        {
+            let probe_stream = Stream::retained(stream);
+            let outcome = probe_stream.and_then(|stream| {
+                crate::completion_probe::inject(resources, info.ort_api, kctx, &stream)
+            });
+            if let Err(error) = outcome {
+                return ep_fail_status(api, error);
+            }
+        }
         let tr = crate::trace::tracer();
         tr.note_thread("mlx.ep.compute");
         let _region = tr.subgraph_region(plan.nodes.len());
@@ -235,6 +410,7 @@ unsafe fn compute_impl(
                 info.ort_api,
                 kctx,
                 stream,
+                resources,
             ) {
                 Ok(true) => {
                     tr.record_compute_path(
@@ -257,6 +433,7 @@ unsafe fn compute_impl(
                 info.ort_api,
                 kctx,
                 stream,
+                resources,
             ) {
                 Ok(true) => {
                     let key = seq_len
@@ -282,6 +459,7 @@ unsafe fn compute_impl(
                 info.ort_api,
                 kctx,
                 stream,
+                resources,
             ) {
                 Ok(true) => {
                     let key = if tr.active() {
@@ -310,7 +488,7 @@ unsafe fn compute_impl(
             }
         }
 
-        let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream);
+        let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream, resources);
         match context.execute() {
             Ok(()) => {
                 tr.record_compute_path(
@@ -392,6 +570,145 @@ mod tests {
     use crate::engine::{NodeDesc, OutRef};
     use crate::sys::ort;
 
+    fn semantic_node(op: &str) -> NodeDesc {
+        NodeDesc::new(
+            op.into(),
+            String::new(),
+            18,
+            crate::registry::CompileShapeSafety::Shapeless,
+        )
+    }
+
+    #[test]
+    fn semantic_query_inspects_actual_compiled_callback_owner() {
+        use crate::registry::SemanticState;
+        let pure = Plan::new(vec![semantic_node("Add")]);
+        let info = super::SubgraphComputeInfo::new(
+            std::ptr::null(),
+            crate::resources::HostApis::unscoped_for_test(),
+            pure,
+        );
+        let mut pointer = info.cast::<ort::OrtNodeComputeInfo>();
+        assert_eq!(
+            unsafe { super::semantic_state(pointer) }.unwrap().0,
+            SemanticState::Stateless
+        );
+        {
+            let mut actual = unsafe { &*info }.plan.lock().unwrap();
+            actual.nodes.push(semantic_node("RandomNormalLike"));
+        }
+        let (kind, cause) = unsafe { super::semantic_state(pointer) }.unwrap();
+        assert_eq!(kind, SemanticState::Unknown);
+        assert!(cause.contains("RandomNormalLike"));
+        unsafe { super::release_node_compute_infos(&mut pointer, 1) };
+        let foreign: ort::OrtNodeComputeInfo = unsafe { std::mem::zeroed() };
+        assert!(unsafe { super::semantic_state(&foreign) }.is_err());
+    }
+
+    #[test]
+    fn semantic_declarations_reject_rng_nested_effects_and_unaudited_value_caches() {
+        use crate::registry::SemanticState;
+        for op in [
+            "RandomNormal",
+            "RandomNormalLike",
+            "Bernoulli",
+            "Multinomial",
+            "Dropout",
+            "UnknownCustom",
+        ] {
+            assert_eq!(
+                Plan::new(vec![semantic_node(op)]).semantic_state().0,
+                SemanticState::Unknown,
+                "{op}"
+            );
+        }
+        let mut outer = semantic_node("If");
+        outer.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
+            attr_name: "then_branch".into(),
+            input_names: vec![],
+            output_names: vec![],
+            nodes: vec![semantic_node("Bernoulli")],
+        });
+        let (kind, cause) = Plan::new(vec![outer]).semantic_state();
+        assert_eq!(kind, SemanticState::Unknown);
+        assert!(cause.contains("Bernoulli"));
+        let mut pure_outer = semantic_node("Scan");
+        pure_outer.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
+            attr_name: "body".into(),
+            input_names: vec![],
+            output_names: vec![],
+            nodes: vec![semantic_node("Add")],
+        });
+        assert_eq!(
+            Plan::new(vec![pure_outer]).semantic_state().0,
+            SemanticState::Unknown,
+            "pure children cannot audit the still-unaudited Scan parent"
+        );
+        let mut foreign_domain = semantic_node("Add");
+        foreign_domain.domain = "unknown.custom".into();
+        assert_eq!(
+            Plan::new(vec![foreign_domain]).semantic_state().0,
+            SemanticState::Unknown
+        );
+        let mut cached = Plan::new(vec![semantic_node("Add")]);
+        // The default enabled flag alone does not mean a value cache is active.
+        assert_eq!(cached.semantic_state().0, SemanticState::Stateless);
+        cached.stable_cross_cache_enabled = true;
+        cached.stable_cross_ctx_indices.push(0);
+        assert_eq!(cached.semantic_state().0, SemanticState::Unknown);
+        cached.stable_cross_ctx_indices.clear();
+        cached.general.shared_kv = true;
+        assert_eq!(cached.semantic_state().0, SemanticState::Unknown);
+    }
+
+    #[test]
+    fn semantic_if_and_loop_audit_all_nested_bodies() {
+        use crate::registry::SemanticState;
+        let branch = |name: &str, op: &str| crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
+            attr_name: name.into(),
+            input_names: vec![],
+            output_names: vec!["result".into()],
+            nodes: vec![semantic_node(op)],
+        };
+        let mut conditional = semantic_node("If");
+        conditional.subgraphs = vec![branch("then_branch", "Add"), branch("else_branch", "Neg")];
+        assert_eq!(
+            Plan::new(vec![conditional.clone()]).semantic_state().0,
+            SemanticState::Stateless
+        );
+        // The declaration covers both branches, not only whichever one was taken.
+        conditional.subgraphs[1].nodes = vec![semantic_node("RandomNormalLike")];
+        let (kind, cause) = Plan::new(vec![conditional.clone()]).semantic_state();
+        assert_eq!(kind, SemanticState::Unknown);
+        assert!(cause.contains("RandomNormalLike"));
+        let mut loop_node = semantic_node("Loop");
+        loop_node.subgraphs = vec![crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
+            attr_name: "body".into(),
+            input_names: vec!["iteration".into(), "condition".into(), "state".into()],
+            output_names: vec!["condition".into(), "next_state".into()],
+            nodes: vec![semantic_node("Add")],
+        }];
+        assert_eq!(
+            Plan::new(vec![loop_node.clone()]).semantic_state().0,
+            SemanticState::Stateless
+        );
+        loop_node.subgraphs[0].nodes = vec![conditional];
+        let (kind, cause) = Plan::new(vec![loop_node.clone()]).semantic_state();
+        assert_eq!(kind, SemanticState::Unknown);
+        assert!(cause.contains("RandomNormalLike"));
+        let mut unknown = semantic_node("Add");
+        unknown.domain = "unknown.custom".into();
+        loop_node.subgraphs[0].nodes = vec![unknown];
+        assert_eq!(
+            Plan::new(vec![loop_node]).semantic_state().0,
+            SemanticState::Unknown
+        );
+    }
+
     fn node_with_output(otype: ort::ONNXTensorElementDataType) -> NodeDesc {
         let mut node = NodeDesc::new(
             "Elu".to_string(),
@@ -406,6 +723,18 @@ mod tests {
             otype,
         });
         node
+    }
+
+    #[test]
+    fn completion_failure_permanently_rejects_compiled_state_reentry() {
+        let gate = RunGate::new();
+        let run = gate.enter().unwrap();
+        gate.invalidate_completion();
+        drop(run);
+        let error = gate.enter().unwrap_err();
+        assert!(error.contains("quarantined"));
+        assert!(error.contains("recreate the InferenceSession"));
+        assert!(gate.enter().is_err());
     }
 
     #[test]

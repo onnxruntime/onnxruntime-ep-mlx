@@ -20,13 +20,9 @@ Perfetto/Chrome trace:
 ONNXRUNTIME_EP_MLX_TRACE=/tmp/mlx.json ... python workload.py
 ```
 
-Fine per-op tracing forces eval after individual nodes and breaks normal fusion.
-Use it only for attribution, never final latency:
-
-```bash
-ONNXRUNTIME_EP_MLX_TRACE=/tmp/fine.json \
-ONNXRUNTIME_EP_MLX_TRACE_FINE=1 ... python workload.py
-```
+Use Xcode GPU capture for kernel-level attribution. The former
+`ONNXRUNTIME_EP_MLX_TRACE_FINE` control is no longer implemented; JSON tracing
+does not force per-node evaluation.
 
 Capture one eager or compiled eval:
 

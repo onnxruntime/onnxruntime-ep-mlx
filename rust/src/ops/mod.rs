@@ -6,6 +6,7 @@ pub mod broadcast_adjoint;
 pub mod conv;
 pub mod elementary_contrib;
 pub mod elementwise;
+pub(crate) mod float8;
 mod host_scan;
 pub mod image;
 mod kv_cache;
@@ -16,6 +17,7 @@ pub mod nonzero;
 pub mod norm;
 pub mod onnx_ml_linear;
 pub mod onnx_ml_preprocess;
+pub(crate) mod packed;
 mod paged_attention;
 pub mod paged_ssm;
 pub(crate) mod qdq;
@@ -35,3 +37,6 @@ pub mod ssm;
 pub mod stragglers;
 pub mod unique;
 pub mod vision;
+
+#[cfg(test)]
+mod test_helpers;

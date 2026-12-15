@@ -212,9 +212,7 @@ impl<'a> Capture<'a> {
         }
         let input_slots = unsafe { self.node_values(node, true)? };
         let output_slots = unsafe { self.node_values(node, false)? };
-        // `Graph` requires a dense output vector. Keep only present values in
-        // that projection, while `output_slots` retains ORT's positional holes.
-        let outputs: Vec<ValueId> = output_slots.iter().flatten().copied().collect();
+        // Preserve omitted ONNX slots in the shared IR as well as the sidecar.
 
         let ort_node_id = unsafe { self.node_id(node)? };
         let name = unsafe { self.node_string(node, self.api.Node_GetName.unwrap(), "node name")? };
@@ -235,7 +233,12 @@ impl<'a> Capture<'a> {
             )?
         };
         let domain = normalize_domain(&domain).to_string();
-        let ir_node = Node::new(NodeId(0), op_type.clone(), input_slots.clone(), outputs);
+        let ir_node = Node::new_with_output_slots(
+            NodeId(0),
+            op_type.clone(),
+            input_slots.clone(),
+            output_slots.clone(),
+        );
         let node_id = self.snapshot.ir.insert_node(ir_node);
         {
             let ir_node = self.snapshot.ir.node_mut(node_id);
@@ -291,7 +294,7 @@ impl<'a> Capture<'a> {
                 self.snapshot
                     .ir
                     .subgraphs
-                    .insert((node_id, attr_name.clone()), child.ir.clone());
+                    .insert((node_id, attr_name.clone().into()), child.ir.clone());
                 self.snapshot
                     .subgraphs
                     .insert((node_id, attr_name), Box::new(child));
@@ -834,7 +837,7 @@ mod tests {
         snapshot
             .ir
             .subgraphs
-            .insert((parent, "then_branch".to_string()), child.ir.clone());
+            .insert((parent, "then_branch".into()), child.ir.clone());
         snapshot
             .subgraphs
             .insert((parent, "then_branch".to_string()), Box::new(child));
@@ -853,9 +856,10 @@ mod tests {
         let node = snapshot.node_by_ort_id[&42];
         let output = snapshot.value_by_name["output"];
         snapshot.nodes.get_mut(&node).unwrap().output_slots = vec![None, Some(output)];
+        snapshot.ir.node_mut(node).outputs = vec![None, Some(output)];
 
         assert_eq!(snapshot.nodes[&node].output_slots, vec![None, Some(output)]);
-        assert_eq!(snapshot.ir.node(node).outputs, vec![output]);
+        assert_eq!(snapshot.ir.node(node).outputs, vec![None, Some(output)]);
         snapshot.ir.validate().unwrap();
     }
 }

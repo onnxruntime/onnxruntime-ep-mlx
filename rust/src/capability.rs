@@ -12,7 +12,8 @@ use crate::engine::is_separate_qkv_attention_op;
 use crate::factory::ORT_API_VERSION;
 use crate::ort_graph::{NodeMetadata, OrtGraphSnapshot};
 use crate::partition::{
-    build_contiguous_clusters, build_convex_clusters_with_regions, infer_layer_boundary_values,
+    AtomicRegion, broken_atomic_region_nodes, build_contiguous_clusters,
+    build_convex_clusters_with_regions, infer_layer_boundary_values,
     split_annotated_layer_clusters,
 };
 use crate::registry::{ClaimResult, CompilePartitionClass, NodeView, claimable};
@@ -138,7 +139,7 @@ pub(crate) unsafe fn get_capability(
             metadata.domain == "com.microsoft" && metadata.op_type == "MatMulNBits"
         });
 
-        let supported: Vec<bool> = node_order
+        let mut supported: Vec<bool> = node_order
             .iter()
             .map(|&node_id| {
                 if in_cf_body {
@@ -167,8 +168,8 @@ pub(crate) unsafe fn get_capability(
             .filter(|node| is_decoder_attention_anchor(&snapshot.nodes[node]))
             .collect::<Vec<_>>();
         let decoder_graph = !attention_anchors.is_empty();
-        let packed_qdq_nodes = if decoder_graph {
-            packed_qdq_eager_nodes(
+        let qdq_nodes = if decoder_graph {
+            qdq_eager_nodes(
                 &snapshot,
                 &node_order,
                 &supported,
@@ -182,9 +183,37 @@ pub(crate) unsafe fn get_capability(
             .iter()
             .map(|&node| NodeView::new(ort_api, raw_nodes_by_id[&node]))
             .collect::<Vec<_>>();
+        let mut protected_regions = Vec::new();
+        for region in crate::ops::packed::protected_grouped_regions(&lookup_views) {
+            let mut internal_values = Vec::new();
+            for name in region.internal_names {
+                let Some(&value) = snapshot.value_by_name.get(&name) else {
+                    return ep_fail_status(
+                        api,
+                        format!(
+                            "packed source region intermediate {name:?} is missing from the owned graph snapshot; preserve complete source metadata before partitioning"
+                        ),
+                    );
+                };
+                internal_values.push(value);
+            }
+            protected_regions.push(AtomicRegion {
+                nodes: region
+                    .nodes
+                    .into_iter()
+                    .map(|index| node_order[index])
+                    .collect(),
+                internal_values,
+                certifiable: region.certifiable,
+            });
+        }
         let lookup_regions: Vec<Vec<_>> =
             crate::ops::lut4::partition_regions(&lookup_views, &supported)
                 .into_iter()
+                .chain(crate::ops::packed::partition_regions(
+                    &lookup_views,
+                    &supported,
+                ))
                 .map(|members| members.into_iter().map(|i| node_order[i]).collect())
                 .collect();
         let lookup_nodes: HashSet<_> = lookup_regions.iter().flatten().copied().collect();
@@ -208,7 +237,7 @@ pub(crate) unsafe fn get_capability(
                     && view.op_type() == "Range"
                     && view.subgraphs().is_empty();
                 if lookup_nodes.contains(&node)
-                    || packed_qdq_nodes.contains(&node)
+                    || qdq_nodes.contains(&node)
                     || crate::registry::requires_random_eager_boundary(&view)
                     || crate::registry::requires_unique_eager_boundary(&view)
                     || (live_range_boundary && !native_live_range)
@@ -302,7 +331,11 @@ pub(crate) unsafe fn get_capability(
             }
         }
 
-        let clusters = if mixed_vision_quant_graph {
+        // EP support regions are not compiled-capture regions. Connected,
+        // convex same-device nodes may execute together even when a primitive
+        // requires eager execution. PlanBuilder keeps actual capture safety;
+        // it conservatively disables capture for a mixed eager plan.
+        let mut clusters = if mixed_vision_quant_graph {
             build_contiguous_clusters(&node_order, &supported, &float64, &compile_class)
         } else {
             build_convex_clusters_with_regions(
@@ -314,6 +347,51 @@ pub(crate) unsafe fn get_capability(
                 &lookup_regions,
             )
         };
+        let is_padded_gqa = |node| {
+            let metadata = &snapshot.nodes[&node];
+            metadata.domain == "com.microsoft"
+                && metadata.op_type == "GroupQueryAttention"
+                && NodeView::new(ort_api, raw_nodes_by_id[&node])
+                    .input_info(5)
+                    .is_some_and(|input| input.shape.len() > 1)
+        };
+        let padded_gqa = node_order
+            .iter()
+            .zip(&supported)
+            .filter(|&(&node, &supported)| supported && is_padded_gqa(node))
+            .count();
+        // Padded GQA may itself compile; any other eager colour keeps the normal partitioning.
+        let only_gqa_eager = node_order
+            .iter()
+            .zip(&compile_class)
+            .all(|(&node, &class)| class != CompilePartitionClass::Eager || is_padded_gqa(node));
+        if padded_gqa >= 8
+            && only_gqa_eager
+            && supported.iter().all(|&ok| ok)
+            && !float64.iter().any(|&wide| wide)
+            && !mixed_vision_quant_graph
+            && !packed_ssm_decoder
+            && !native_q8_attention_graph
+            && clusters.len() >= 64
+        {
+            let eager_classes = vec![CompilePartitionClass::Eager; node_order.len()];
+            let eager_clusters = build_convex_clusters_with_regions(
+                &snapshot.ir,
+                &node_order,
+                &supported,
+                &float64,
+                &eager_classes,
+                &[],
+            );
+            if eager_clusters.len().saturating_mul(4) <= clusters.len() {
+                log::debug!(
+                    "regrouping fragmented singleton-padded GQA decoder: {} to {} eager regions",
+                    clusters.len(),
+                    eager_clusters.len()
+                );
+                clusters = eager_clusters;
+            }
+        }
         let layer_boundary_outputs = if in_cf_body {
             HashSet::new()
         } else {
@@ -344,7 +422,7 @@ pub(crate) unsafe fn get_capability(
                 .as_deref(),
             layer_boundary_outputs.len(),
         );
-        let clusters = match layer_partition_span {
+        clusters = match layer_partition_span {
             Some(span) => split_annotated_layer_clusters(
                 &snapshot.ir,
                 clusters,
@@ -353,6 +431,60 @@ pub(crate) unsafe fn get_capability(
             ),
             None => clusters,
         };
+
+        // Region preservation is a final execution invariant, not a best-effort
+        // clustering hint. Layer cuts, convexity fallback or declined consumers
+        // must never leave an expanded expert bank at a device boundary.
+        let positions: HashMap<_, _> = node_order
+            .iter()
+            .enumerate()
+            .map(|(i, &node)| (node, i))
+            .collect();
+        let mut guarded_declines = HashSet::new();
+        loop {
+            let broken = broken_atomic_region_nodes(
+                &snapshot.ir,
+                &clusters,
+                &protected_regions,
+                crate::ops::packed::fusion_enabled(),
+            );
+            let newly_declined: Vec<_> = broken
+                .into_iter()
+                .filter(|node| supported[positions[node]])
+                .collect();
+            if newly_declined.is_empty() {
+                break;
+            }
+            for node in newly_declined {
+                supported[positions[&node]] = false;
+                guarded_declines.insert(node);
+            }
+            clusters = if mixed_vision_quant_graph {
+                build_contiguous_clusters(&node_order, &supported, &float64, &compile_class)
+            } else {
+                build_convex_clusters_with_regions(
+                    &snapshot.ir,
+                    &node_order,
+                    &supported,
+                    &float64,
+                    &compile_class,
+                    &lookup_regions,
+                )
+            };
+            if let Some(span) = layer_partition_span {
+                clusters = split_annotated_layer_clusters(
+                    &snapshot.ir,
+                    clusters,
+                    &layer_boundary_outputs,
+                    span,
+                );
+            }
+        }
+        if !guarded_declines.is_empty() {
+            rejected.push(("packed source region".into(), guarded_declines.len(),
+                "packed GroupedMatMul lost its complete encoded region or fusion is disabled; the complete region remains on the fallback provider, without a decoded device boundary".into(),
+                guarded_declines.iter().take(16).map(|node| snapshot.nodes[node].name.clone()).collect()));
+        }
 
         let add_fuse = ep_api.EpGraphSupportInfo_AddNodesToFuse.unwrap();
         let mut claimed = 0usize;
@@ -378,13 +510,15 @@ pub(crate) unsafe fn get_capability(
     }
 }
 
-fn packed_qdq_eager_nodes(
+fn qdq_eager_nodes(
     snapshot: &OrtGraphSnapshot,
     order: &[onnx_runtime_ir::NodeId],
     supported: &[bool],
     api: *const ort::OrtApi,
     raw_nodes: &HashMap<onnx_runtime_ir::NodeId, *const ort::OrtNode>,
 ) -> HashSet<onnx_runtime_ir::NodeId> {
+    let fusion_disabled = std::env::var_os("ONNXRUNTIME_EP_MLX_NO_QDQ_FUSION")
+        .is_some_and(|v| v != "0" && !v.is_empty());
     let supported: HashSet<_> = order
         .iter()
         .copied()
@@ -407,9 +541,9 @@ fn packed_qdq_eager_nodes(
             continue;
         }
         let view = NodeView::new(api, raw_nodes[&product]);
-        if !crate::ops::qdq::partition_product_candidate(&view) {
+        let Some(batched) = crate::ops::qdq::partition_product_candidate(&view) else {
             continue;
-        }
+        };
         let inputs = &snapshot.nodes[&product].input_slots;
         let producer = |slot: usize| {
             inputs
@@ -418,16 +552,65 @@ fn packed_qdq_eager_nodes(
                 .flatten()
                 .and_then(|value| producers.get(&value).copied())
         };
-        let Some(weight) = producer(1).filter(|node| supported.contains(node)) else {
+        let Some(mut weight) = producer(1).filter(|node| supported.contains(node)) else {
             continue;
         };
-        let Some(weight_packed) =
-            crate::ops::qdq::partition_dq_candidate(&NodeView::new(api, raw_nodes[&weight]), true)
+        let mut weight_views = Vec::new();
+        let mut weight_cast = None;
+        loop {
+            let metadata = &snapshot.nodes[&weight];
+            if !metadata.domain.is_empty()
+                || !matches!(metadata.op_type.as_str(), "Cast" | "Transpose")
+            {
+                break;
+            }
+            let view = NodeView::new(api, raw_nodes[&weight]);
+            if metadata.op_type == "Cast" {
+                let cast = crate::ops::qdq::partition_weight_cast(&view);
+                if weight_cast.is_some() || cast.is_none() {
+                    break;
+                }
+                weight_cast = cast;
+            } else {
+                let (present, perm) = view.ints_attr("perm");
+                if view
+                    .input_info(0)
+                    .is_none_or(|input| input.shape.len() != 2)
+                    || present && perm != [1, 0]
+                {
+                    break;
+                }
+            }
+            weight_views.push(weight);
+            let Some(parent) = metadata
+                .input_slots
+                .first()
+                .copied()
+                .flatten()
+                .and_then(|value| producers.get(&value).copied())
+                .filter(|node| supported.contains(node))
+            else {
+                break;
+            };
+            weight = parent;
+        }
+        let weight_view = NodeView::new(api, raw_nodes[&weight]);
+        let Some(packed_weight) = crate::ops::qdq::partition_dq_candidate(&weight_view, true)
         else {
             continue;
         };
+        let float8_weight = crate::ops::qdq::partition_float8(&weight_view);
+        if batched && !float8_weight
+            || !crate::ops::qdq::weight_product_supported(
+                float8_weight,
+                weight_cast,
+                view.output_info(0).expect("typed product output").dtype,
+            )
+        {
+            continue;
+        }
         let mut activation = None;
-        let mut activation_packed = false;
+        let mut packed_activation = false;
         if let Some(input) = producer(0) {
             let metadata = &snapshot.nodes[&input];
             if metadata.domain.is_empty() && metadata.op_type == "DequantizeLinear" {
@@ -441,13 +624,16 @@ fn packed_qdq_eager_nodes(
                     continue;
                 };
                 activation = Some(input);
-                activation_packed = packed;
+                packed_activation = packed;
             }
         }
-        if weight_packed || activation_packed {
-            result.extend([product, weight]);
-            result.extend(activation);
+        // Packed transport requires an eager region even when compute fusion is disabled.
+        if fusion_disabled && !packed_weight && !packed_activation {
+            continue;
         }
+        result.extend([product, weight]);
+        result.extend(weight_views);
+        result.extend(activation);
     }
     result
 }

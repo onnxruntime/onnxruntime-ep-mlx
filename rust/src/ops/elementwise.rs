@@ -82,7 +82,6 @@ fn cast_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let r = if !ctx.is_capturing()
         && float_storage(ctx.dtype_of(x))
         && float_storage(target)
-        && std::env::var("ONNXRUNTIME_EP_MLX_PACK_FROZEN_VIEWS").as_deref() != Ok("0")
         && ctx.size_of(x) >= 16384
         && let Some(origin) = ctx.frozen_key(&n.inputs[0])
     {
@@ -134,8 +133,8 @@ fn fold_variadic(
     ) -> i32,
 ) -> Result<mlx::mlx_array, MlxError> {
     let mut acc = ctx.resolve(&n.inputs[0])?;
-    for i in 1..n.inputs.len() {
-        let next = ctx.resolve(&n.inputs[i])?;
+    for input in &n.inputs[1..] {
+        let next = ctx.resolve(input)?;
         acc = ctx.binary(op, acc, next)?;
     }
     Ok(acc)
@@ -969,6 +968,7 @@ fn shapeless(
     claim: crate::registry::ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type,
         min_opset: K_ANY_OPSET,
@@ -986,6 +986,7 @@ fn shapeless_since(
     claim: crate::registry::ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type,
         min_opset,
@@ -1005,6 +1006,7 @@ fn shape_keyed_since(
 ) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type,
             min_opset,
@@ -1018,6 +1020,7 @@ fn shape_keyed_since(
 
 pub fn register(registry: &mut OpRegistry) {
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type: "Add",
         min_opset: K_ANY_OPSET,
@@ -1026,6 +1029,7 @@ pub fn register(registry: &mut OpRegistry) {
         claim: add_claim,
     });
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type: "Mul",
         min_opset: K_ANY_OPSET,
@@ -1034,6 +1038,7 @@ pub fn register(registry: &mut OpRegistry) {
         claim: mul_claim,
     });
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type: "Sub",
         min_opset: K_ANY_OPSET,
@@ -1042,6 +1047,7 @@ pub fn register(registry: &mut OpRegistry) {
         claim: sub_claim,
     });
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type: "Sigmoid",
         min_opset: K_ANY_OPSET,
@@ -1051,6 +1057,7 @@ pub fn register(registry: &mut OpRegistry) {
     });
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "Softmax",
             min_opset: K_ANY_OPSET,
@@ -1061,6 +1068,7 @@ pub fn register(registry: &mut OpRegistry) {
         softmax_compile_shape_safety,
     );
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "",
         op_type: "Cast",
         min_opset: K_ANY_OPSET,
@@ -1080,6 +1088,7 @@ pub fn register(registry: &mut OpRegistry) {
     shapeless_since(registry, "LogSoftmax", 1, log_softmax_op, log_softmax_claim);
     // Sigmoid is also claimed in the com.microsoft domain (fused activation).
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Stateless,
         domain: "com.microsoft",
         op_type: "Sigmoid",
         min_opset: K_ANY_OPSET,
@@ -1150,6 +1159,7 @@ pub fn register(registry: &mut OpRegistry) {
     // Misc elementwise.
     registry.register_eager(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "Mod",
             min_opset: 10,

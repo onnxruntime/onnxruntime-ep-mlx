@@ -88,6 +88,7 @@ fn translate(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxErr
 pub fn register(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "pkg.onnax",
             op_type: "SumToShape",
             min_opset: 1,

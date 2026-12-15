@@ -14,7 +14,8 @@
 //! Standard norms honor stash precision and broadcast affine parameters. Their ordinary last-axis
 //! vector-affine forms retain the fused kernels; float64 tensors/statistics use an isolated CPU stream.
 
-use crate::engine::{MlxError, NodeDesc, Src, TranslationContext};
+use super::reduction::normalize_axes;
+use crate::engine::{MlxError, NodeDesc, Src, TranslationContext, dim_i32, mlx_dtype_from_onnx};
 use crate::registry::{
     ClaimResult, CompileShapeSafety, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry,
     is_mlx_cpu_float, is_mlx_float,
@@ -347,7 +348,7 @@ fn skip_rms_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), Ml
     skip_norm_op(ctx, n, false)
 }
 
-fn skip_shapes_compatible(input: &[i64], skip: &[i64]) -> bool {
+pub(crate) fn skip_shapes_compatible(input: &[i64], skip: &[i64]) -> bool {
     matches!(input.len(), 2 | 3)
         && (2..=input.len()).contains(&skip.len())
         && input[input.len() - skip.len()..]
@@ -1083,12 +1084,12 @@ fn skip_norm_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
     if !statistics
         && node
             .input_info(0)
-            .is_some_and(|x| x.shape.iter().all(|&d| d > 0))
+            .is_some_and(|x| x.shape.last().is_some_and(|&d| d > 0) && !x.shape.contains(&0))
     {
         CompileShapeSafety::Shapeless
     } else {
         CompileShapeSafety::ShapeKeyedOnly {
-            reason: "conservatively shape-keyed: saved statistics and empty versus fused skip normalization depend on concrete extents",
+            reason: "conservatively shape-keyed: saved statistics, a dynamic hidden size, and empty versus fused skip normalization depend on concrete extents",
         }
     }
 }
@@ -1411,6 +1412,7 @@ fn shape_keyed(
 ) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain,
             op_type,
             min_opset,
@@ -1422,9 +1424,144 @@ fn shape_keyed(
     );
 }
 
+fn mean_axes(
+    ctx: &mut TranslationContext,
+    a: mlx::mlx_array,
+    axes: &[i32],
+) -> Result<mlx::mlx_array, MlxError> {
+    ctx.emit(|res, s| unsafe { mlx::mlx_mean_axes(res, a, axes.as_ptr(), axes.len(), true, s) })
+}
+
+fn mean_variance_axes(raw: Option<&[i64]>, rank: usize) -> Result<Vec<i32>, MlxError> {
+    let rank = i32::try_from(rank).map_err(|_| "MVN rank exceeds native axis range".to_string())?;
+    let raw = raw.unwrap_or(&[0, 2, 3]);
+    if raw.is_empty() {
+        Ok((0..rank).collect())
+    } else {
+        normalize_axes(raw, rank)
+    }
+}
+
+fn mean_variance_normalization_op(
+    ctx: &mut TranslationContext,
+    n: &NodeDesc,
+) -> Result<(), MlxError> {
+    let shape = ctx.tensor_shape(&n.inputs[0])?;
+    let axes = mean_variance_axes(n.int_arrays.get("axes").map(Vec::as_slice), shape.len())?;
+    let dtype = mlx_dtype_from_onnx(n.outputs[0].otype);
+    if shape.contains(&0) {
+        let shape = shape
+            .into_iter()
+            .map(dim_i32)
+            .collect::<Result<Vec<_>, _>>()?;
+        let output = ctx.zeros(&shape, dtype)?;
+        ctx.bind(&n.outputs[0], output);
+        return Ok(());
+    }
+    let x = ctx.resolve(&n.inputs[0])?;
+    let working_dtype = if dtype == mlx::mlx_dtype__MLX_FLOAT64 {
+        dtype
+    } else {
+        mlx::mlx_dtype__MLX_FLOAT32
+    };
+    let x = ctx.astype(x, working_dtype)?;
+    let mean = mean_axes(ctx, x, &axes)?;
+    let centered = ctx.sub(x, mean)?;
+    let variance = if n.since_version >= 29 {
+        let squared = ctx.mul(centered, centered)?;
+        mean_axes(ctx, squared, &axes)?
+    } else {
+        let squared = ctx.mul(x, x)?;
+        let mean_sq = mean_axes(ctx, squared, &axes)?;
+        let mean_squared = ctx.mul(mean, mean)?;
+        ctx.sub(mean_sq, mean_squared)?
+    };
+    let std = ctx.emit(|res, s| unsafe { mlx::mlx_sqrt(res, variance, s) })?;
+    let scalar = ctx.scalar_f32(if n.since_version >= 29 {
+        n.floats.get("epsilon").copied().unwrap_or(1e-9)
+    } else {
+        1e-9
+    });
+    let epsilon = ctx.astype(scalar, working_dtype)?;
+    let denom = ctx.add(std, epsilon)?;
+    let out = ctx.binary(mlx::mlx_divide, centered, denom)?;
+    let out = ctx.astype(out, dtype)?;
+    ctx.bind(&n.outputs[0], out);
+    Ok(())
+}
+
+fn mean_variance_normalization_claim(node: &NodeView) -> ClaimResult {
+    require!(
+        node.num_inputs() == 1 && node.num_outputs() == 1,
+        "expects 1 input and 1 output, got {}in/{}out",
+        node.num_inputs(),
+        node.num_outputs()
+    );
+    let (x, y) = match (node.input_info(0), node.output_info(0)) {
+        (Some(x), Some(y)) => (x, y),
+        _ => deny!("missing tensor type/shape info on input or output"),
+    };
+    require!(
+        is_mlx_cpu_float(x.dtype) && y.dtype == x.dtype,
+        "input/output must share one float dtype, got {} -> {}",
+        crate::registry::ort_dtype_name(x.dtype),
+        crate::registry::ort_dtype_name(y.dtype)
+    );
+    require!(
+        node.since_version() >= 13
+            || x.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+        "bfloat16 requires MeanVarianceNormalization opset 13"
+    );
+    require!(
+        x.shape.iter().all(|&dim| dim <= i32::MAX as i64),
+        "input dimensions exceed native int32 geometry"
+    );
+    let (has_axes, axes) = node.ints_attr("axes");
+    if node.input_rank_known(0) == Some(true) {
+        mean_variance_axes(has_axes.then_some(axes.as_slice()), x.shape.len())?;
+        require!(
+            y.shape.is_empty()
+                || (x.shape.len() == y.shape.len()
+                    && x.shape
+                        .iter()
+                        .zip(&y.shape)
+                        .all(|(&a, &b)| a < 0 || b < 0 || a == b)),
+            "output must have the input shape"
+        );
+    }
+    Ok(())
+}
+
+fn mean_variance_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
+    if node.input_rank_known(0) == Some(true)
+        && node
+            .input_info(0)
+            .is_some_and(|info| info.shape.iter().all(|&dim| dim > 0))
+    {
+        CompileShapeSafety::Shapeless
+    } else {
+        CompileShapeSafety::ShapeKeyedOnly {
+            reason: "MeanVarianceNormalization validates live rank/axes and handles empty geometry",
+        }
+    }
+}
+
 pub fn register_norm(registry: &mut OpRegistry) {
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
+            domain: "",
+            op_type: "MeanVarianceNormalization",
+            min_opset: 9,
+            max_opset: K_ANY_OPSET,
+            handler: mean_variance_normalization_op,
+            claim: mean_variance_normalization_claim,
+        },
+        mean_variance_compile_shape_safety,
+    );
+    registry.register_shape_classified(
+        OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "InstanceNormalization",
             min_opset: 1,
@@ -1437,6 +1574,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     // RMSNormalization entered ai.onnx at opset 23.
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "RMSNormalization",
             min_opset: 23,
@@ -1449,6 +1587,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     // LayerNormalization entered ai.onnx at opset 17.
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "LayerNormalization",
             min_opset: 17,
@@ -1469,6 +1608,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "LpNormalization",
             min_opset: 1,
@@ -1480,6 +1620,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "BatchNormalization",
             min_opset: 1,
@@ -1502,6 +1643,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     for domain in ["", "com.microsoft"] {
         registry.register_shape_classified(
             OpRegistration {
+                semantic_state: crate::registry::SemanticState::Stateless,
                 domain,
                 op_type: "SimplifiedLayerNormalization",
                 min_opset: 1,
@@ -1514,6 +1656,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     }
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "com.microsoft",
             op_type: "SkipLayerNormalization",
             min_opset: 1,
@@ -1525,6 +1668,7 @@ pub fn register_norm(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "com.microsoft",
             op_type: "SkipSimplifiedLayerNormalization",
             min_opset: 1,
@@ -1534,4 +1678,47 @@ pub fn register_norm(registry: &mut OpRegistry) {
         },
         skip_norm_compile_shape_safety,
     );
+}
+
+#[cfg(test)]
+mod schema_contract_tests {
+    use super::*;
+    use crate::ops::test_helpers::*;
+
+    #[test]
+    fn mean_variance_normalization29_centered_variance() {
+        for cpu in [false, true] {
+            let stream = if cpu {
+                Stream::new_default_cpu()
+            } else {
+                Stream::new_default_gpu()
+            };
+            let mut plan = Plan::new(vec![]);
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            bind_float(&mut ctx, "x", &[2], &[10000., 10002.]);
+            let mut mvn = node("MeanVarianceNormalization", &["x"], 29);
+            mvn.int_arrays.insert("axes".into(), vec![0]);
+            mvn.floats.insert("epsilon".into(), 0.5);
+            crate::registry::translate(&mut ctx, &mvn).unwrap();
+            assert_output(&mut ctx, "y", &[2], &[-2. / 3., 2. / 3.]);
+        }
+    }
+
+    #[test]
+    fn mean_variance_axes_follow_reduce_mean_contracts() {
+        assert_eq!(mean_variance_axes(None, 4).unwrap(), [0, 2, 3]);
+        assert_eq!(mean_variance_axes(Some(&[]), 3).unwrap(), [0, 1, 2]);
+        assert!(mean_variance_axes(Some(&[]), 0).unwrap().is_empty());
+        assert_eq!(mean_variance_axes(Some(&[-1, 0]), 3).unwrap(), [2, 0]);
+        assert!(mean_variance_axes(None, 3).is_err());
+        assert!(mean_variance_axes(Some(&[0, -3]), 3).is_err());
+        assert!(mean_variance_axes(Some(&[i64::MIN]), 3).is_err());
+        assert!(mean_variance_axes(Some(&[i64::MAX]), 3).is_err());
+    }
 }

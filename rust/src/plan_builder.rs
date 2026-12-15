@@ -2,15 +2,19 @@
 //!
 //! The snapshot is the authority for graph structure.  The short-lived sidecars below only retain
 //! ABI handles while `Compile` is executing, so they can read node attributes, classify concrete
-//! forms, and copy initializer bytes.  Nothing borrowed from ORT reaches `Plan`.
+//! forms, and copy required initializer bytes. Nothing borrowed from ORT reaches `Plan`;
+//! root constants on real runtime input slots retain only metadata or owned small literals.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
 
 use onnx_runtime_ir::{NodeId, ValueId};
 
 use crate::engine::{ConstTensor, InitData, NodeDesc, OutRef, Plan, Src, SubgraphDesc, TensorRef};
+use crate::host_bytes::HostBytes;
 use crate::ort_graph::{DimensionMetadata, OrtGraphSnapshot};
 use crate::registry::NodeView;
 use crate::sys::ort;
@@ -29,11 +33,17 @@ pub(crate) unsafe fn build_plan(
     api: &ort::OrtApi,
     graph: *const ort::OrtGraph,
     fused_node: *const ort::OrtNode,
+    immutable_sources: bool,
 ) -> Result<Plan, String> {
     let snapshot = unsafe { OrtGraphSnapshot::from_ort(api, graph)? };
-    let sidecars = unsafe { GraphSidecars::capture(api, graph, &snapshot)? };
     let ctx_inputs = unsafe { fused_boundary_indices(api, fused_node, true, &snapshot)? };
     let ctx_outputs = unsafe { fused_boundary_indices(api, fused_node, false, &snapshot)? };
+    let context_initializers = if immutable_sources {
+        ctx_inputs.clone()
+    } else {
+        HashMap::new()
+    };
+    let sidecars = unsafe { GraphSidecars::capture(api, graph, &snapshot, &context_initializers)? };
     let ctx_input_names = boundary_names(&ctx_inputs, &snapshot);
     let no_enclosing_initializers = HashMap::new();
     let nodes = build_graph(
@@ -46,6 +56,7 @@ pub(crate) unsafe fn build_plan(
         &HashSet::new(),
         &no_enclosing_initializers,
         true,
+        immutable_sources,
     )?;
 
     let has_control_flow = any_control_flow(&nodes);
@@ -73,6 +84,16 @@ pub(crate) unsafe fn build_plan(
         plan.compiled.enabled = false;
         plan.prefill.enabled = false;
         plan.general.enabled = false;
+    }
+    // Initial internal capture does not reinterpret whole-plan attention/KV
+    // policies. Keep their established decode/prefill/eager routes unchanged.
+    if !plan.requires_cpu_stream
+        && !plan.native_attention_decode
+        && !plan.dedicated_decode_stream
+        && !plan.narrow_shared_kv
+        && plan.stable_cross_ctx_indices.is_empty()
+    {
+        plan.regional = crate::regional::Schedule::build(&plan.nodes);
     }
     Ok(plan)
 }
@@ -128,6 +149,7 @@ impl GraphSidecars {
         api: &ort::OrtApi,
         graph: *const ort::OrtGraph,
         snapshot: &OrtGraphSnapshot,
+        context_initializers: &HashMap<ValueId, usize>,
     ) -> Result<Self, String> {
         let mut count = 0;
         check(
@@ -186,17 +208,23 @@ impl GraphSidecars {
                         .get(&(id, name.clone()))
                         .ok_or_else(|| format!("snapshot is missing subgraph {name:?}"))?;
                     subgraphs.insert((id, name), unsafe {
-                        Self::capture(api, raw_graph, child_snapshot)?
+                        Self::capture(api, raw_graph, child_snapshot, &HashMap::new())?
                     });
                 }
             }
         }
-        let raw_initializers = unsafe { collect_initializer_bytes(api, graph, snapshot)? };
+        let raw_initializers =
+            unsafe { collect_initializer_bytes(api, graph, snapshot, context_initializers)? };
         let mut initializers = HashMap::new();
         for &value in snapshot.initializers.keys() {
             let name = &snapshot.values[&value].name;
-            if let Some(&data) = raw_initializers.get(name) {
-                initializers.insert(value, snapshot_initializer_data(snapshot, value, data)?);
+            if let Some((data, owned)) = raw_initializers.get(name) {
+                let mut init = snapshot_initializer_data(snapshot, value, *data)?;
+                init.owned = owned.clone();
+                if context_initializers.contains_key(&value) && compile_literal(&init) {
+                    init = unsafe { own_init_data(&init)? };
+                }
+                initializers.insert(value, init);
             }
         }
         Ok(Self {
@@ -268,19 +296,63 @@ fn boundary_names(
         .collect()
 }
 
+// Existing compile-time literal matchers inspect FLOAT/INT64 scalars and
+// short axis/shape lists, at most 16 elements (LUT4/packed). SelectiveScan's
+// axis match succeeds only for one element; GatedDelta uses at most four.
+// Larger host integer expressions are resolved live by compiled host decisions.
+fn compile_literal(metadata: &InitData) -> bool {
+    metadata.count <= 16
+        && matches!(
+            metadata.dtype,
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        )
+}
+
+fn context_initializer_metadata(data: &InitData) -> InitData {
+    if data.owned.is_some() {
+        data.clone()
+    } else {
+        InitData {
+            data: ptr::null(),
+            owned: None,
+            ..data.clone()
+        }
+    }
+}
+
+/// A lexical initializer's actual backing source, never inferred from its address.
+#[derive(Clone)]
+enum InitializerBinding {
+    Owned(InitData),
+    Context { index: usize, metadata: InitData },
+}
+impl InitializerBinding {
+    fn tensor(&self, name: String) -> TensorRef {
+        match self {
+            Self::Owned(data) => tensor_ref(name, Src::Initializer, 0, Some(data.clone())),
+            Self::Context { index, metadata } => {
+                let mut tensor = tensor_ref(name, Src::CtxInput, *index, Some(metadata.clone()));
+                tensor.constant = true;
+                tensor
+            }
+        }
+    }
+}
+
 fn initializer_scope(
     snapshot: &OrtGraphSnapshot,
     sidecars: &GraphSidecars,
-    enclosing: &HashMap<String, InitData>,
-) -> Result<HashMap<String, InitData>, String> {
-    let mut inits = enclosing
-        .iter()
-        .map(|(name, data)| unsafe { own_init_data(data).map(|data| (name.clone(), data)) })
-        .collect::<Result<HashMap<_, _>, _>>()?;
+    enclosing: &HashMap<String, InitializerBinding>,
+) -> Result<HashMap<String, InitializerBinding>, String> {
+    // Cloning bindings retains owned literals or exact root context slots. It
+    // never turns a root context binding into a body-owned payload copy.
+    let mut inits = enclosing.clone();
     for (&value, data) in &sidecars.initializers {
-        inits.insert(snapshot.values[&value].name.clone(), unsafe {
-            own_init_data(data)?
-        });
+        inits.insert(
+            snapshot.values[&value].name.clone(),
+            InitializerBinding::Owned(unsafe { own_init_data(data)? }),
+        );
     }
     Ok(inits)
 }
@@ -297,19 +369,32 @@ fn build_graph(
     ctx_input_names: &HashMap<String, usize>,
     ctx_outputs: &HashMap<ValueId, usize>,
     enclosing_names: &HashSet<String>,
-    enclosing_inits: &HashMap<String, InitData>,
+    enclosing_inits: &HashMap<String, InitializerBinding>,
     root: bool,
+    immutable_sources: bool,
 ) -> Result<Vec<NodeDesc>, String> {
     let inits = if root {
-        // Root initializers are already copied exactly once. Convert their stable ValueId keys to
-        // names here, after snapshot capture, rather than consulting the raw graph again.
         sidecars
             .initializers
             .iter()
-            .map(|(&value, data)| unsafe {
-                own_init_data(data).map(|data| (snapshot.values[&value].name.clone(), data))
+            .map(|(&value, data)| {
+                let binding =
+                    if let Some(&index) = ctx_inputs.get(&value).filter(|_| immutable_sources) {
+                        // The ABI certifies this initializer as constant and the fused
+                        // node supplies this actual input slot. Only metadata or an
+                        // owned small literal survives Compile; Compute reads the live
+                        // slot and obtains its owner via
+                        // the existing immutable-source API (or copies under stock ORT).
+                        InitializerBinding::Context {
+                            index,
+                            metadata: context_initializer_metadata(data),
+                        }
+                    } else {
+                        InitializerBinding::Owned(unsafe { own_init_data(data)? })
+                    };
+                Ok((snapshot.values[&value].name.clone(), binding))
             })
-            .collect::<Result<HashMap<_, _>, _>>()?
+            .collect::<Result<HashMap<_, _>, String>>()?
     } else {
         initializer_scope(snapshot, sidecars, enclosing_inits)?
     };
@@ -374,7 +459,7 @@ fn build_graph(
                     {
                         tensor_ref(name, Src::Intermediate, 0, None)
                     } else if let Some(init) = inits.get(&name) {
-                        tensor_ref(name, Src::Initializer, 0, Some(init.clone()))
+                        init.tensor(name)
                     } else if let Some(&index) = if root {
                         ctx_inputs.get(value)
                     } else {
@@ -431,8 +516,16 @@ fn build_graph(
                 &visible,
                 &inits,
                 false,
+                immutable_sources,
             )?;
+            let mut local_initializer_names = child
+                .initializers
+                .keys()
+                .map(|value| child.values[value].name.clone())
+                .collect::<Vec<_>>();
+            local_initializer_names.sort();
             node.subgraphs.push(SubgraphDesc {
+                local_initializer_names,
                 attr_name: attr_name.clone(),
                 input_names: child
                     .graph_input_slots
@@ -454,7 +547,18 @@ fn build_graph(
         nodes.push(node);
     }
     mark_shape_constants(&mut nodes, &inits.keys().cloned().collect());
-    crate::ops::qdq::recognize(&mut nodes);
+    let dtypes = snapshot
+        .values
+        .values()
+        .filter_map(|value| {
+            value
+                .tensor
+                .as_ref()?
+                .dtype
+                .map(|dtype| (value.name.clone(), dtype.to_onnx() as u32))
+        })
+        .collect();
+    crate::ops::qdq::recognize(&mut nodes, &dtypes);
     let graph_outputs = snapshot
         .graph_output_slots
         .iter()
@@ -462,6 +566,7 @@ fn build_graph(
         .map(|value| snapshot.values[value].name.clone())
         .collect();
     crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
+    crate::ops::packed::recognize(&mut nodes, &graph_outputs)?;
     Ok(nodes)
 }
 
@@ -587,7 +692,9 @@ unsafe fn collect_initializer_bytes(
     api: &ort::OrtApi,
     graph: *const ort::OrtGraph,
     snapshot: &OrtGraphSnapshot,
-) -> Result<HashMap<String, *const c_void>, String> {
+    context_initializers: &HashMap<ValueId, usize>,
+) -> Result<HashMap<String, RawInitializer>, String> {
+    let model_dir = unsafe { model_directory(api, graph) };
     let mut count = 0;
     check(
         api,
@@ -616,6 +723,19 @@ unsafe fn collect_initializer_bytes(
             continue;
         }
         let name = unsafe { value_name(api, info)? };
+        let context_initializer = snapshot
+            .value_by_name
+            .get(&name)
+            .copied()
+            .filter(|value| context_initializers.contains_key(value));
+        if let Some(value) = context_initializer {
+            let metadata = snapshot_initializer_data(snapshot, value, ptr::null())?;
+            if !compile_literal(&metadata) {
+                // Do not map or ask for payload storage of runtime-bound banks.
+                result.insert(name, (ptr::null(), None));
+                continue;
+            }
+        }
         let string_metadata = snapshot
             .value_by_name
             .get(&name)
@@ -627,7 +747,15 @@ unsafe fn collect_initializer_bytes(
             });
         if string_metadata {
             // String payloads have no raw tensor buffer; type-only consumers need only metadata.
-            result.insert(name, ptr::null());
+            result.insert(name, (ptr::null(), None));
+            continue;
+        }
+        if let Some(bytes) = context_initializer
+            .is_none()
+            .then(|| unsafe { map_external(api, info, model_dir.as_deref(), snapshot, &name) })
+            .flatten()
+        {
+            result.insert(name, (bytes.as_ptr().cast(), Some(bytes)));
             continue;
         }
         let mut value = ptr::null();
@@ -645,9 +773,86 @@ unsafe fn collect_initializer_bytes(
             unsafe { (api.GetTensorData.unwrap())(value, &mut data) },
             "reading initializer bytes",
         )?;
-        result.insert(name, data);
+        result.insert(name, (data, None));
     }
     Ok(result)
+}
+
+type RawInitializer = (*const c_void, Option<Arc<HostBytes>>);
+
+unsafe fn model_directory(api: &ort::OrtApi, graph: *const ort::OrtGraph) -> Option<PathBuf> {
+    let mut path = ptr::null();
+    let status = unsafe { (api.Graph_GetModelPath?)(graph, &mut path) };
+    if !status.is_null() {
+        unsafe { release_status(api, status) };
+        return None;
+    }
+    PathBuf::from(cstr(path)).parent().map(Path::to_path_buf)
+}
+
+/// Map an external-data initializer read-only, without asking ORT to materialize it. Any
+/// metadata ORT cannot resolve to a plain file range keeps ORT's own loading path.
+unsafe fn map_external(
+    api: &ort::OrtApi,
+    value_info: *const ort::OrtValueInfo,
+    model_dir: Option<&Path>,
+    snapshot: &OrtGraphSnapshot,
+    name: &str,
+) -> Option<Arc<HostBytes>> {
+    if !crate::host_bytes::mapping_enabled() {
+        return None;
+    }
+    let metadata = snapshot
+        .value_by_name
+        .get(name)
+        .and_then(|id| snapshot.initializers.get(id))?;
+    let mut count = 1usize;
+    for dimension in metadata.shape.as_ref()? {
+        let DimensionMetadata::Static(value) = dimension else {
+            return None;
+        };
+        count = count.checked_mul(*value)?;
+    }
+    let expected = metadata.dtype?.checked_storage_bytes(count)?;
+    let mut info = ptr::null_mut();
+    let status = unsafe { (api.ValueInfo_GetExternalInitializerInfo?)(value_info, &mut info) };
+    if !status.is_null() {
+        unsafe { release_status(api, status) };
+        return None;
+    }
+    if info.is_null() {
+        return None;
+    }
+    let (file, offset, bytes) = unsafe {
+        let file = PathBuf::from(cstr((api.ExternalInitializerInfo_GetFilePath?)(info)));
+        let offset = (api.ExternalInitializerInfo_GetFileOffset?)(info);
+        let bytes = (api.ExternalInitializerInfo_GetByteSize?)(info);
+        (api.ReleaseExternalInitializerInfo?)(info);
+        (file, offset, bytes)
+    };
+    let path = if file.is_absolute() {
+        file
+    } else {
+        model_dir?.join(file)
+    };
+    let offset = u64::try_from(offset).ok()?;
+    // Host readers form typed slices from this pointer, so the file offset must keep element
+    // alignment; packed sub-byte types are read bytewise.
+    let element_align = if count != 0 && expected % count == 0 {
+        expected / count
+    } else {
+        1
+    };
+    if bytes != expected || bytes < 4096 || !offset.is_multiple_of(element_align as u64) {
+        return None;
+    }
+    match crate::host_bytes::map_file_range(&path, offset, bytes) {
+        Ok(mapped) => mapped,
+        Err(error) => {
+            log::debug!("MLX: initializer {name} uses ORT loading: {error}");
+            None
+        }
+    }
 }
 
 unsafe fn initializer_data(
@@ -1003,6 +1208,7 @@ mod tests {
         for parent in ["If", "Loop", "Scan"] {
             let mut inner = test_node(parent, &[], "inner_output");
             inner.subgraphs.push(SubgraphDesc {
+                local_initializer_names: Vec::new(),
                 attr_name: "body".into(),
                 input_names: vec![],
                 output_names: vec!["tiled".into()],
@@ -1010,6 +1216,7 @@ mod tests {
             });
             let mut outer = test_node("If", &["condition"], "outer_output");
             outer.subgraphs.push(SubgraphDesc {
+                local_initializer_names: Vec::new(),
                 attr_name: "then_branch".into(),
                 input_names: vec![],
                 output_names: vec!["inner_output".into()],
@@ -1284,6 +1491,143 @@ mod tests {
     }
 
     #[test]
+    fn constant_property_keeps_context_and_owned_origins_distinct() {
+        let mut input = tensor_ref("shape".into(), Src::CtxInput, 0, None);
+        assert!(!input.is_constant_initializer());
+        input.constant = true;
+        assert!(input.is_constant_initializer());
+        input.source = Src::Intermediate;
+        assert!(!input.is_constant_initializer());
+        input.source = Src::Initializer;
+        input.constant = false;
+        assert!(input.is_constant_initializer());
+    }
+
+    #[test]
+    fn context_initializer_bank_discards_compile_address() {
+        let source = InitData {
+            data: std::ptr::dangling::<u8>().cast(),
+            shape: vec![4096],
+            dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            count: 4096,
+            owned: None,
+        };
+        assert!(!compile_literal(&source));
+        let metadata = context_initializer_metadata(&source);
+        let input = InitializerBinding::Context { index: 7, metadata }.tensor("bank".into());
+        assert!(input.source == Src::CtxInput && input.constant);
+        assert_eq!(input.ctx_index, 7);
+        let metadata = input.init.unwrap();
+        assert!(metadata.data.is_null() && metadata.owned.is_none());
+        assert_eq!(metadata.shape, [4096]);
+        assert_eq!(metadata.count, 4096);
+    }
+
+    #[test]
+    fn context_initializer_literals_keep_owned_shape_data() {
+        let bytes = vec![2i64, 3];
+        let source = InitData {
+            data: bytes.as_ptr().cast(),
+            shape: vec![2],
+            dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            count: 2,
+            owned: None,
+        };
+        assert!(compile_literal(&source));
+        let owned = unsafe { own_init_data(&source) }.unwrap();
+        drop(bytes);
+        let input = InitializerBinding::Context {
+            index: 4,
+            metadata: context_initializer_metadata(&owned),
+        }
+        .tensor("shape".into());
+        assert!(input.source == Src::CtxInput && input.constant);
+        assert_eq!(input.ctx_index, 4);
+        let metadata = input.init.unwrap();
+        assert!(metadata.owned.is_some());
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(metadata.data.cast::<i64>()) },
+            2
+        );
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(metadata.data.cast::<i64>().add(1)) },
+            3
+        );
+        let boundary = InitData {
+            count: 16,
+            ..source.clone()
+        };
+        assert!(compile_literal(&boundary));
+        assert!(!compile_literal(&InitData {
+            count: 17,
+            ..boundary
+        }));
+    }
+
+    #[test]
+    fn context_initializer_lexical_binding_survives_scope_and_local_shadow() {
+        let local = ValueId(0);
+        let snapshot = OrtGraphSnapshot {
+            ir: onnx_runtime_ir::Graph::new(),
+            onnx_ir_version: 9,
+            nodes: HashMap::new(),
+            values: HashMap::from([(
+                local,
+                crate::ort_graph::ValueMetadata {
+                    name: "bank".into(),
+                    type_kind: crate::ort_graph::ValueTypeKind::Unknown,
+                    tensor: None,
+                },
+            )]),
+            node_by_ort_id: HashMap::new(),
+            value_by_name: HashMap::new(),
+            graph_input_slots: Vec::new(),
+            graph_output_slots: Vec::new(),
+            initializers: HashMap::new(),
+            node_schema_versions: HashMap::new(),
+            subgraphs: HashMap::new(),
+        };
+        let source = InitData {
+            data: ptr::null(),
+            shape: vec![4096],
+            dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            count: 4096,
+            owned: None,
+        };
+        let outer = HashMap::from([(
+            "bank".into(),
+            InitializerBinding::Context {
+                index: 6,
+                metadata: source,
+            },
+        )]);
+        let mut sidecars = GraphSidecars {
+            nodes: HashMap::new(),
+            initializers: HashMap::new(),
+            subgraphs: HashMap::new(),
+        };
+        let inherited = initializer_scope(&snapshot, &sidecars, &outer).unwrap();
+        assert!(inherited["bank"].tensor("bank".into()).source == Src::CtxInput);
+        assert_eq!(inherited["bank"].tensor("bank".into()).ctx_index, 6);
+        let local_bytes = [1.0f32];
+        sidecars.initializers.insert(
+            local,
+            InitData {
+                data: local_bytes.as_ptr().cast(),
+                shape: vec![1],
+                dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                count: 1,
+                owned: None,
+            },
+        );
+        let shadowed = initializer_scope(&snapshot, &sidecars, &outer).unwrap();
+        let local = shadowed["bank"].tensor("bank".into());
+        assert!(local.source == Src::Initializer && !local.constant);
+        assert!(local.init.unwrap().owned.is_some());
+        assert!(outer["bank"].tensor("bank".into()).source == Src::CtxInput);
+    }
+
+    #[test]
     fn initializer_copy_owns_bytes() {
         let bytes = [1u8, 2, 3, 4];
         let source = InitData {
@@ -1294,7 +1638,7 @@ mod tests {
             owned: None,
         };
         let copied = unsafe { own_init_data(&source) }.unwrap();
-        assert_eq!(copied.owned.as_deref().unwrap().as_slice(), bytes);
+        assert_eq!(&copied.owned.as_deref().unwrap()[..], bytes);
         assert_ne!(copied.data, source.data);
     }
 
@@ -1313,6 +1657,7 @@ mod tests {
         );
         let mut parent = node("If", vec![outer], vec![output("parent_out")]);
         parent.subgraphs.push(SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "then_branch".to_string(),
             input_names: vec!["formal".to_string()],
             output_names: vec!["nested_out".to_string()],

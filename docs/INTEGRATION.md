@@ -64,6 +64,30 @@ The EP chooses groups of 4-8 layers, targeting about seven partitions.
 Override the group size with `ONNXRUNTIME_EP_MLX_LAYER_PARTITIONS=<layers>`;
 use `0` or `off` to disable partitioning.
 
+For fully claimed decoders with at least eight singleton-padded
+`GroupQueryAttention` nodes and no other eager boundaries, the EP also compares
+normal and all-eager convex grouping. If the normal graph has at least 64
+fragments and eager grouping reduces that count by at least fourfold, it
+chooses eager grouping before the layer cuts. FP64, mixed vision/quantized,
+packed-SSM and specialized Q8 Whisper graphs are excluded.
+
+Shared-buffer `GroupQueryAttention` caches (`past_present_share_buffer`, as
+GenAI uses with `max_length`) attend over only the valid prefix of each
+fixed-capacity K/V buffer and write back only new rows, so decode cost follows
+the live context rather than the buffer capacity. Because MLX reuses a cached
+buffer only within two pages of a request, compiled decode clears the
+process-wide MLX buffer cache each time the prefix grows by 32 KiB per K/V
+buffer, releasing stranded smaller transients. A page-aligned buffer seen at
+the same address on consecutive decode tokens is registered with Metal once and
+sliced per token. Each run first drops registrations whose pages no longer back
+their address, so a freed cache stays pinned only until the session's next run
+or release. Set `ONNXRUNTIME_EP_MLX_NO_KV_PREFIX=1` to pass full-capacity buffers.
+On GPU, compiled single-token decode (head size a multiple of 32 up to 256)
+attends over the past view and the new row with an EP-local Metal kernel
+(`rust/src/decode_attention.cpp`, FP32 accumulation) instead of concatenating
+the prefix each token; set `ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION=1` to use
+concatenation and MLX SDPA.
+
 ## Compilation and precision
 
 Supported ONNX regions become MLX graphs with reusable compiled closures;
@@ -76,6 +100,14 @@ capture so growing KV length does not retrace. See
 Eligible BF16 INT4/INT8 prefill matmuls (block size 32/64/128, at least 32 rows)
 use stock MLX's FP16 compute path by default. Set
 `ONNXRUNTIME_EP_MLX_BF16_QMM_FP16=0` to disable it.
+
+Eligible constant `MatMulNBits` blocks of size 256 or larger use native MLX
+dequantization followed by dense matmul; on GPU, up to eight activation rows
+instead use an exact compressed GEMV that never materializes the weight. Set
+`ONNXRUNTIME_EP_MLX_NO_EXACT_QGEMV=1` to force the dense matmul, or
+`ONNXRUNTIME_EP_MLX_NO_LARGE_BLOCK_DEQUANT=1` to compare the original path;
+eligibility and precision guards are described in the
+[operator guide](OP_ARCHITECTURE.md#31-quantized-matmul).
 
 Use [tracing](../examples/traces/README.md) to diagnose fallback, fragmentation,
 and compilation. Outputs are not bit-identical to ORT CPU; validate accuracy

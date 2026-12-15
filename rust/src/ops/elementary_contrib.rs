@@ -338,6 +338,7 @@ pub fn register(registry: &mut OpRegistry) {
     for op_type in ["QuickGelu", "BiasAdd", "IsAllFinite", "ScaledSiLU"] {
         registry.register_eager(
             OpRegistration {
+                semantic_state: crate::registry::SemanticState::Stateless,
                 domain: "com.microsoft",
                 op_type,
                 min_opset: 1,
@@ -404,6 +405,7 @@ mod tests {
             let mut parent = node.clone();
             parent.compile_shape_safety = CompileShapeSafety::Shapeless;
             parent.subgraphs.push(crate::engine::SubgraphDesc {
+                local_initializer_names: Vec::new(),
                 attr_name: "body".into(),
                 input_names: vec![],
                 output_names: vec![],

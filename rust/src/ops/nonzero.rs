@@ -101,6 +101,7 @@ fn nonzero_claim(node: &NodeView) -> ClaimResult {
 pub fn register(registry: &mut OpRegistry) {
     registry.register_eager(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "NonZero",
             min_opset: 9,
@@ -203,6 +204,7 @@ mod tests {
             &[attention, node.clone()]
         ));
         node.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
             attr_name: "body".into(),
             input_names: vec![],
             output_names: vec![],

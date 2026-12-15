@@ -32,7 +32,6 @@ For at least 128 activation rows, frozen lookup-4 MatMul decodes an execution-lo
 FP32 weight and invokes MLX's tuned GEMM. Smaller products use the fused lookup
 kernel. Weights remain packed in the ONNX model. The temporary decoded weight is
 released with the execution graph; it is not added to the persistent weight cache.
-`ONNXRUNTIME_EP_MLX_LUT4_GEMM=0` selects the fused lookup kernel for comparisons.
 
 The regression suite builds models with ONNX IR and compares both attention
 policies with independent NumPy derivatives and portable ONNX function bodies.
@@ -49,7 +48,7 @@ all weight values.
 Runtime inputs and shape-derived data keep their live semantics. Control-flow
 formals shadow outer provenance and restore it on scope exit. Tests replay
 changing weights and sizes, and check that a loop/body formal cannot enter the
-immutable cache. `ONNXRUNTIME_EP_MLX_PACK_FROZEN_VIEWS=0` disables this policy.
+immutable cache.
 These derived arrays live with the session; the allocator's idle-buffer budget
 controls a separate cache.
 

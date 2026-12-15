@@ -79,7 +79,7 @@ def _ensure_mlx(project_root: Path) -> None:
         raise RuntimeError("MLX_PREFIX and MLXC_PREFIX must be set together")
 
     if not mlx_value:
-        script = project_root / "scripts" / "setup_mlx.sh"
+        script = project_root / "rust" / "scripts" / "setup_mlx.sh"
         if not script.is_file():
             script = project_root.parent / "rust" / "scripts" / "setup_mlx.sh"
         if not script.is_file():
@@ -111,6 +111,8 @@ def _ensure_mlx(project_root: Path) -> None:
     )
     if not all(line in version_text for line in expected):
         raise RuntimeError(f"MLX_PREFIX must provide MLX {MLX_VERSION}: {mlx_prefix}")
+    if "class MLX_API ScopedAllocator" not in (mlx_prefix / "include" / "mlx" / "allocator.h").read_text():
+        raise RuntimeError("MLX_PREFIX lacks the pinned scoped allocator patch; run the packaged setup_mlx.sh and select its prefix")
     if "mlx_cumsum_axis(" not in ops_text or "force_fused" not in fast_text:
         raise RuntimeError(f"MLXC_PREFIX does not provide the MLX {MLX_VERSION} C ABI: {mlxc_prefix}")
 
@@ -148,7 +150,7 @@ class CustomBuildHook(BuildHookInterface):
         # 1) Build the Rust EP dylib.
         env = dict(os.environ)
         env["ORT_INCLUDE_DIR"] = _resolve_ort_include()
-        _run(["cargo", "build", "--release"], cwd=str(rust_dir), env=env)
+        _run(["cargo", "build", "--locked", "--release"], cwd=str(rust_dir), env=env)
 
         built = rust_dir / "target" / "release" / PLUGIN_DYLIB
         if not built.is_file():
@@ -198,6 +200,10 @@ class CustomBuildHook(BuildHookInterface):
                     f"Required MLX artifact missing: {f}. Run the pinned setup script first."
                 )
 
+        license_path = Path(__file__).parent / "rust" / "patches" / "LICENSE.MLX"
+        if not license_path.is_file():
+            license_path = Path(__file__).parent.parent / "rust" / "patches" / "LICENSE.MLX"
+        shutil.copy2(license_path, pkg_dir / "LICENSE.MLX")
         mlxc_dst = pkg_dir / "libmlxc.dylib"
         mlx_dst = pkg_dir / "libmlx.dylib"
         for src, dst in ((mlxc_src, mlxc_dst), (mlx_src, mlx_dst), (metallib_src, pkg_dir / "mlx.metallib")):

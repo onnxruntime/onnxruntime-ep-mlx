@@ -516,6 +516,58 @@ impl MlxTracer {
         }
     }
 
+    /// Internal region reuse is NOT an additional EP Compute or boundary eval.
+    /// Successful cold publication of certified fixed Graph initializers.
+    /// Separate from region replay and outer Compute/eval accounting.
+    pub(crate) fn record_region_bindings(
+        &self,
+        partition: usize,
+        region: usize,
+        fixed_initializers: usize,
+        runtime_arguments: usize,
+    ) {
+        if !self.is_enabled() {
+            return;
+        }
+        self.ctx.instant(
+            "mlx.region.bindings",
+            "ep.region.init",
+            Some(
+                Args::new()
+                    .with("partition_id", format!("{partition:x}"))
+                    .with("region_id", region as u64)
+                    .with("fixed_initializers_count", fixed_initializers as u64)
+                    .with("runtime_arguments_count", runtime_arguments as u64),
+            ),
+        );
+    }
+
+    pub(crate) fn record_region(
+        &self,
+        partition: usize,
+        region: usize,
+        nodes: usize,
+        cache: &str,
+        decline: Option<&str>,
+    ) {
+        region_event(&self.ctx, partition, region, nodes, cache, decline, || None);
+    }
+
+    /// Load cold schema statistics only after the existing NoTrace gate.
+    #[inline]
+    pub(crate) fn record_region_success(
+        &self,
+        partition: usize,
+        region: usize,
+        nodes: usize,
+        cache: &str,
+        packed_nodes: impl FnOnce() -> usize,
+    ) {
+        region_event(&self.ctx, partition, region, nodes, cache, None, || {
+            Some(packed_nodes())
+        });
+    }
+
     /// **Execution-path view** — record which path a Compute call fired (decode / prefill /
     /// general / eager), its compile-cache state (HIT / MISS / RETRACE), the shape key, and the
     /// concrete partition membership. `shape_key` classifies HIT vs RETRACE for shape-keyed paths;
@@ -612,6 +664,57 @@ impl MlxTracer {
         if self.is_enabled() {
             self.push_counter("mlx.mem_wrap_bytes", "bytes", bytes as f64);
         }
+    }
+
+    /// Record a successful first import of certified immutable bytes, never a cache hit.
+    #[cfg(nxrt_resources)]
+    pub(crate) fn record_immutable_import(
+        &self,
+        source_identity: u64,
+        view_offset: u64,
+        bytes: u64,
+        dtype: crate::sys::mlx::mlx_dtype,
+        shape: &[i32],
+    ) {
+        if !self.is_enabled() {
+            return;
+        }
+        self.push_counter("mlx.immutable_import_bytes", "bytes", bytes as f64);
+        immutable_import_event(&self.ctx, source_identity, view_offset, bytes, dtype, shape);
+    }
+    /// Registered mutable backing only. Cache hits never issue a retain or quota request.
+    pub(crate) fn record_input_wrap(&self, index: usize, persistent: Option<bool>) {
+        if !self.is_enabled() {
+            return;
+        }
+        let mode = match persistent {
+            Some(true) => "created",
+            Some(false) => "reused",
+            None => "scoped",
+        };
+        self.ctx.instant(
+            "mlx.input_wrap".to_string(),
+            "ep.input_wrap",
+            Some(Args::new().with("input", index as u64).with("mode", mode)),
+        );
+    }
+    /// **Memory view** — record how compiled decode read one shared-buffer K/V prefix:
+    /// `Some(created)` through a persistent whole-buffer wrap (`created` when this call wrapped
+    /// it), `None` through a per-token prefix wrap. Emits an `ep.kv_wrap` instant (JSON only).
+    pub fn record_kv_wrap(&self, persistent: Option<bool>) {
+        if !self.is_enabled() {
+            return;
+        }
+        let mode = match persistent {
+            Some(true) => "created",
+            Some(false) => "reused",
+            None => "per_token",
+        };
+        self.ctx.instant(
+            "mlx.kv_wrap".to_string(),
+            "ep.kv_wrap",
+            Some(Args::new().with("mode", mode)),
+        );
     }
 
     /// **Memory view** — record one boundary input that was COPIED (a `from_data` copy-wrap
@@ -1836,9 +1939,126 @@ mod ioreport {
     }
 }
 
+/// Only successful cold imports reach this event. Decimal text preserves source
+/// identities beyond the exact integer range of JavaScript trace viewers.
+#[cfg(any(nxrt_resources, test))]
+fn immutable_import_event(
+    ctx: &TraceContext,
+    source_identity: u64,
+    view_offset: u64,
+    bytes: u64,
+    dtype: crate::sys::mlx::mlx_dtype,
+    shape: &[i32],
+) {
+    if !ctx.is_enabled() {
+        return;
+    }
+    ctx.instant(
+        "mlx.immutable_import".to_string(),
+        "ep.input_source",
+        Some(
+            Args::new()
+                .with("source_identity", source_identity.to_string())
+                .with("view_offset", view_offset)
+                .with("bytes", bytes)
+                .with("dtype", dtype as u64)
+                .with("shape", shape.to_vec()),
+        ),
+    );
+}
+
+#[inline]
+fn region_event(
+    ctx: &TraceContext,
+    partition: usize,
+    region: usize,
+    nodes: usize,
+    cache: &str,
+    decline: Option<&str>,
+    packed_nodes: impl FnOnce() -> Option<usize>,
+) {
+    if !ctx.is_enabled() {
+        return;
+    }
+    let mut args = Args::new()
+        .with("partition_id", format!("{partition:x}"))
+        .with("region_id", region as u64)
+        .with("nodes", nodes as u64)
+        .with("cache", cache)
+        .with("decline", decline.unwrap_or(""));
+    if let Some(count) = packed_nodes() {
+        args = args.with("packed_nodes", count as u64);
+    }
+    ctx.instant(
+        if decline.is_some() {
+            "mlx.region[eager]"
+        } else {
+            "mlx.region[general]"
+        },
+        "ep.region",
+        Some(args),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CacheState, ComputePath, Summary};
+
+    #[test]
+    fn regional_success_trace_reports_packed_members_without_notrace_work() {
+        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
+        super::region_event(&ctx, 7, 2, 9, "HIT", None, || Some(3));
+        super::region_event(&ctx, 7, 3, 4, "MISS", None, || Some(0));
+        let snapshot = events.events();
+        assert_eq!(snapshot[0].name, "mlx.region[general]");
+        assert_eq!(snapshot[0].cat, "ep.region");
+        assert_eq!(
+            snapshot[0].args.as_ref().unwrap()["packed_nodes"].as_u64(),
+            Some(3)
+        );
+        assert_eq!(snapshot[0].args.as_ref().unwrap()["cache"], "HIT");
+        assert_eq!(
+            snapshot[1].args.as_ref().unwrap()["packed_nodes"].as_u64(),
+            Some(0)
+        );
+        let disabled = onnx_runtime_tracer::TraceContext::noop();
+        super::region_event(&disabled, 7, 2, 9, "HIT", None, || {
+            panic!("NoTrace must not evaluate schema statistics")
+        });
+    }
+
+    #[test]
+    fn immutable_import_event_preserves_exact_source_key_and_layout() {
+        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
+        let dtype = crate::sys::mlx::mlx_dtype__MLX_UINT8;
+        super::immutable_import_event(&ctx, u64::MAX, 16384, 8192, dtype, &[2, 4096]);
+        let events = events.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.name, "mlx.immutable_import");
+        assert_eq!(event.cat, "ep.input_source");
+        let args = event.args.as_ref().unwrap();
+        assert_eq!(args["source_identity"], u64::MAX.to_string());
+        assert_eq!(args["view_offset"].as_u64(), Some(16384));
+        assert_eq!(args["bytes"].as_u64(), Some(8192));
+        assert_eq!(args["dtype"].as_u64(), Some(dtype as u64));
+        assert_eq!(args["shape"], serde_json::json!([2, 4096]));
+        assert!(event.to_json().contains(&u64::MAX.to_string()));
+    }
+
+    #[test]
+    fn immutable_import_events_distinguish_views_and_do_not_enable_a_disabled_trace() {
+        let (ctx, events) = onnx_runtime_tracer::TraceContext::in_memory();
+        let dtype = crate::sys::mlx::mlx_dtype__MLX_UINT8;
+        super::immutable_import_event(&ctx, 17, 0, 4096, dtype, &[4096]);
+        super::immutable_import_event(&ctx, 17, 4096, 4096, dtype, &[2, 2048]);
+        let snapshot = events.events();
+        assert_eq!(snapshot.len(), 2);
+        assert_ne!(snapshot[0].args, snapshot[1].args);
+        let disabled = onnx_runtime_tracer::TraceContext::noop();
+        super::immutable_import_event(&disabled, u64::MAX, 0, 4096, dtype, &[4096]);
+        assert!(!disabled.is_enabled());
+    }
 
     #[test]
     fn partition_teardown_clears_history_even_without_a_later_miss() {

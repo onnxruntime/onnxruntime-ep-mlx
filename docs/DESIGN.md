@@ -148,11 +148,11 @@ The EP claims only the following ONNX op forms. All other ops remain on CPU.
 
 | ONNX op | Domain | Claimed form | MLX target(s) | Notes |
 |---|---|---|---|---|
-| **MatMulNBits** | `com.microsoft` | int4 block quantized weights, `bits=4`, `block_size=32` | `mlx_quantized_matmul` | Packed uint8 int4 weights are repacked once to MLX affine-quant format and cached persistently on the plan. |
+| **MatMulNBits** | `com.microsoft` | 2/4/8-bit raw packed weights, power-of-two blocks ≥16, fp32/fp16/bf16 | quantized matmul or dequantize + matmul | See the [operator guide](OP_ARCHITECTURE.md#31-quantized-matmul) for dispatch and fallbacks. |
 | **GroupQueryAttention** | `com.microsoft` | Separate/packed QKV; optional paired past caches, rotary caches, bias and Q/K norm; matching `fp32`/`fp16`/`bf16`; live `int32` sequence lengths; causal/bidirectional and local/sliding forms | `mlx_fast_scaled_dot_product_attention` + exact cache-based RoPE | Ragged entries use their own cache-write offsets and rotary positions. Single-batch causal decoder forms retain compiled replay; other supported geometry is eager. |
 | **RMSNormalization** | `ai.onnx` | `axis=-1`, `fp32`/`fp16`/`bf16` | `mlx_fast_rms_norm` | Gamma is cached from live context data on first run. |
 | **SkipSimplifiedLayerNormalization** | `com.microsoft` | supported floating input/skip/gamma | skip-add + `mlx_fast_rms_norm` | Preserves the residual+RMS behavior expected by decoder graphs. |
-| **GatherBlockQuantized** | `com.microsoft` | SYMMETRIC int4 embedding only, 3-input form, `zp=8` | gather + int4 dequant | The asymmetric 4-input `zero_points` form is intentionally not claimed and falls back to CPU. MLX `zero_points` support is a follow-up. |
+| **GatherBlockQuantized** | `com.microsoft` | Packed uint8 2/4/8-bit data of rank ≥2, `gather_axis=0`, last-axis quantization, default or packed `zero_points` | gather + block dequant | Default zero point is `2^(bits-1)`. Other axes, dynamic data shapes, and int4/uint4/FP8/FP4 data fall back to CPU. |
 | **Softmax** | `ai.onnx` | last-axis, supported floating dtype | `mlx_softmax` | Standalone softmax; attention-internal softmax is handled by MLX fast attention. |
 | **Add** | `ai.onnx` | supported floating dtype | MLX elementwise add | Claimed only for supported floating dtypes. |
 | **Mul** | `ai.onnx` | supported floating dtype | MLX elementwise multiply | Claimed only for supported floating dtypes. |
@@ -246,7 +246,7 @@ distinct from biased signed INT4. No floating cache-output substitution is used.
 
 The compiled plan caches immutable or effectively constant data instead of rebuilding it every token:
 
-- `MatMulNBits` uint8 int4 weights are repacked once to MLX affine-quant format.
+- Eligible constant `MatMulNBits` packed weights are viewed or repacked once in MLX affine format.
 - Cos/sin tables, gammas, embedding tables, and biases are cached once from live context data on first `Run`.
 - The cache belongs to the compiled plan so prefill and decode reuse the same converted data.
 
@@ -365,7 +365,6 @@ Current post-pivot validation on Qwen2.5-0.5B:
 | `mlx-c` availability/version | Build-time blocker | Treat `mlx-c` as a hard dependency and fail early with a clear build error. |
 | Plugin-EP ABI compatibility | Runtime load failure if ORT ABI changes | Continue targeting the ORT plugin ABI used by `onnx-genai`; keep exported symbols stable. |
 | Deliberate CPU fallback | More CPU partitions if a model emits unsupported forms | Keep the claim predicates exact; add MLX translations only with tests. |
-| `GatherBlockQuantized` asymmetric zero-points | 4-input form falls back to CPU | Track MLX zero-points support as a follow-up. |
 | Accepted fp32 decode drift | Token stream diverges after the known prefix | Preserve the coherence gate and compare drift against the accepted baseline. |
 
 ---
@@ -397,3 +396,46 @@ Historical docs and comments should point readers to this section and to [`docs/
 - `rust/src/mlx.rs` — RAII wrappers for MLX handles.
 - ORT plugin-EP C ABI: `onnxruntime_ep_c_api.h`, `RegisterExecutionProviderLibrary`, `SessionOptionsAppendExecutionProvider_V2`, `CreateEpFactories`, `ReleaseEpFactory`.
 - MLX / `mlx-c`: <https://github.com/ml-explore/mlx>.
+
+
+### Original input backing and resource negotiation
+
+Resource-enabled builds negotiate the actual host API once per compiled callback
+owner. Namespace discovery (version 0) reads only the stable size/version prefix
+until the table version is supported. A known incompatible nxrt host fails cold;
+it cannot silently become unmanaged. Stock ORT, which has no nxrt namespace,
+retains its existing unmanaged execution path. Compute only checks the current
+optional envelope and borrows its already negotiated tables.
+
+The generic `InputWraps` cache serves registered mutable inputs in compiled and
+eager execution. Persistent mutable input wrapping uses `nxrt.input_backing`, independently of
+immutable weight-source certification and workspace funding. The cache matches
+its exact pointer/range/shape/dtype and asks the host to compare the complete
+original allocation identity. Queries and hits do not retain an owner or request
+quota. A cold install retains the original allocation, then attaches that same
+owner to both MLX Data and its Metal buffer. Escaped views and submitted device
+work keep it alive independently of cache eviction. Inputs without a registered
+stable owner stay invocation-bounded under nxrt; a Mach pin cannot replace their
+original allocator or charge. Stock ORT keeps its existing VM identity/pin path.
+
+Immutable source imports retain one current binding per compiled input position,
+matching source identity, offset, byte extent, dtype, and shape. Current aliases
+share an owner. Rotating a source view replaces that position instead of retaining
+all historical views; an import error preserves the previous binding. Inputs
+without an immutable source certificate release their cached binding and use the
+existing wrapping/copy path. Stationary hits use a direct position lookup without
+new owner retention or quota requests. Escaped MLX data retains its original
+backing independently, so this bounds cache ownership, not total device memory.
+
+Physical lifetime is not immutable content or permission for overlapping host
+writes. The existing synchronous borrowed-input completion barrier remains
+required. Native allocation-release contexts must not own the compiled plan
+whose cache retains those allocations. Shared immutable initializer namespaces
+remain tied to actual host API instance and financing scope.
+
+Unsupported native wrapping is memoized against that same original owner and
+exact descriptor. This metadata entry still retains and charges the original
+allocation until invalidation or Plan drop; it never fabricates quota. Repeated
+unsupported hits do not retain/import again. Registered subviews can start inside
+a page: the native bridge rounds only within the owner's certified full extent.
+The mutable-input completion flag remains set on every successful cached wrap.

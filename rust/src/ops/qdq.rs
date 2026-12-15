@@ -2,10 +2,11 @@
 //! dequantized tensors remain available to other consumers and graph outputs.
 
 use std::collections::HashMap;
-use std::ffi::CString;
 
+use super::float8::Format;
+use super::matmul::fused::{self, KernelKind, Routing};
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext};
-use crate::mlx::VectorArray;
+use crate::mlx::metal::{self, Kernel};
 use crate::registry::{CompileShapeSafety, NodeView};
 use crate::sys::{mlx, ort};
 
@@ -19,6 +20,30 @@ const EAGER_REASON: &str =
 pub(crate) struct QuantizedMatMul {
     x: Option<NodeDesc>,
     w: NodeDesc,
+    weight_cast: Option<mlx::mlx_dtype>,
+    weight_transposed: bool,
+}
+
+impl QuantizedMatMul {
+    pub(crate) fn visit_dependencies_mut(
+        &mut self,
+        visit: &mut dyn FnMut(&mut crate::engine::TensorRef),
+    ) {
+        self.w.visit_runtime_dependencies_mut(visit);
+        if let Some(x) = &mut self.x {
+            x.visit_runtime_dependencies_mut(visit);
+        }
+    }
+
+    pub(crate) fn visit_dependencies<'a>(
+        &'a self,
+        visit: &mut dyn FnMut(&'a crate::engine::TensorRef),
+    ) {
+        self.w.visit_runtime_dependencies(visit);
+        if let Some(x) = &self.x {
+            x.visit_runtime_dependencies(visit);
+        }
+    }
 }
 
 fn dq_signature(
@@ -55,25 +80,67 @@ fn product_kind(domain: &str, op: &str, version: i32) -> Option<bool> {
         return None;
     }
     match op {
-        "MatMul" => Some(false),
+        "MatMul" | "Gemm" => Some(false),
         "GroupedMatMul" if version == 29 => Some(true),
         _ => None,
     }
 }
 
+fn product_dtype(dtype: ort::ONNXTensorElementDataType) -> bool {
+    super::quant::mlx_float_dtype(dtype).is_some()
+}
+
+pub(crate) fn weight_product_supported(
+    float8: bool,
+    cast: Option<mlx::mlx_dtype>,
+    dtype: ort::ONNXTensorElementDataType,
+) -> bool {
+    if dtype == FLOAT {
+        cast.is_none()
+    } else {
+        float8 && cast.is_some() && cast == super::quant::mlx_float_dtype(dtype)
+    }
+}
+
+/// Above this many activation rows, decoding the FP8 weight once beats per-tile decode.
+const FLOAT8_TILED_ROWS: i32 = 8;
+
 /// A conservative typed subset of the runtime recognizer, after ordinary claim validation.
-pub(crate) fn partition_product_candidate(node: &NodeView) -> bool {
-    let Some(grouped) = product_kind(&node.domain(), &node.op_type(), node.since_version()) else {
-        return false;
-    };
-    node.num_outputs() == 1
-        && node.output_info(0).is_some_and(|out| out.dtype == FLOAT)
-        && node
-            .input_info(0)
-            .is_some_and(|input| input.dtype == FLOAT && input.shape.len() == 2)
+/// Returns whether the activation is batched (rank > 2), which only FP8 MatMul weights fuse.
+pub(crate) fn partition_product_candidate(node: &NodeView) -> Option<bool> {
+    let grouped = product_kind(&node.domain(), &node.op_type(), node.since_version())?;
+    let dtype = node.input_info(0)?.dtype;
+    let rank = node
+        .input_info(0)
+        .filter(|x| product_dtype(x.dtype))?
+        .shape
+        .len();
+    let batched = rank > 2 && node.op_type() == "MatMul";
+    (node.num_outputs() == 1
+        && (!grouped || dtype == FLOAT)
+        && node.output_info(0).is_some_and(|out| out.dtype == dtype)
+        && (rank == 2 || batched)
         && node.input_info(1).is_some_and(|input| {
-            input.dtype == FLOAT && input.shape.len() == if grouped { 3 } else { 2 }
-        })
+            input.dtype == dtype && input.shape.len() == if grouped { 3 } else { 2 }
+        }))
+    .then_some(batched)
+}
+
+pub(crate) fn partition_float8(node: &NodeView) -> bool {
+    node.input_info(0)
+        .is_some_and(|data| Format::from_onnx(data.dtype).is_some())
+}
+
+pub(crate) fn partition_weight_cast(node: &NodeView) -> Option<mlx::mlx_dtype> {
+    if node.input_info(0)?.dtype != FLOAT {
+        return None;
+    }
+    super::quant::mlx_float_dtype(node.output_info(0)?.dtype).filter(|dtype| {
+        matches!(
+            *dtype,
+            mlx::mlx_dtype__MLX_FLOAT16 | mlx::mlx_dtype__MLX_BFLOAT16
+        )
+    })
 }
 
 pub(crate) fn partition_dq_candidate(node: &NodeView, weight: bool) -> Option<bool> {
@@ -92,37 +159,82 @@ pub(crate) fn partition_dq_candidate(node: &NodeView, weight: bool) -> Option<bo
     {
         return None;
     }
-    let packed = crate::engine::packed4_signed(data.dtype).is_some();
+    // Packed and FP8 payloads have no MLX tensor dtype, so their transport requires eager regions.
+    let packed = crate::engine::packed4_signed(data.dtype).is_some()
+        || Format::from_onnx(data.dtype).is_some();
     (packed
         || data.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
         || data.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8)
         .then_some(packed)
 }
 
-pub(crate) fn recognize(nodes: &mut [NodeDesc]) {
+pub(crate) fn recognize(
+    nodes: &mut [NodeDesc],
+    dtypes: &HashMap<String, ort::ONNXTensorElementDataType>,
+) {
     if std::env::var_os("ONNXRUNTIME_EP_MLX_NO_QDQ_FUSION")
         .is_some_and(|v| v != "0" && !v.is_empty())
     {
         return;
     }
-    let mut producers: HashMap<String, NodeDesc> = HashMap::new();
+    let mut producers: HashMap<String, QuantizedMatMul> = HashMap::new();
     for node in nodes {
         if product_kind(&node.domain, &node.op_type, node.since_version).is_some()
             && node.inputs.len() >= 2
             && node.outputs.len() == 1
-            && node.outputs[0].otype == FLOAT
+            && product_dtype(node.outputs[0].otype)
+            && (node.op_type != "GroupedMatMul" || node.outputs[0].otype == FLOAT)
             && let Some(w) = producers.get(&node.inputs[1].name)
+            && weight_product_supported(
+                dtypes
+                    .get(&w.w.inputs[0].name)
+                    .copied()
+                    .or_else(|| w.w.inputs[0].init.as_ref().map(|init| init.dtype))
+                    .is_some_and(|dtype| Format::from_onnx(dtype).is_some()),
+                w.weight_cast,
+                node.outputs[0].otype,
+            )
         {
-            node.qdq = Some(Box::new(QuantizedMatMul {
-                x: producers.get(&node.inputs[0].name).cloned(),
-                w: w.clone(),
-            }));
+            let mut pattern = w.clone();
+            pattern.x = producers.get(&node.inputs[0].name).and_then(|x| {
+                (x.weight_cast.is_none() && !x.weight_transposed).then(|| x.w.clone())
+            });
+            node.qdq = Some(Box::new(pattern));
             node.compile_shape_safety = CompileShapeSafety::EagerOnly {
                 reason: EAGER_REASON,
             };
         }
         if dq_candidate(node) {
-            producers.insert(node.outputs[0].name.clone(), node.clone());
+            producers.insert(
+                node.outputs[0].name.clone(),
+                QuantizedMatMul {
+                    x: None,
+                    w: node.clone(),
+                    weight_cast: None,
+                    weight_transposed: false,
+                },
+            );
+        } else if node.domain.is_empty()
+            && node.inputs.len() == 1
+            && node.outputs.len() == 1
+            && let Some(parent) = producers.get(&node.inputs[0].name)
+        {
+            let mut pattern = parent.clone();
+            match node.op_type.as_str() {
+                "Cast"
+                    if pattern.weight_cast.is_none()
+                        && matches!(node.outputs[0].otype,
+                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 |
+                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16) =>
+                {
+                    pattern.weight_cast = super::quant::mlx_float_dtype(node.outputs[0].otype);
+                }
+                "Transpose" if node.int_arrays.get("perm").is_none_or(|p| p == &[1, 0]) => {
+                    pattern.weight_transposed = !pattern.weight_transposed;
+                }
+                _ => continue,
+            }
+            producers.insert(node.outputs[0].name.clone(), pattern);
         }
     }
 }
@@ -197,6 +309,7 @@ struct Operand {
     shape: Vec<i32>,
     parameters: Parameters,
     packed: i32,
+    float8: Option<Format>,
 }
 
 fn integer8(dtype: mlx::mlx_dtype) -> bool {
@@ -210,14 +323,24 @@ fn operand(
 ) -> Result<Option<Operand>, MlxError> {
     super::quant::validate_packed_dq(ctx, dq)?;
     let packed = ctx.resolve_packed4(&dq.inputs[0])?;
+    let float8 = if packed.is_none() {
+        ctx.resolve_float8(&dq.inputs[0])?
+    } else {
+        None
+    };
     let (data, shape, packing) = if let Some(packed) = packed {
         (packed.data, packed.shape, if packed.signed { 2 } else { 1 })
+    } else if let Some((bits, _)) = float8 {
+        (bits, ctx.shape_of(bits), 0)
     } else {
         let data = ctx.resolve(&dq.inputs[0])?;
         (data, ctx.shape_of(data), 0)
     };
     let scale = ctx.resolve(&dq.inputs[1])?;
-    if (packing == 0 && !integer8(ctx.dtype_of(data)))
+    let float8 = float8.map(|(_, format)| format);
+    // Fused kernels decode FP8 only for weights; FP8 activations use their ordinary DQ output.
+    if (float8.is_some() && !weight)
+        || (packing == 0 && float8.is_none() && !integer8(ctx.dtype_of(data)))
         || ctx.dtype_of(scale) != F32
         || !(shape.len() == 2 || (weight && shape.len() == 3))
     {
@@ -238,6 +361,15 @@ fn operand(
                 );
             }
             zero.data
+        } else if let Some(format) = float8 {
+            match ctx.resolve_float8(&dq.inputs[2])? {
+                Some((zero, zero_format))
+                    if zero_format == format && ctx.shape_of(zero) == scale_shape =>
+                {
+                    zero
+                }
+                _ => return Ok(None),
+            }
         } else {
             let zero = ctx.resolve(&dq.inputs[2])?;
             if ctx.dtype_of(zero) != ctx.dtype_of(data) || ctx.shape_of(zero) != scale_shape {
@@ -255,38 +387,84 @@ fn operand(
         shape,
         parameters,
         packed: packing,
+        float8,
     }))
 }
 
-fn binary_scales(dq: &NodeDesc) -> bool {
-    let scale = &dq.inputs[1];
-    if scale.source != Src::Initializer {
-        return false;
-    }
-    let Some(init) = &scale.init else {
-        return false;
-    };
-    let Some(bytes) = &init.owned else {
-        return false;
-    };
-    if init.dtype != FLOAT || init.count == 0 || init.count.checked_mul(4) != Some(bytes.len()) {
-        return false;
-    }
-    bytes.as_chunks::<4>().0.iter().all(|b| {
-        let bits = u32::from_ne_bytes(*b);
-        bits & 0x807fffff == 0 && (87..=167).contains(&((bits >> 23) & 0xff))
-    })
+fn binary_scale_payload(bytes: &[u8], dtype: ort::ONNXTensorElementDataType, count: usize) -> bool {
+    dtype == FLOAT
+        && count != 0
+        && count.checked_mul(4) == Some(bytes.len())
+        && bytes.as_chunks::<4>().0.iter().all(|b| {
+            let bits = u32::from_ne_bytes(*b);
+            bits & 0x807fffff == 0 && (87..=167).contains(&((bits >> 23) & 0xff))
+        })
 }
 
-fn integer_exact(pattern: &QuantizedMatMul, x: &Operand, w: &Operand) -> bool {
+fn owned_binary_scales(dq: &NodeDesc) -> bool {
+    let scale = &dq.inputs[1];
+    scale.is_constant_initializer()
+        && scale.init.as_ref().is_some_and(|init| {
+            init.owned
+                .as_ref()
+                .is_some_and(|bytes| binary_scale_payload(bytes, init.dtype, init.count))
+        })
+}
+
+fn binary_scales(ctx: &mut TranslationContext, dq: &NodeDesc) -> Result<bool, MlxError> {
+    let scale = &dq.inputs[1];
+    if !scale.is_constant_initializer() {
+        return Ok(false);
+    }
+    if let Some(fact) = ctx.binary_scale_fact(scale) {
+        return Ok(fact);
+    }
+    let fact = if scale.source == Src::Initializer {
+        owned_binary_scales(dq)
+    } else {
+        // Exact immutable boundary input, read while Compute owns its context.
+        let host = ctx.raw_host(scale)?;
+        if host.dtype != FLOAT || host.count == 0 {
+            false
+        } else {
+            let bytes = host
+                .count
+                .checked_mul(4)
+                .ok_or("QDQ MatMul: scale byte count overflows")?;
+            if host.data.is_null() {
+                return Err("QDQ MatMul: nonempty immutable scale input has null storage".into());
+            }
+            ctx.validate_host_input_extent(scale, bytes, "QDQ immutable scale storage")?;
+            binary_scale_payload(
+                unsafe { std::slice::from_raw_parts(host.data.cast(), bytes) },
+                host.dtype,
+                host.count,
+            )
+        }
+    };
+    ctx.remember_binary_scale_fact(scale, fact);
+    Ok(fact)
+}
+
+fn integer_exact(
+    ctx: &mut TranslationContext,
+    pattern: &QuantizedMatMul,
+    x: &Operand,
+    w: &Operand,
+    trans_a: bool,
+    trans_b: bool,
+) -> Result<bool, MlxError> {
     // Each centered int8/uint8 value is in [-255,255]. For K<=256 every partial sum's
     // absolute value is <=16,646,400<2^24, hence exact in int32 AND float32. Binary
     // scales in [2^-40,2^40] keep every scaled product/partial normal and finite.
-    (0..=256).contains(&x.shape[1])
-        && x.parameters.strides[1] == 0
-        && w.parameters.strides[1] == 0
-        && pattern.x.as_ref().is_some_and(binary_scales)
-        && binary_scales(&pattern.w)
+    Ok((0..=256).contains(&x.shape[usize::from(!trans_a)])
+        && x.parameters.strides[usize::from(!trans_a)] == 0
+        && w.parameters.strides[1 + usize::from(trans_b)] == 0
+        && match &pattern.x {
+            Some(dq) => binary_scales(ctx, dq)?,
+            None => false,
+        }
+        && binary_scales(ctx, &pattern.w)?)
 }
 
 const HEADER: &str = r#"
@@ -314,11 +492,16 @@ const SOURCE: &str = r#"
     bool compensated = true;
     int isum = 0;
     for (uint k = lane; k < K; k += 32) {
-        size_t xp = size_t(row / XD0) * XS0 + size_t(k / XD1) * XS1;
-        size_t wp = size_t(expert / WD0) * WS0 + size_t(k / WD1) * WS1
-                  + size_t(col / WD2) * WS2;
-        size_t xi = size_t(row) * K + k;
-        size_t wi = (size_t(expert) * K + k) * N + col;
+        uint xr = TRANS_A ? k : row;
+        uint xc = TRANS_A ? row : k;
+        uint wr = TRANS_B ? col : k;
+        uint wc = TRANS_B ? k : col;
+        size_t xp = size_t(xr / XD0) * XS0 + size_t(xc / XD1) * XS1;
+        size_t wp = size_t(expert / WD0) * WS0 + size_t(wr / WD1) * WS1
+                  + size_t(wc / WD2) * WS2;
+        size_t xi = TRANS_A ? size_t(k) * M + row : size_t(row) * K + k;
+        size_t wi = TRANS_B ? (size_t(expert) * N + col) * K + k
+                           : (size_t(expert) * K + k) * N + col;
         int aq = 0;
         int az = 0;
         if (X_QUANT) {
@@ -343,7 +526,7 @@ const SOURCE: &str = r#"
         } else {
             // Separate, precise FP32 DQ rounding occurs before the dot, never outside it.
             float ax = X_QUANT ? precise::fma(float(a), xscale[xp], 0.0f)
-                               : float(x[size_t(row) * K + k]);
+                               : float(x[xi]);
             float bw = precise::fma(float(b), wscale[wp], 0.0f);
             sum = precise::fma(ax, bw, sum);
             if ((X_PACKED || W_PACKED) && compensated) {
@@ -382,42 +565,521 @@ const SOURCE: &str = r#"
         if (valid) { sum = result; }
     }
     if (INTEGER) {
-        size_t xp = size_t(row / XD0) * XS0;
-        size_t wp = size_t(expert / WD0) * WS0 + size_t(col / WD2) * WS2;
+        size_t xp = TRANS_A ? size_t(row / XD1) * XS1 : size_t(row / XD0) * XS0;
+        size_t wp = size_t(expert / WD0) * WS0
+                  + (TRANS_B ? size_t(col / WD1) * WS1 : size_t(col / WD2) * WS2);
         sum = (float(isum) * xscale[xp]) * wscale[wp];
     }
     if (lane == 0) { y[out] = sum; }
 "#;
 
+struct Product<'a> {
+    pattern: &'a QuantizedMatMul,
+    x: &'a Operand,
+    w: &'a Operand,
+    m: i32,
+    k: i32,
+    n: i32,
+    trans_a: bool,
+    trans_b: bool,
+    routing: Option<&'a Routing>,
+}
+
+fn has_zero(dq: &NodeDesc) -> bool {
+    dq.inputs.get(2).is_some_and(|r| r.source != Src::Absent)
+}
+
+impl Product<'_> {
+    fn weight_rounding_header(&self) -> String {
+        let dtype = self.pattern.weight_cast.unwrap_or(F32);
+        let ty = match dtype {
+            mlx::mlx_dtype__MLX_FLOAT16 => "half",
+            mlx::mlx_dtype__MLX_BFLOAT16 => "bfloat",
+            _ => "float",
+        };
+        format!("inline float mlx_weight_round(float v) {{ return float({ty}(v)); }}\n")
+    }
+
+    fn operands(&self) -> [mlx::mlx_array; 6] {
+        [
+            self.x.data,
+            self.w.data,
+            self.x.scale,
+            self.w.scale,
+            self.x.zero,
+            self.w.zero,
+        ]
+    }
+
+    fn weight_only_header(&self) -> String {
+        let Parameters {
+            strides: [ws0, ws1, ws2],
+            divisors: [wd0, wd1, wd2],
+        } = self.w.parameters;
+        let (m, k, n) = (self.m, self.k, self.n);
+        let (ta, tb) = (i32::from(self.trans_a), i32::from(self.trans_b));
+        let wz = i32::from(has_zero(&self.pattern.w));
+        let (decoder, value, zero) = match self.w.float8 {
+            Some(format) => (
+                format.metal() + &self.weight_rounding_header(),
+                "mlx_fp8(uint(w[i]))",
+                "mlx_fp8(uint(zero[p]))",
+            ),
+            None => (String::new(), "int(w[i])", "int(zero[p])"),
+        };
+        let neutral = if self.w.float8.is_some() { "0.0f" } else { "0" };
+        format!(
+            r#"
+#include <metal_simdgroup_matrix>
+{decoder}
+template <typename X, typename S, typename Z>
+inline float mlx_weight_x(X x, S, Z, uint row, uint k) {{
+    size_t i = {ta} ? size_t(k) * {m} + row : size_t(row) * {k} + k;
+    return float(x[i]);
+}}
+template <typename W, typename S, typename Z>
+inline float mlx_weight_w(W w, S scale, Z zero, uint expert, uint k, uint col) {{
+    uint wr = {tb} ? col : k, wc = {tb} ? k : col;
+    size_t p = size_t(expert / {wd0}) * {ws0} + size_t(wr / {wd1}) * {ws1}
+             + size_t(wc / {wd2}) * {ws2};
+    size_t i = {tb} ? (size_t(expert) * {n} + col) * {k} + k
+                   : (size_t(expert) * {k} + k) * {n} + col;
+    return {round_open}precise::fma(float({value} - ({wz} ? {zero} : {neutral})), scale[p], -0.0f){round_close};
+}}
+"#,
+            round_open = if self.w.float8.is_some() {
+                "mlx_weight_round("
+            } else {
+                ""
+            },
+            round_close = if self.w.float8.is_some() { ")" } else { "" },
+        )
+    }
+
+    fn simd_templates(&self, exact: bool) -> Vec<(&'static str, i32)> {
+        vec![
+            ("M", self.m),
+            ("K", self.k),
+            ("N", self.n),
+            ("S", self.routing.map_or(1, |r| r.selections)),
+            ("GROUPED", i32::from(self.routing.is_some())),
+            ("TRANS_A", i32::from(self.trans_a)),
+            ("TRANS_B", i32::from(self.trans_b)),
+            ("X_QUANT", i32::from(self.pattern.x.is_some())),
+            ("X_PACKED", self.x.packed),
+            ("W_PACKED", self.w.packed),
+            ("INTEGER", i32::from(exact)),
+            (
+                "X_ZERO",
+                i32::from(self.pattern.x.as_ref().is_some_and(has_zero)),
+            ),
+            ("W_ZERO", i32::from(has_zero(&self.pattern.w))),
+            ("XS0", self.x.parameters.strides[0]),
+            ("XS1", self.x.parameters.strides[1]),
+            ("XD0", self.x.parameters.divisors[0]),
+            ("XD1", self.x.parameters.divisors[1]),
+            ("WS0", self.w.parameters.strides[0]),
+            ("WS1", self.w.parameters.strides[1]),
+            ("WS2", self.w.parameters.strides[2]),
+            ("WD0", self.w.parameters.divisors[0]),
+            ("WD1", self.w.parameters.divisors[1]),
+            ("WD2", self.w.parameters.divisors[2]),
+        ]
+    }
+
+    /// Vectorized FP8 decode GEMV for few activation rows; `None` defers to the tiled reader.
+    fn float8_gemv(
+        &self,
+        ctx: &mut TranslationContext,
+        shape: &[i32],
+    ) -> Result<Option<(mlx::mlx_array, &'static str)>, MlxError> {
+        let Some(format) = self.w.float8 else {
+            return Ok(None);
+        };
+        let grouped = self.routing.is_some();
+        let selections = self.routing.map_or(1, |r| r.selections);
+        let routes = self.m * selections;
+        let aligned = if self.trans_b {
+            self.k % 8 == 0
+        } else {
+            self.n % 4 == 0
+        };
+        if self.trans_a || !aligned || routes > if grouped { 16 } else { 8 } {
+            return Ok(None);
+        }
+        let Parameters {
+            strides: [ws0, ws1, ws2],
+            divisors: [wd0, wd1, wd2],
+        } = self.w.parameters;
+        // Four rows per threadgroup keeps the K-contiguous accumulators in registers.
+        let (z, tile_m) = match (grouped, self.trans_b) {
+            (true, _) => (routes, 1),
+            (false, true) => ((self.m - 1) / 4 + 1, self.m.min(4)),
+            (false, false) => (1, self.m),
+        };
+        let lanes = if self.trans_b { 8 } else { 4 };
+        let mut templates = vec![
+            ("M", self.m),
+            ("K", self.k),
+            ("N", self.n),
+            ("S", selections),
+            ("GROUPED", i32::from(grouped)),
+            ("TILE_M", tile_m),
+            ("W_ZERO", i32::from(has_zero(&self.pattern.w))),
+            ("CHUNK_SCALE", i32::from(ws2 == 0 || wd2 % lanes == 0)),
+            ("WS0", ws0),
+            ("WS1", ws1),
+            ("WS2", ws2),
+            ("WD0", wd0),
+            ("WD1", wd1),
+            ("WD2", wd2),
+        ];
+        let header = format.metal() + &self.weight_rounding_header();
+        let indices = self
+            .routing
+            .map_or_else(|| ctx.scalar_i32(0), |r| r.indices);
+        let inputs = [
+            ("x", self.x.data),
+            ("w", self.w.data),
+            ("wscale", self.w.scale),
+            ("wzero", self.w.zero),
+            ("indices", indices),
+        ];
+        if self.trans_b {
+            const ROWS: i32 = 4;
+            const SIMDGROUPS: i32 = 2;
+            templates.extend([("ROWS", ROWS), ("SIMDGROUPS", SIMDGROUPS)]);
+            let groups = (self.n - 1) / (ROWS * SIMDGROUPS) + 1;
+            let y = Kernel {
+                name: c"mlx_fp8_gemv_k",
+                source: include_str!("matmul/fp8_gemv_k.metal"),
+                header: &header,
+                templates: &templates,
+                shape,
+                dtype: F32,
+                grid: [groups * 32 * SIMDGROUPS, 1, z],
+                group: [32 * SIMDGROUPS, 1, 1],
+            }
+            .run(ctx, &inputs)?;
+            return Ok(Some((y, "mlx_fp8_gemv_k")));
+        }
+        const SIMDGROUPS: i32 = 8;
+        let groups = (self.n - 1) / 128 + 1;
+        // Split K across threadgroups until the GPU has enough independent row streams.
+        let split = (256 / (groups * z)).clamp(1, (self.k / (SIMDGROUPS * 16)).max(1));
+        templates.extend([("SIMDGROUPS", SIMDGROUPS), ("SPLIT", split)]);
+        let partial_shape = [split, routes, self.n];
+        let y = Kernel {
+            name: c"mlx_fp8_gemv_n",
+            source: include_str!("matmul/fp8_gemv_n.metal"),
+            header: &header,
+            templates: &templates,
+            shape: if split == 1 { shape } else { &partial_shape },
+            dtype: F32,
+            grid: [groups * 32, split * SIMDGROUPS, z],
+            group: [32, SIMDGROUPS, 1],
+        }
+        .run(ctx, &inputs)?;
+        let y = if split == 1 {
+            y
+        } else {
+            let sum = ctx.emit(|res, s| unsafe { mlx::mlx_sum_axis(res, y, 0, false, s) })?;
+            ctx.reshape(sum, shape)?
+        };
+        Ok(Some((y, "mlx_fp8_gemv_n")))
+    }
+
+    /// Prefill: decode the FP8 weight once per run on GPU, then use MLX's dense GEMM.
+    fn float8_decoded_matmul(
+        &self,
+        ctx: &mut TranslationContext,
+    ) -> Result<Option<mlx::mlx_array>, MlxError> {
+        let Some(format) = self.w.float8 else {
+            return Ok(None);
+        };
+        if self.routing.is_some() {
+            return Ok(None);
+        }
+        let Parameters {
+            strides: [ws0, ws1, ws2],
+            divisors: [wd0, wd1, wd2],
+        } = self.w.parameters;
+        let (rows, cols) = (self.w.shape[0], self.w.shape[1]);
+        let vec = if cols % 4 == 0 { 4 } else { 1 };
+        let header = format.metal();
+        let weight = Kernel {
+            name: c"mlx_fp8_dequant",
+            source: include_str!("matmul/fp8_dequant.metal"),
+            header: &header,
+            templates: &[
+                ("R1", rows),
+                ("C", cols),
+                ("VEC", vec),
+                ("W_ZERO", i32::from(has_zero(&self.pattern.w))),
+                ("WS0", ws0),
+                ("WS1", ws1),
+                ("WS2", ws2),
+                ("WD0", wd0),
+                ("WD1", wd1),
+                ("WD2", wd2),
+            ],
+            shape: &self.w.shape,
+            dtype: self.pattern.weight_cast.unwrap_or(F32),
+            grid: [cols / vec, rows, 1],
+            group: [64.min(cols / vec), 1, 1],
+        }
+        .run(
+            ctx,
+            &[
+                ("w", self.w.data),
+                ("wscale", self.w.scale),
+                ("wzero", self.w.zero),
+            ],
+        )?;
+        let weight = if self.trans_b {
+            ctx.transpose(weight, &[1, 0])?
+        } else {
+            weight
+        };
+        let x = if self.trans_a {
+            ctx.transpose(self.x.data, &[1, 0])?
+        } else {
+            self.x.data
+        };
+        Ok(Some(ctx.emit(|res, s| unsafe {
+            mlx::mlx_matmul(res, x, weight, s)
+        })?))
+    }
+
+    fn compute(
+        &self,
+        ctx: &mut TranslationContext,
+        shape: &[i32],
+        total: i32,
+    ) -> Result<Option<(mlx::mlx_array, Option<&'static str>)>, MlxError> {
+        if total == 0 || self.k == 0 {
+            return Ok(Some((ctx.zeros(shape, F32)?, None)));
+        }
+        if self.w.float8.is_some() {
+            if self.pattern.x.is_some() {
+                return Ok(None);
+            }
+            if let Some((y, path)) = self.float8_gemv(ctx, shape)? {
+                return Ok(Some((y, Some(path))));
+            }
+            if self.m > FLOAT8_TILED_ROWS
+                && let Some(y) = self.float8_decoded_matmul(ctx)?
+            {
+                return Ok(Some((y, Some("mlx_fp8_dequant_matmul"))));
+            }
+        }
+        let exact = integer_exact(
+            ctx,
+            self.pattern,
+            self.x,
+            self.w,
+            self.trans_a,
+            self.trans_b,
+        )?;
+        // Retain the proven-integer/compensated paths for doubly quantized and packed4 inputs.
+        if self.pattern.x.is_none() && self.w.packed == 0 {
+            let header = self.weight_only_header();
+            if let Some((y, kind)) = (fused::Matmul {
+                operands: self.operands(),
+                m: self.m,
+                k: self.k,
+                n: self.n,
+                routing: self.routing,
+                k_contiguous: self.trans_b,
+                header: &header,
+                shape,
+                dtype: F32,
+            })
+            .run(ctx)?
+            {
+                return Ok(Some((
+                    y,
+                    Some(match (kind, self.w.float8.is_some()) {
+                        (KernelKind::Matvec, false) => "mlx_qdq_matvec",
+                        (KernelKind::Tiled, false) => "mlx_qdq_tiled_matmul",
+                        (KernelKind::Matvec, true) => "mlx_fp8_matvec",
+                        (KernelKind::Tiled, true) => "mlx_fp8_tiled_matmul",
+                    }),
+                )));
+            }
+        }
+        if self.w.float8.is_some() {
+            return Ok(None);
+        }
+        let Some(threads) = total.checked_mul(32) else {
+            return Ok(None);
+        };
+        let indices = self
+            .routing
+            .map_or_else(|| ctx.scalar_i32(0), |r| r.indices);
+        let y = Kernel {
+            name: c"mlx_qdq_matmul",
+            source: SOURCE,
+            header: HEADER,
+            templates: &self.simd_templates(exact),
+            shape,
+            dtype: F32,
+            grid: [threads, 1, 1],
+            group: [threads.min(256), 1, 1],
+        }
+        .run(
+            ctx,
+            &[
+                ("x", self.x.data),
+                ("w", self.w.data),
+                ("xscale", self.x.scale),
+                ("wscale", self.w.scale),
+                ("xzero", self.x.zero),
+                ("wzero", self.w.zero),
+                ("indices", indices),
+            ],
+        )?;
+        let packed = self.x.packed != 0 || self.w.packed != 0;
+        let path = match (packed, exact) {
+            (true, true) => "mlx_qdq_packed4_integer_matmul",
+            (true, false) => "mlx_qdq_packed4_matmul",
+            (false, true) => "mlx_qdq_integer_matmul",
+            (false, false) => "mlx_qdq_matmul",
+        };
+        Ok(Some((y, Some(path))))
+    }
+}
+
+pub(super) fn block_fp8(
+    ctx: &mut TranslationContext,
+    node: &NodeDesc,
+    activation: mlx::mlx_array,
+) -> Result<bool, MlxError> {
+    if !metal::is_gpu(ctx)? {
+        return Ok(false);
+    }
+    let mut dq = NodeDesc::new(
+        "DequantizeLinear".into(),
+        String::new(),
+        21,
+        CompileShapeSafety::EagerOnly {
+            reason: EAGER_REASON,
+        },
+    );
+    dq.inputs = node.inputs[1..3].to_vec();
+    dq.ints.insert("axis".into(), 1);
+    dq.ints.insert(
+        "block_size".into(),
+        node.ints.get("block_size").copied().unwrap_or(128),
+    );
+    let w = operand(ctx, &dq, true)?.ok_or_else(||
+        "MatMulBlockQuantizedFp8Weight: invalid FP8 block layout; supply E4M3FN [N,K] weights and FP32 [N,ceil(K/block_size)] scales".to_string())?;
+    let dtype = ctx.dtype_of(activation);
+    let original = ctx.shape_of(activation);
+    let k = *original
+        .last()
+        .ok_or("MatMulBlockQuantizedFp8Weight: A requires rank >= 1")?;
+    let m = original[..original.len() - 1]
+        .iter()
+        .try_fold(1i32, |n, &d| n.checked_mul(d))
+        .ok_or("MatMulBlockQuantizedFp8Weight: flattened activation rows exceed i32")?;
+    let n = w.shape[0];
+    let x = Operand {
+        data: ctx.contiguous(activation)?,
+        shape: vec![m, k],
+        scale: ctx.scalar_f32(1.0),
+        zero: ctx.scalar_i32(0),
+        parameters: Parameters::scalar(),
+        packed: 0,
+        float8: None,
+    };
+    let pattern = QuantizedMatMul {
+        x: None,
+        w: dq,
+        weight_cast: Some(dtype),
+        weight_transposed: false,
+    };
+    let total = m
+        .checked_mul(n)
+        .ok_or("MatMulBlockQuantizedFp8Weight: output elements exceed i32")?;
+    let Some((y, path)) = (Product {
+        pattern: &pattern,
+        x: &x,
+        w: &w,
+        m,
+        k,
+        n,
+        trans_a: false,
+        trans_b: true,
+        routing: None,
+    })
+    .compute(ctx, &[m, n], total)?
+    else {
+        return Err("MatMulBlockQuantizedFp8Weight: GPU product geometry is unsupported; check weight dimensions".into());
+    };
+    let mut y = ctx.astype(y, dtype)?;
+    if node.inputs.get(4).is_some_and(|r| r.source != Src::Absent) {
+        let bias = ctx.resolve(&node.inputs[4])?;
+        y = ctx.binary(mlx::mlx_add, y, bias)?;
+    }
+    let mut output = original[..original.len() - 1].to_vec();
+    output.push(n);
+    y = ctx.reshape(y, &output)?;
+    if let Some(path) = path {
+        ctx.mark_fast(path);
+    }
+    ctx.bind(&node.outputs[0], y);
+    Ok(true)
+}
+
 pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<bool, MlxError> {
     let Some(pattern) = &node.qdq else {
         return Ok(false);
     };
-    let mut device = unsafe { mlx::mlx_device_new() };
-    let mut kind = mlx::mlx_device_type__MLX_CPU;
-    let mut rc = unsafe { mlx::mlx_stream_get_device(&mut device, ctx.stream()) };
-    if rc == 0 {
-        rc = unsafe { mlx::mlx_device_get_type(&mut kind, device) };
-    }
-    unsafe { mlx::mlx_device_free(device) };
-    if rc != 0 {
-        return Err("QDQ MatMul: cannot inspect MLX stream device".into());
-    }
-    if kind != mlx::mlx_device_type__MLX_GPU {
+    if !metal::is_gpu(ctx)? {
         return Ok(false);
     }
     let Some(w) = operand(ctx, &pattern.w, true)? else {
         return Ok(false);
     };
-    let x = if let Some(dq) = &pattern.x {
-        let Some(x) = operand(ctx, dq, false)? else {
-            return Ok(false);
-        };
+    if pattern.weight_transposed && w.shape.len() != 2
+        || node.op_type == "GroupedMatMul" && node.outputs[0].otype != FLOAT
+    {
+        return Ok(false);
+    }
+    let mut leading = None;
+    let quantized_x = if let Some(dq) = &pattern.x {
+        operand(ctx, dq, false)?
+    } else {
+        None
+    };
+    if pattern.x.is_some() && quantized_x.is_none() && w.float8.is_none() {
+        return Ok(false);
+    }
+    // Resolve ordinary DQ output for FP8 activations, rather than reading codes as integers.
+    let x = if let Some(x) = quantized_x {
         x
     } else {
-        let data = ctx.resolve(&node.inputs[0])?;
-        let shape = ctx.shape_of(data);
-        if shape.len() != 2 || ctx.dtype_of(data) != F32 {
+        let mut data = ctx.resolve(&node.inputs[0])?;
+        let mut shape = ctx.shape_of(data);
+        if ctx.dtype_of(data) != F32
+            && (w.float8.is_none() || pattern.weight_cast != Some(ctx.dtype_of(data)))
+        {
+            return Ok(false);
+        }
+        if shape.len() > 2 && node.op_type == "MatMul" && w.float8.is_some() {
+            let k = shape[shape.len() - 1];
+            let Some(m) = shape[..shape.len() - 1]
+                .iter()
+                .try_fold(1i32, |acc, &d| acc.checked_mul(d))
+            else {
+                return Ok(false);
+            };
+            leading = Some(shape[..shape.len() - 1].to_vec());
+            shape = vec![m, k];
+            data = ctx.reshape(data, &shape)?;
+        }
+        if shape.len() != 2 {
             return Ok(false);
         }
         Operand {
@@ -427,16 +1089,24 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
             shape,
             parameters: Parameters::scalar(),
             packed: 0,
+            float8: None,
         }
     };
     let grouped = node.op_type == "GroupedMatMul";
     if w.shape.len() != if grouped { 3 } else { 2 } {
         return Ok(false);
     }
-    let (m, k) = (x.shape[0], x.shape[1]);
-    let n = *w.shape.last().expect("rank checked");
-    let mut indices = ctx.scalar_i32(0);
-    let mut selections = 1;
+    let gemm = node.op_type == "Gemm";
+    let trans_a = gemm && node.ints.get("transA").copied().unwrap_or(0) != 0;
+    let trans_b = ((grouped || gemm) && node.ints.get("transB").copied().unwrap_or(0) != 0)
+        ^ pattern.weight_transposed;
+    let (m, k) = (
+        x.shape[usize::from(trans_a)],
+        x.shape[usize::from(!trans_a)],
+    );
+    let rank = w.shape.len();
+    let n = w.shape[rank - 1 - usize::from(trans_b)];
+    let wk = w.shape[rank - 2 + usize::from(trans_b)];
     let bias = if grouped && node.inputs.get(3).is_some_and(|r| r.source != Src::Absent) {
         let b = ctx.resolve(&node.inputs[3])?;
         if ctx.dtype_of(b) != F32 {
@@ -446,178 +1116,80 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
     } else {
         None
     };
-    if grouped {
-        indices = ctx.resolve(&node.inputs[2])?;
+    let routing = if grouped {
+        let indices = ctx.resolve(&node.inputs[2])?;
         let shape = ctx.shape_of(indices);
         let wide = |s: &[i32]| s.iter().copied().map(i64::from).collect::<Vec<_>>();
+        let canonical_w = if trans_b {
+            vec![w.shape[0], w.shape[2], w.shape[1]]
+        } else {
+            w.shape.clone()
+        };
         super::matmul::grouped_geometry(
             &wide(&x.shape),
-            &wide(&w.shape),
+            &wide(&canonical_w),
             &wide(&shape),
             bias.map(|b| wide(&ctx.shape_of(b))).as_deref(),
             None,
         )?;
-        if !matches!(
-            ctx.dtype_of(indices),
-            mlx::mlx_dtype__MLX_INT32 | mlx::mlx_dtype__MLX_INT64
-        ) {
-            return Err("QDQ GroupedMatMul: indices must be int32 or int64".into());
+        Some(fused::read_routing(ctx, &node.inputs[2], w.shape[0])?)
+    } else {
+        if k != wk {
+            return Err(format!(
+                "QDQ {}: activation reduction dimension {k} differs from weight dimension {wk}; check transA/transB and the original DequantizeLinear layout",
+                node.op_type
+            ));
         }
-        let values = ctx.read_ints_eval(&node.inputs[2])?;
-        if values.len() != (i64::from(shape[0]) * i64::from(shape[1])) as usize
-            || values.iter().any(|&i| i < 0 || i >= i64::from(w.shape[0]))
-        {
-            return Err("QDQ GroupedMatMul: group_indices values must be in [0,G)".into());
-        }
-        indices = ctx.contiguous(indices)?;
-        selections = shape[1];
-    } else if k != w.shape[0] {
-        return Err("QDQ MatMul: reduction dimensions differ".into());
-    }
+        None
+    };
+    let selections = routing.as_ref().map_or(1, |r| r.selections);
     let shape = if grouped {
         vec![m, selections, n]
     } else {
         vec![m, n]
     };
-    let total = m
-        .checked_mul(selections)
-        .and_then(|v| v.checked_mul(n))
-        .ok_or("QDQ MatMul: output exceeds int32 indexing")?;
-    let Some(threads) = total.checked_mul(32) else {
+    let Some(total) = m.checked_mul(selections).and_then(|v| v.checked_mul(n)) else {
         return Ok(false);
     };
-    let exact = integer_exact(pattern, &x, &w);
-    let mut y = if total == 0 || k == 0 {
-        ctx.zeros(&shape, F32)?
-    } else {
-        let mut inputs = VectorArray::new();
-        for a in [x.data, w.data, x.scale, w.scale, x.zero, w.zero, indices] {
-            // MLX emits scalar references for rank-0 arguments; this shader uses pointers.
-            let a = if ctx.ndim(a) == 0 {
-                ctx.reshape(a, &[1])?
-            } else {
-                a
-            };
-            inputs.append(a);
-        }
-        let names = super::selective_scan::VecString::new(&[
-            "x", "w", "xscale", "wscale", "xzero", "wzero", "indices",
-        ])?;
-        let outputs = super::selective_scan::VecString::new(&["y"])?;
-        let source = CString::new(SOURCE).expect("static shader has no NUL");
-        let header = CString::new(HEADER).expect("static shader header has no NUL");
-        let kernel = unsafe {
-            mlx::mlx_fast_metal_kernel_new(
-                c"mlx_qdq_matmul".as_ptr(),
-                names.as_raw(),
-                outputs.as_raw(),
-                source.as_ptr(),
-                header.as_ptr(),
-                true,
-                false,
-            )
-        };
-        if kernel.ctx.is_null() {
-            return Err("QDQ MatMul: cannot create Metal kernel".into());
-        }
-        let config = unsafe { mlx::mlx_fast_metal_kernel_config_new() };
-        if config.ctx.is_null() {
-            unsafe { mlx::mlx_fast_metal_kernel_free(kernel) };
-            return Err("QDQ MatMul: cannot create Metal kernel configuration".into());
-        }
-        let mut rc = 0;
-        for (name, value) in [
-            ("M", m),
-            ("K", k),
-            ("N", n),
-            ("S", selections),
-            ("GROUPED", i32::from(grouped)),
-            ("X_QUANT", i32::from(pattern.x.is_some())),
-            ("X_PACKED", x.packed),
-            ("W_PACKED", w.packed),
-            ("INTEGER", i32::from(exact)),
-            (
-                "X_ZERO",
-                i32::from(
-                    pattern
-                        .x
-                        .as_ref()
-                        .is_some_and(|d| d.inputs.get(2).is_some_and(|r| r.source != Src::Absent)),
-                ),
-            ),
-            (
-                "W_ZERO",
-                i32::from(
-                    pattern
-                        .w
-                        .inputs
-                        .get(2)
-                        .is_some_and(|r| r.source != Src::Absent),
-                ),
-            ),
-            ("XS0", x.parameters.strides[0]),
-            ("XS1", x.parameters.strides[1]),
-            ("XD0", x.parameters.divisors[0]),
-            ("XD1", x.parameters.divisors[1]),
-            ("WS0", w.parameters.strides[0]),
-            ("WS1", w.parameters.strides[1]),
-            ("WS2", w.parameters.strides[2]),
-            ("WD0", w.parameters.divisors[0]),
-            ("WD1", w.parameters.divisors[1]),
-            ("WD2", w.parameters.divisors[2]),
-        ] {
-            let name = CString::new(name).expect("template name has no NUL");
-            rc |= unsafe {
-                mlx::mlx_fast_metal_kernel_config_add_template_arg_int(config, name.as_ptr(), value)
-            };
-        }
-        rc |= unsafe {
-            mlx::mlx_fast_metal_kernel_config_add_output_arg(
-                config,
-                shape.as_ptr(),
-                shape.len(),
-                F32,
-            )
-        };
-        rc |= unsafe { mlx::mlx_fast_metal_kernel_config_set_grid(config, threads, 1, 1) };
-        rc |= unsafe {
-            mlx::mlx_fast_metal_kernel_config_set_thread_group(config, threads.min(256), 1, 1)
-        };
-        let mut result = VectorArray::new();
-        if rc == 0 {
-            rc = unsafe {
-                mlx::mlx_fast_metal_kernel_apply(
-                    result.as_mut_ptr(),
-                    kernel,
-                    inputs.as_raw(),
-                    config,
-                    ctx.stream(),
-                )
-            };
-        }
-        unsafe {
-            mlx::mlx_fast_metal_kernel_config_free(config);
-            mlx::mlx_fast_metal_kernel_free(kernel);
-        }
-        if rc != 0 || result.size() != 1 {
-            return Err("QDQ MatMul: Metal kernel dispatch failed".into());
-        }
-        ctx.keep(result.get(0))
+    let mut effective_pattern = pattern.as_ref().clone();
+    if x.float8.is_none() && !integer8(ctx.dtype_of(x.data)) {
+        effective_pattern.x = None;
+    }
+    let Some((mut y, path)) = (Product {
+        pattern: &effective_pattern,
+        x: &x,
+        w: &w,
+        m,
+        k,
+        n,
+        trans_a,
+        trans_b,
+        routing: routing.as_ref(),
+    })
+    .compute(ctx, &shape, total)?
+    else {
+        return Ok(false);
     };
     if let Some(b) = bias {
+        let indices = routing.as_ref().expect("grouped routing").indices;
         let selected = ctx.emit(|res, s| unsafe { mlx::mlx_take_axis(res, b, indices, 0, s) })?;
         y = ctx.binary(mlx::mlx_add, y, selected)?;
     }
-    if total != 0 && k != 0 {
-        ctx.mark_fast(if (x.packed != 0 || w.packed != 0) && exact {
-            "mlx_qdq_packed4_integer_matmul"
-        } else if x.packed != 0 || w.packed != 0 {
-            "mlx_qdq_packed4_matmul"
-        } else if exact {
-            "mlx_qdq_integer_matmul"
-        } else {
-            "mlx_qdq_matmul"
-        });
+    if gemm {
+        let dtype = super::quant::mlx_float_dtype(node.outputs[0].otype).unwrap_or(F32);
+        y = ctx.astype(y, dtype)?;
+        y = super::matmul::gemm_epilogue(ctx, node, y)?;
+    }
+    y = ctx.astype(
+        y,
+        super::quant::mlx_float_dtype(node.outputs[0].otype).unwrap_or(F32),
+    )?;
+    if let Some(mut leading) = leading {
+        leading.push(n);
+        y = ctx.reshape(y, &leading)?;
+    }
+    if let Some(path) = path {
+        ctx.mark_fast(path);
     }
     ctx.bind(&node.outputs[0], y);
     Ok(true)
@@ -663,8 +1235,97 @@ mod tests {
         node
     }
 
+    #[test]
+    fn regional_schedule_retains_private_dependencies_inside_nested_bodies() {
+        let mut unique = NodeDesc::new(
+            "Unique".into(),
+            String::new(),
+            18,
+            CompileShapeSafety::EagerOnly {
+                reason: "data-dependent shape",
+            },
+        );
+        let mut x = reference("X");
+        x.source = Src::CtxInput;
+        unique.inputs = vec![x];
+        unique.outputs = vec![output("U")];
+        let mut math = NodeDesc::new(
+            "MatMul".into(),
+            String::new(),
+            18,
+            CompileShapeSafety::Shapeless,
+        );
+        let mut w = reference("W");
+        w.source = Src::CtxInput;
+        w.ctx_index = 1;
+        math.inputs = vec![reference("U"), w];
+        math.outputs = vec![output("M")];
+        let mut hidden = NodeDesc::new(
+            "MatMul".into(),
+            String::new(),
+            18,
+            CompileShapeSafety::Shapeless,
+        );
+        hidden.outputs = vec![output("Z")];
+        hidden.qdq = Some(Box::new(QuantizedMatMul {
+            x: None,
+            w: dq("M"),
+            weight_cast: None,
+            weight_transposed: false,
+        }));
+        let mut branch = NodeDesc::new(
+            "If".into(),
+            String::new(),
+            18,
+            CompileShapeSafety::EagerOnly {
+                reason: "body is not an internal pure region",
+            },
+        );
+        branch.outputs = vec![OutRef {
+            external: true,
+            ..output("Y")
+        }];
+        branch.subgraphs.push(crate::engine::SubgraphDesc {
+            local_initializer_names: Vec::new(),
+            attr_name: "then_branch".into(),
+            input_names: vec![],
+            output_names: vec!["Z".into()],
+            nodes: vec![hidden],
+        });
+        let mut nodes = vec![unique, math, branch];
+        let schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
+        assert_eq!(
+            schedule.captured_outputs(),
+            ["M"],
+            "body-private DQ operands retain a prefix value without an explicit node input or body return"
+        );
+        nodes[2].subgraphs[0].input_names.push("M".into());
+        assert!(
+            crate::regional::Schedule::build_for_test(&nodes).is_none(),
+            "a body-local formal shadows the private dependency's outer spelling"
+        );
+        nodes[2].subgraphs[0].input_names.clear();
+        nodes[2].subgraphs[0].nodes[0]
+            .qdq
+            .as_mut()
+            .unwrap()
+            .w
+            .inputs[0]
+            .source = Src::Initializer;
+        assert!(
+            crate::regional::Schedule::build_for_test(&nodes).is_none(),
+            "private initializer refs never capture a same-named outer intermediate"
+        );
+        nodes[2].subgraphs[0].nodes[0].qdq = None;
+        assert!(
+            crate::regional::Schedule::build_for_test(&nodes).is_none(),
+            "removing the private reference leaves no live prefix output"
+        );
+    }
+
     fn scalar_scale(node: &mut NodeDesc, value: f32) {
-        let owned = Arc::new(value.to_ne_bytes().to_vec());
+        let owned: Arc<crate::host_bytes::HostBytes> =
+            Arc::new(value.to_ne_bytes().to_vec().into());
         node.inputs[1].source = Src::Initializer;
         node.inputs[1].init = Some(InitData {
             data: owned.as_ptr().cast(),
@@ -693,7 +1354,7 @@ mod tests {
         } else {
             values.iter().map(|&v| v as u8).collect()
         };
-        let owned = Arc::new(bytes);
+        let owned: Arc<crate::host_bytes::HostBytes> = Arc::new(bytes.into());
         let mut input = reference(name);
         input.source = Src::Initializer;
         input.init = Some(InitData {
@@ -715,6 +1376,7 @@ mod tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
         let values: Vec<i32> = (-8..7).collect();
         for dtype in [
@@ -748,7 +1410,7 @@ mod tests {
             ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
             ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
         ];
-        for grouped in [false, true] {
+        for (grouped, transposed) in [(false, false), (false, true), (true, false), (true, true)] {
             for &at in &types {
                 for &wt in &types {
                     if crate::engine::packed4_signed(at).is_none()
@@ -764,6 +1426,7 @@ mod tests {
                             std::ptr::null(),
                             std::ptr::null_mut(),
                             stream.as_raw(),
+                            &crate::resources::OperationResources::UNMANAGED,
                         );
                         let (m, n, groups, selections) = (3, 5, if grouped { 3 } else { 1 }, 1);
                         let signed = |dtype| dtype == types[0] || dtype == types[2];
@@ -781,8 +1444,12 @@ mod tests {
                         w.inputs[0] = quantized_reference(
                             "w",
                             &wv,
-                            &if grouped {
+                            &if grouped && transposed {
+                                vec![groups.into(), n.into(), k.into()]
+                            } else if grouped {
                                 vec![groups.into(), k.into(), n.into()]
+                            } else if transposed {
+                                vec![n.into(), k.into()]
                             } else {
                                 vec![k.into(), n.into()]
                             },
@@ -793,7 +1460,14 @@ mod tests {
                         scalar_scale(&mut a, 0.25);
                         scalar_scale(&mut w, 0.125);
                         let mut node = NodeDesc::new(
-                            if grouped { "GroupedMatMul" } else { "MatMul" }.into(),
+                            if grouped {
+                                "GroupedMatMul"
+                            } else if transposed {
+                                "Gemm"
+                            } else {
+                                "MatMul"
+                            }
+                            .into(),
                             String::new(),
                             if grouped { 29 } else { 13 },
                             CompileShapeSafety::EagerOnly {
@@ -802,7 +1476,13 @@ mod tests {
                         );
                         node.inputs = vec![reference("af"), reference("wf")];
                         node.outputs = vec![output("y")];
-                        node.qdq = Some(Box::new(QuantizedMatMul { x: Some(a), w }));
+                        node.ints.insert("transB".into(), i64::from(transposed));
+                        node.qdq = Some(Box::new(QuantizedMatMul {
+                            x: Some(a),
+                            w,
+                            weight_cast: None,
+                            weight_transposed: false,
+                        }));
                         let routes = [2i32, 0, 1];
                         if grouped {
                             let indices = ctx.keep(Array::from_data(
@@ -836,8 +1516,13 @@ mod tests {
                                 for col in 0..n {
                                     let expected: i32 = (0..k)
                                         .map(|kk| {
+                                            let wi = if transposed {
+                                                (group * n + col) * k + kk
+                                            } else {
+                                                (group * k + kk) * n + col
+                                            };
                                             (av[(row * k + kk) as usize] - az)
-                                                * (wv[((group * k + kk) * n + col) as usize] - wz)
+                                                * (wv[wi as usize] - wz)
                                         })
                                         .sum();
                                     assert_eq!(
@@ -862,6 +1547,7 @@ mod tests {
             std::ptr::null(),
             std::ptr::null_mut(),
             stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
         );
         let x = [1.0f32, 2.0f32.powi(-24)];
         let indices = [2i32, 0];
@@ -903,7 +1589,12 @@ mod tests {
             reference("bias"),
         ];
         node.outputs = vec![output("y")];
-        node.qdq = Some(Box::new(QuantizedMatMul { x: None, w }));
+        node.qdq = Some(Box::new(QuantizedMatMul {
+            x: None,
+            w,
+            weight_cast: None,
+            weight_transposed: false,
+        }));
         assert!(execute(&mut ctx, &node).unwrap());
         let y = ctx.resolve(&reference("y")).unwrap();
         let y = ctx.contiguous_eval(y).unwrap();
@@ -962,22 +1653,187 @@ mod tests {
         mm.outputs = vec![output("y")];
         let mut nodes = vec![a, w, mm];
         nodes[1].outputs[0].external = true;
-        recognize(&mut nodes);
+        recognize(&mut nodes, &HashMap::new());
         assert!(nodes[2].qdq.as_ref().unwrap().x.is_some());
         assert_eq!(nodes[1].op_type, "DequantizeLinear");
         assert!(nodes[1].outputs[0].external);
         assert_eq!(nodes[2].inputs[1].name, "wf");
         nodes[2].qdq = None;
         nodes[1].domain = "com.microsoft".into();
-        recognize(&mut nodes);
+        recognize(&mut nodes, &HashMap::new());
         assert!(nodes[2].qdq.is_none());
         nodes[1].domain.clear();
         nodes[2].op_type = "GroupedMatMul".into();
         for version in [28, 30] {
             nodes[2].since_version = version;
-            recognize(&mut nodes);
+            recognize(&mut nodes, &HashMap::new());
             assert!(nodes[2].qdq.is_none());
         }
+    }
+
+    #[test]
+    fn qdq_recognition_requires_fp8_for_low_precision_weight_casts() {
+        use ort::*;
+        for weight_type in [
+            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4,
+            ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN,
+        ] {
+            for dtype in [
+                FLOAT,
+                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+            ] {
+                for op in ["MatMul", "Gemm"] {
+                    let mut nodes = vec![dq("w")];
+                    let mut weight = "wf";
+                    if dtype != FLOAT {
+                        let mut cast = NodeDesc::new(
+                            "Cast".into(),
+                            String::new(),
+                            21,
+                            CompileShapeSafety::Shapeless,
+                        );
+                        cast.inputs = vec![reference(weight)];
+                        cast.outputs = vec![output("wl")];
+                        cast.outputs[0].otype = dtype;
+                        nodes.push(cast);
+                        weight = "wl";
+                    }
+                    let mut transpose = NodeDesc::new(
+                        "Transpose".into(),
+                        String::new(),
+                        13,
+                        CompileShapeSafety::Shapeless,
+                    );
+                    transpose.inputs = vec![reference(weight)];
+                    transpose.outputs = vec![output("wt")];
+                    transpose.outputs[0].otype = dtype;
+                    transpose.int_arrays.insert("perm".into(), vec![1, 0]);
+                    nodes.push(transpose);
+                    let mut product =
+                        NodeDesc::new(op.into(), String::new(), 13, CompileShapeSafety::Shapeless);
+                    product.inputs = vec![reference("x"), reference("wt")];
+                    product.outputs = vec![output("y")];
+                    product.outputs[0].otype = dtype;
+                    nodes.push(product);
+                    recognize(&mut nodes, &HashMap::from([("w".into(), weight_type)]));
+                    let product = nodes.last().unwrap();
+                    let supported = dtype == FLOAT
+                        || weight_type
+                            == ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;
+                    assert_eq!(product.qdq.is_some(), supported);
+                    assert_eq!(
+                        matches!(
+                            product.compile_shape_safety,
+                            CompileShapeSafety::EagerOnly { .. }
+                        ),
+                        supported,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qdq_large_binary_scale_facts_preserve_false_values_and_reject_mutable_aliases() {
+        let stream = Stream::new_default_cpu();
+        // Direct-handler fixtures retain every owned binding until after Plan.
+        let mut retained_bindings = Vec::new();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        for (slot, (name, tail, expected)) in [
+            ("good", 0.5f32, true),
+            ("nonbinary", 0.3, false),
+            ("nan", f32::NAN, false),
+            ("zero", 0.0, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut values = vec![0.5f32; 1024];
+            values[1023] = tail;
+            let owned: Arc<crate::host_bytes::HostBytes> = Arc::new(
+                values
+                    .into_iter()
+                    .flat_map(f32::to_ne_bytes)
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+            let mut node = dq(name);
+            node.inputs[1].source = Src::Initializer;
+            node.inputs[1].init = Some(InitData {
+                data: owned.as_ptr().cast(),
+                shape: vec![1024],
+                dtype: FLOAT,
+                count: 1024,
+                owned: Some(owned),
+            });
+            retained_bindings.push(node.inputs[1].clone());
+            assert_eq!(binary_scales(&mut ctx, &node).unwrap(), expected);
+            assert_eq!(ctx.binary_scale_fact(&node.inputs[1]), Some(expected));
+            assert_eq!(binary_scales(&mut ctx, &node).unwrap(), expected);
+            let mut context = node.clone();
+            context.inputs[1].source = Src::CtxInput;
+            context.inputs[1].constant = true;
+            context.inputs[1].ctx_index = slot;
+            ctx.remember_binary_scale_fact(&context.inputs[1], expected);
+            assert_eq!(binary_scales(&mut ctx, &context).unwrap(), expected);
+            let mut mutable = context.clone();
+            mutable.inputs[1].constant = false;
+            assert_eq!(mutable.inputs[1].ctx_index, context.inputs[1].ctx_index);
+            assert!(mutable.inputs[1].binary_scale_binding_key().is_none());
+            // Even an existing exact-key positive fact cannot certify mutable input.
+            assert!(!binary_scales(&mut ctx, &mutable).unwrap());
+        }
+        assert!(!binary_scale_payload(&[0; 3], FLOAT, 1));
+        assert!(!binary_scale_payload(
+            &1f32.to_ne_bytes(),
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+            1
+        ));
+    }
+
+    #[test]
+    fn qdq_fact_keys_alias_context_slots_and_distinguish_shadowed_owned_banks() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<crate::engine::BinaryScaleBindingKey>();
+        let mut first = dq("same");
+        scalar_scale(&mut first, 0.5);
+        let mut second = dq("same");
+        scalar_scale(&mut second, 0.3);
+        assert_ne!(
+            first.inputs[1].binary_scale_binding_key(),
+            second.inputs[1].binary_scale_binding_key()
+        );
+        let owned_alias = first.inputs[1].clone();
+        assert_eq!(
+            first.inputs[1].binary_scale_binding_key(),
+            owned_alias.binary_scale_binding_key()
+        );
+        first.inputs[1].source = Src::CtxInput;
+        first.inputs[1].constant = true;
+        first.inputs[1].ctx_index = 7;
+        let mut context_alias = first.inputs[1].clone();
+        context_alias.name = "another lexical name for the same root slot".into();
+        assert_eq!(
+            first.inputs[1].binary_scale_binding_key(),
+            context_alias.binary_scale_binding_key()
+        );
+        context_alias.ctx_index = 8;
+        assert_ne!(
+            first.inputs[1].binary_scale_binding_key(),
+            context_alias.binary_scale_binding_key()
+        );
+        context_alias.constant = false;
+        assert!(context_alias.binary_scale_binding_key().is_none());
     }
 
     #[test]
@@ -1004,7 +1860,7 @@ mod tests {
         for exponent in [-40, 0, 40] {
             let mut node = dq("a");
             scalar_scale(&mut node, 2.0f32.powi(exponent));
-            assert!(binary_scales(&node));
+            assert!(owned_binary_scales(&node));
             for centered in [-255, -1, 0, 1, 255] {
                 let value = centered as f32 * 2.0f32.powi(exponent);
                 assert!(value == 0.0 || value.is_normal());
@@ -1021,14 +1877,14 @@ mod tests {
         ] {
             let mut node = dq("a");
             scalar_scale(&mut node, value);
-            assert!(!binary_scales(&node));
+            assert!(!owned_binary_scales(&node));
         }
     }
 
     #[test]
     fn qdq_direct_gpu_products() {
         // Direct handler tests do not assert ORT can load GroupedMatMul-29.
-        for grouped in [false, true] {
+        for (grouped, transposed) in [(false, false), (false, true), (true, false), (true, true)] {
             for signed_a in [false, true] {
                 for signed_w in [false, true] {
                     for k in [0, 33, 256, 4096] {
@@ -1039,6 +1895,7 @@ mod tests {
                             std::ptr::null(),
                             std::ptr::null_mut(),
                             stream.as_raw(),
+                            &crate::resources::OperationResources::UNMANAGED,
                         );
                         let (m, n, groups, selections) = (
                             2,
@@ -1051,7 +1908,14 @@ mod tests {
                         scalar_scale(&mut a, 0.25);
                         scalar_scale(&mut w, 0.125);
                         let mut node = NodeDesc::new(
-                            if grouped { "GroupedMatMul" } else { "MatMul" }.into(),
+                            if grouped {
+                                "GroupedMatMul"
+                            } else if transposed {
+                                "Gemm"
+                            } else {
+                                "MatMul"
+                            }
+                            .into(),
                             String::new(),
                             if grouped { 29 } else { 13 },
                             CompileShapeSafety::EagerOnly {
@@ -1060,7 +1924,13 @@ mod tests {
                         );
                         node.inputs = vec![reference("af"), reference("wf")];
                         node.outputs = vec![output("y")];
-                        node.qdq = Some(Box::new(QuantizedMatMul { x: Some(a), w }));
+                        node.ints.insert("transB".into(), i64::from(transposed));
+                        node.qdq = Some(Box::new(QuantizedMatMul {
+                            x: Some(a),
+                            w,
+                            weight_cast: None,
+                            weight_transposed: false,
+                        }));
                         let byte = |q: i32, signed: bool| {
                             if signed {
                                 (q - 128) as i8 as u8
@@ -1076,8 +1946,12 @@ mod tests {
                             ("a", vec![m, k], av, signed_a),
                             (
                                 "w",
-                                if grouped {
+                                if grouped && transposed {
+                                    vec![groups, n, k]
+                                } else if grouped {
                                     vec![groups, k, n]
+                                } else if transposed {
+                                    vec![n, k]
                                 } else {
                                     vec![k, n]
                                 },
@@ -1138,7 +2012,13 @@ mod tests {
                                     let expected: i64 = (0..k)
                                         .map(|kk| {
                                             i64::from((row * k + kk) % 7)
-                                                * i64::from(((g * k + kk) * n + col) % 11)
+                                                * i64::from(
+                                                    (if transposed {
+                                                        (g * n + col) * k + kk
+                                                    } else {
+                                                        (g * k + kk) * n + col
+                                                    }) % 11,
+                                                )
                                         })
                                         .sum();
                                     assert_eq!(
@@ -1180,6 +2060,7 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
             );
             let mut a = dq("a");
             a.ints.insert("axis".into(), 0);
@@ -1194,7 +2075,12 @@ mod tests {
                     reason: EAGER_REASON,
                 },
             );
-            node.qdq = Some(Box::new(QuantizedMatMul { x: Some(a), w }));
+            node.qdq = Some(Box::new(QuantizedMatMul {
+                x: Some(a),
+                w,
+                weight_cast: None,
+                weight_transposed: false,
+            }));
             node.inputs = ["af", "wf", "indices"].map(reference).to_vec();
             node.outputs = vec![output("y")];
             let (m, k, n, groups, selections, blocks) = (2, 65, 5, 3, 2, 3);
@@ -1303,6 +2189,7 @@ mod tests {
                     std::ptr::null(),
                     std::ptr::null_mut(),
                     stream.as_raw(),
+                    &crate::resources::OperationResources::UNMANAGED,
                 );
                 let mut a = dq("a");
                 let mut w = dq("w");
@@ -1320,7 +2207,12 @@ mod tests {
                 );
                 node.inputs = vec![reference("af"), reference("wf")];
                 node.outputs = vec![output("y")];
-                node.qdq = Some(Box::new(QuantizedMatMul { x: Some(a), w }));
+                node.qdq = Some(Box::new(QuantizedMatMul {
+                    x: Some(a),
+                    w,
+                    weight_cast: None,
+                    weight_transposed: false,
+                }));
                 let ones = vec![1u8; k as usize];
                 for (name, shape, values) in [
                     ("a", vec![1, k], ones.as_slice()),
@@ -1346,7 +2238,10 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 let w = operand(&mut ctx, &pattern.w, true).unwrap().unwrap();
-                assert_eq!(integer_exact(pattern, &x, &w), static_scales && k <= 256);
+                assert_eq!(
+                    integer_exact(&mut ctx, pattern, &x, &w, false, false).unwrap(),
+                    static_scales && k <= 256
+                );
                 assert!(execute(&mut ctx, &node).unwrap());
                 let y = ctx.resolve(&reference("y")).unwrap();
                 let y = ctx.contiguous_eval(y).unwrap();

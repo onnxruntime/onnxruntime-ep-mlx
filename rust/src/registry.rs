@@ -49,6 +49,18 @@ pub enum CompilePartitionClass {
     Eager,
 }
 
+impl CompilePartitionClass {
+    /// Capture restrictions compose conservatively inside one supported region.
+    /// This does not grant support or turn an eager primitive into capturable code.
+    pub(crate) const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Eager, _) | (_, Self::Eager) => Self::Eager,
+            (Self::ShapeKeyed, _) | (_, Self::ShapeKeyed) => Self::ShapeKeyed,
+            _ => Self::Shapeless,
+        }
+    }
+}
+
 pub const MLX_PAD_SHAPE_REASON: &str =
     "emits MLX Pad, which lacks Primitive::output_shapes in MLX 0.32.2";
 pub const MLX_RANDOM_BITS_SHAPE_REASON: &str =
@@ -118,6 +130,16 @@ macro_rules! require {
 /// Sentinel for an unbounded opset endpoint.
 pub const K_ANY_OPSET: i32 = -1;
 
+/// Semantic execution contract, independent of compilation/shape capability.
+/// Unknown is required until the actual registered lowering has been audited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SemanticState {
+    #[default]
+    Unknown = 0,
+    Stateless = 1,
+}
+
 /// One registry entry: match (domain, op_type) with since_version in [min_opset, max_opset].
 pub struct OpRegistration {
     pub domain: &'static str,
@@ -125,6 +147,9 @@ pub struct OpRegistration {
     pub min_opset: i32,
     pub max_opset: i32,
     pub handler: OpHandler,
+    /// Explicit audit of hidden semantic state, not a compile-shape promise.
+    #[cfg_attr(not(any(nxrt_resources, test)), allow(dead_code))]
+    pub semantic_state: SemanticState,
     pub claim: ClaimPredicate,
 }
 
@@ -280,6 +305,19 @@ pub fn compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
     registry().compile_shape_safety(node)
 }
 
+/// The actual versioned lowering's semantic declaration; absent/custom entries
+/// never inherit a provider-wide guarantee.
+pub(crate) fn semantic_state(node: &NodeDesc) -> SemanticState {
+    let domain = if node.domain == "ai.onnx" {
+        ""
+    } else {
+        &node.domain
+    };
+    registry()
+        .find_entry(domain, &node.op_type, node.since_version)
+        .map_or(SemanticState::Unknown, |entry| entry.semantic_state)
+}
+
 /// Modern live Tile and every containing control-flow parent require eager translation.
 pub fn requires_live_tile_eager_boundary(node: &NodeView) -> bool {
     (matches!(node.domain().as_str(), "" | "ai.onnx")
@@ -377,6 +415,7 @@ fn register_builtin_ops(registry: &mut OpRegistry) {
     crate::ops::conv::register_conv(registry);
     crate::ops::vision::register_vision(registry);
     crate::ops::quant::register(registry); // quant
+    crate::ops::packed::register(registry);
     crate::ops::stragglers::register(registry); // stragglers
 }
 
@@ -2009,8 +2048,6 @@ mod tests {
             ("com.microsoft", "VarlenCausalConvWithState", 1),
             ("com.microsoft", "Attention", 1),
             ("com.microsoft", "PackedMultiHeadAttention", 1),
-            ("", "RotaryEmbedding", 23),
-            ("com.microsoft", "RotaryEmbedding", 1),
             ("com.microsoft", "MRotaryEmbedding", 1),
             ("", "Scan", 24),
             ("", "DeformConv", 22),
@@ -2029,7 +2066,6 @@ mod tests {
             ("", "LSTM", 24),
             ("", "CumSum", 14),
             ("", "CumProd", 26),
-            ("", "ScatterElements", 24),
             ("", "CenterCropPad", 24),
             ("", "GatherND", 13),
             ("", "Slice", 24),
@@ -2071,6 +2107,15 @@ mod tests {
             );
         }
 
+        for version in [16, 24, 29] {
+            assert!(
+                matches!(
+                    compile_shape_rule("", "ScatterElements", version),
+                    CompileShapeRule::Classified(_)
+                ),
+                "ScatterElements ADD requires live-index validation"
+            );
+        }
         assert!(matches!(
             compile_shape_rule("", "ScatterND", 24),
             CompileShapeRule::Classified(_)
@@ -2079,10 +2124,16 @@ mod tests {
             compile_shape_rule("", "RoiAlign", 24),
             CompileShapeRule::Classified(_)
         ));
-        assert!(matches!(
-            compile_shape_rule("com.microsoft", "GroupQueryAttention", 1),
-            CompileShapeRule::Classified(_)
-        ));
+        for (domain, op_type, since_version) in [
+            ("com.microsoft", "GroupQueryAttention", 1),
+            ("com.microsoft", "RotaryEmbedding", 1),
+            ("", "RotaryEmbedding", 23),
+        ] {
+            assert!(matches!(
+                compile_shape_rule(domain, op_type, since_version),
+                CompileShapeRule::Classified(_)
+            ));
+        }
         assert!(matches!(
             compile_shape_rule("", "Softmax", 11),
             CompileShapeRule::Classified(_)

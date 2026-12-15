@@ -7,6 +7,65 @@ use onnx_runtime_ir::{Graph, NodeId, ValueId};
 
 use crate::registry::CompilePartitionClass;
 
+/// A source region whose expanded intermediates may never cross an EP claim.
+/// The producer/consumer classifier owns this structural promise; partitioning
+/// does not know operator names or model identities.
+pub(crate) struct AtomicRegion {
+    pub nodes: Vec<NodeId>,
+    pub internal_values: Vec<ValueId>,
+    pub certifiable: bool,
+}
+
+/// Return complete regions that lost their atomic claim, including every
+/// overlapping region. Callers remove these nodes from support and repartition;
+/// deleting holes from an existing convex claim would itself be unsafe.
+pub(crate) fn broken_atomic_region_nodes(
+    graph: &Graph,
+    clusters: &[Vec<NodeId>],
+    regions: &[AtomicRegion],
+    enabled: bool,
+) -> HashSet<NodeId> {
+    if regions.is_empty() {
+        return HashSet::new();
+    }
+    let owners: HashMap<_, _> = clusters
+        .iter()
+        .enumerate()
+        .flat_map(|(owner, nodes)| nodes.iter().map(move |&node| (node, owner)))
+        .collect();
+    let mut declined = HashSet::new();
+    for region in regions {
+        let owner = region.nodes.first().and_then(|node| owners.get(node));
+        let complete = enabled
+            && region.certifiable
+            && owner.is_some()
+            && region.nodes.iter().all(|node| owners.get(node) == owner);
+        let internal = complete
+            && region.internal_values.iter().all(|value| {
+                !graph.outputs.contains(value)
+                    && graph
+                        .consumers(*value)
+                        .iter()
+                        .all(|node| owners.get(node) == owner)
+            });
+        if !internal {
+            declined.extend(region.nodes.iter().copied());
+        }
+    }
+    loop {
+        let before = declined.len();
+        for region in regions {
+            if region.nodes.iter().any(|node| declined.contains(node)) {
+                declined.extend(region.nodes.iter().copied());
+            }
+        }
+        if declined.len() == before {
+            break;
+        }
+    }
+    declined
+}
+
 pub(crate) fn build_contiguous_clusters(
     order: &[NodeId],
     supported: &[bool],
@@ -14,6 +73,7 @@ pub(crate) fn build_contiguous_clusters(
     compile_class: &[CompilePartitionClass],
 ) -> Vec<Vec<NodeId>> {
     debug_assert_eq!(order.len(), supported.len());
+    debug_assert_eq!(order.len(), compile_class.len());
     let mut clusters = Vec::new();
     let mut start = 0usize;
     while start < supported.len() {
@@ -24,11 +84,7 @@ pub(crate) fn build_contiguous_clusters(
             break;
         }
         let mut end = start + 1;
-        while end < supported.len()
-            && supported[end]
-            && float64[end] == float64[start]
-            && compile_class[end] == compile_class[start]
-        {
+        while end < supported.len() && supported[end] && float64[end] == float64[start] {
             end += 1;
         }
         clusters.push(order[start..end].to_vec());
@@ -78,7 +134,7 @@ pub(crate) fn build_convex_clusters(
 }
 
 /// Keep proven operator regions intact while partitioning the remaining graph.
-/// Regions must be supported, homogeneous, disjoint and convex. A cyclic region
+/// Regions must be supported, dtype-homogeneous, disjoint and convex. A cyclic region
 /// quotient falls back to ordinary partitioning without changing graph semantics.
 pub(crate) fn build_convex_clusters_with_regions(
     graph: &Graph,
@@ -122,12 +178,10 @@ pub(crate) fn build_convex_clusters_with_regions(
         let Some(&first) = nodes.first() else {
             continue;
         };
-        if nodes.iter().any(|&i| {
-            covered[i]
-                || !supported[i]
-                || float64[i] != float64[first]
-                || compile_class[i] != compile_class[first]
-        }) {
+        if nodes
+            .iter()
+            .any(|&i| covered[i] || !supported[i] || float64[i] != float64[first])
+        {
             continue;
         }
         let last = *nodes.last().unwrap();
@@ -222,7 +276,13 @@ pub(crate) fn build_convex_clusters_with_regions(
     let wide: Vec<_> = topology.iter().map(|&i| float64[units[i][0]]).collect();
     let classes: Vec<_> = topology
         .iter()
-        .map(|&i| compile_class[units[i][0]])
+        .map(|&i| {
+            units[i]
+                .iter()
+                .map(|&node| compile_class[node])
+                .reduce(CompilePartitionClass::join)
+                .expect("partition units are nonempty")
+        })
         .collect();
     cluster_edges(&ok, &wide, &classes, &next, &previous)
         .into_iter()
@@ -278,7 +338,7 @@ pub(crate) fn infer_layer_boundary_values(
     infer_boundary_indices(&op_types, &successors, &predecessors, &anchors)
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|index| graph.node(order[index]).outputs.first().copied())
+        .filter_map(|index| graph.node(order[index]).outputs.first().copied().flatten())
         .collect()
 }
 
@@ -298,6 +358,7 @@ pub(crate) fn split_annotated_layer_clusters(
                 .node(node)
                 .outputs
                 .iter()
+                .flatten()
                 .any(|output| layer_boundary_outputs.contains(output));
             if layer_end {
                 layers_in_part += 1;
@@ -363,6 +424,11 @@ fn convex_bitsets(members: &[u64], descendants: &[u64], ancestors: &[u64]) -> bo
         .all(|((&members, &descendants), &ancestors)| descendants & ancestors & !members == 0)
 }
 
+// Support, execution dtype and convexity define a claim region. A capture
+// colour is not an execution barrier: PlanBuilder retains each actual node's
+// CompileShapeSafety, and any EagerOnly node disables capture for that plan.
+// Keep the original colours for independent all-Shapeless compaction below;
+// joining connected supported regions must not coalesce unrelated eager arms.
 fn cluster_edges(
     supported: &[bool],
     float64: &[bool],
@@ -429,10 +495,7 @@ fn cluster_edges(
             continue;
         }
         for &successor in &succ[node] {
-            if supported[successor]
-                && float64[node] == float64[successor]
-                && compile_class[node] == compile_class[successor]
-            {
+            if supported[successor] && float64[node] == float64[successor] {
                 edges.push((node, successor));
             }
         }
@@ -531,8 +594,9 @@ fn cluster_edges(
     let eligible: Vec<_> = units
         .iter()
         .map(|unit| {
-            let node = unit[0];
-            supported[node] && compile_class[node] == CompilePartitionClass::Shapeless
+            unit.iter().all(|&node| {
+                supported[node] && compile_class[node] == CompilePartitionClass::Shapeless
+            })
         })
         .collect();
     let wide: Vec<_> = units.iter().map(|unit| float64[unit[0]]).collect();
@@ -688,6 +752,125 @@ mod tests {
     }
 
     #[test]
+    fn complete_q4_expert_body_is_one_supported_claim_across_capture_colours() {
+        // Actual body topology: DQ/T/MM -> two gate/up Slices -> Min/Clip/Add
+        // -> SwiGLU -> down MatMul, with its own DQ/T weight branch.
+        let (mut graph, order) = region_graph(&[
+            &[],
+            &[0],
+            &[1],
+            &[2],
+            &[2],
+            &[3],
+            &[4],
+            &[6],
+            &[5, 7],
+            &[],
+            &[9],
+            &[8, 10],
+        ]);
+        for (&id, op) in order.iter().zip([
+            "DequantizePacked",
+            "Transpose",
+            "MatMul",
+            "Slice",
+            "Slice",
+            "Min",
+            "Clip",
+            "Add",
+            "SwiGLU",
+            "DequantizePacked",
+            "Transpose",
+            "MatMul",
+        ]) {
+            graph.node_mut(id).op_type = op.into();
+        }
+        let classes = [
+            Eager, Eager, Eager, Shapeless, Shapeless, Shapeless, Shapeless, Shapeless, Shapeless,
+            Eager, Eager, Eager,
+        ];
+        let regions = vec![order[0..3].to_vec(), order[9..12].to_vec()];
+        let clusters = super::build_convex_clusters_with_regions(
+            &graph,
+            &order,
+            &[true; 12],
+            &[false; 12],
+            &classes,
+            &regions,
+        );
+        assert_eq!(
+            clusters,
+            vec![order.clone()],
+            "GetCapability must not expose capture colours as host execution boundaries"
+        );
+
+        let mut supported = [true; 12];
+        supported[7] = false;
+        let declined = super::build_convex_clusters_with_regions(
+            &graph,
+            &order,
+            &supported,
+            &[false; 12],
+            &classes,
+            &regions,
+        );
+        assert!(declined.iter().all(|cluster| !cluster.contains(&order[7])));
+        assert!(
+            declined
+                .iter()
+                .all(|cluster| !(cluster.contains(&order[2]) && cluster.contains(&order[11]))),
+            "an unsupported node on the path forbids a nonconvex whole-body claim"
+        );
+
+        let mut wide = [false; 12];
+        wide[9..].fill(true);
+        let typed = super::build_convex_clusters_with_regions(
+            &graph,
+            &order,
+            &[true; 12],
+            &wide,
+            &classes,
+            &regions,
+        );
+        assert!(typed.iter().all(|cluster| {
+            cluster.iter().all(|node| {
+                wide[order.iter().position(|id| id == node).unwrap()]
+                    == wide[order.iter().position(|id| id == &cluster[0]).unwrap()]
+            })
+        }));
+        assert!(
+            typed
+                .iter()
+                .all(|cluster| !(cluster.contains(&order[8]) && cluster.contains(&order[11]))),
+            "float64 CPU-stream boundaries remain real execution boundaries"
+        );
+    }
+
+    #[test]
+    fn mixed_capture_regions_do_not_absorb_unrelated_shapeless_or_eager_arms() {
+        let (graph, order) = region_graph(&[&[], &[0], &[]]);
+        for unrelated in [Shapeless, Eager] {
+            let classes = [Shapeless, Eager, unrelated];
+            let expected = vec![order[0..2].to_vec(), vec![order[2]]];
+            assert_eq!(
+                build_convex_clusters(&graph, &order, &[true; 3], &[false; 3], &classes),
+                expected
+            );
+            assert_eq!(
+                super::build_convex_clusters_with_regions(
+                    &graph,
+                    &order,
+                    &[true; 3],
+                    &[false; 3],
+                    &classes,
+                    &[order[0..2].to_vec()]
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn atomic_regions_keep_weight_prefixes_with_their_products() {
         let (graph, order) = region_graph(&[&[], &[], &[], &[0, 2], &[3], &[1, 4]]);
         let classes = vec![Eager, Eager, Shapeless, Eager, Shapeless, Eager];
@@ -707,15 +890,15 @@ mod tests {
                     .any(|c| region.iter().all(|n| c.contains(n)))
             );
         }
-        assert_eq!(clusters.len(), 4);
+        assert_eq!(clusters, vec![order]);
     }
 
     #[test]
-    fn atomic_regions_preserve_cache_and_dtype_boundaries() {
+    fn atomic_regions_join_capture_constraints_but_preserve_dtype_boundaries() {
         let (graph, order) = region_graph(&[&[], &[0]]);
-        for (classes, wide) in [
-            (vec![Eager, ShapeKeyed], vec![false, false]),
-            (vec![Eager, Eager], vec![false, true]),
+        for (classes, wide, expected_regions) in [
+            (vec![Eager, ShapeKeyed], vec![false, false], 1),
+            (vec![Eager, Eager], vec![false, true], 2),
         ] {
             let clusters = super::build_convex_clusters_with_regions(
                 &graph,
@@ -725,7 +908,7 @@ mod tests {
                 &classes,
                 std::slice::from_ref(&order),
             );
-            assert_eq!(clusters.len(), 2);
+            assert_eq!(clusters.len(), expected_regions);
         }
     }
 
@@ -736,12 +919,12 @@ mod tests {
         let clusters = super::build_convex_clusters_with_regions(
             &graph,
             &order,
-            &[true; 3],
+            &[true, false, true],
             &[false; 3],
             &classes,
             &[vec![order[0], order[2]]],
         );
-        assert_eq!(clusters.len(), 3);
+        assert_eq!(clusters, vec![vec![order[0]], vec![order[2]]]);
     }
 
     #[test]
@@ -903,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn compile_boundaries_remain_separate() {
+    fn connected_support_is_not_split_by_capture_constraints() {
         let (succ, pred) = chain(5);
         assert_eq!(
             cluster_edges(
@@ -913,7 +1096,7 @@ mod tests {
                 &succ,
                 &pred,
             ),
-            vec![vec![0], vec![1], vec![2], vec![3], vec![4]]
+            vec![vec![0, 1, 2, 3, 4]]
         );
     }
 
@@ -980,9 +1163,11 @@ mod tests {
         nodes.sort_unstable();
         assert_eq!(nodes, vec![0, 1, 2, 3]);
         assert_ne!(groups, vec![vec![0, 3], vec![1, 2]]);
-        for group in groups {
-            assert!(group.iter().all(|&node| classes[node] == classes[group[0]]));
-        }
+        assert_eq!(
+            groups,
+            vec![vec![0, 1, 2, 3]],
+            "the complete supported convex graph has no cyclic quotient"
+        );
     }
 
     #[test]
@@ -1023,7 +1208,8 @@ mod tests {
                         assert!(supported[node]);
                         assert_eq!(owner[node], usize::MAX);
                         assert_eq!(wide[node], wide[group[0]]);
-                        assert_eq!(classes[node], classes[group[0]]);
+                        // Capture classes may mix inside a supported execution region.
+                        // Real CompileShapeSafety is retained by PlanBuilder.
                         owner[node] = id;
                     }
                 }
@@ -1080,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn shape_keyed_regions_and_contiguous_fallback_preserve_boundaries() {
+    fn shape_keyed_capture_does_not_split_connected_execution_regions() {
         let (succ, pred) = chain(5);
         assert_eq!(
             cluster_edges(
@@ -1090,7 +1276,7 @@ mod tests {
                 &succ,
                 &pred,
             ),
-            vec![vec![0, 1], vec![2], vec![3, 4]]
+            vec![vec![0, 1, 2, 3, 4]]
         );
         let order = (0..5)
             .map(|index| onnx_runtime_ir::NodeId(index as u32))
@@ -1102,11 +1288,16 @@ mod tests {
                 &[false; 5],
                 &[Shapeless, ShapeKeyed, ShapeKeyed, Shapeless, Shapeless],
             ),
-            vec![
-                vec![onnx_runtime_ir::NodeId(0)],
-                vec![onnx_runtime_ir::NodeId(1), onnx_runtime_ir::NodeId(2)],
-                vec![onnx_runtime_ir::NodeId(3), onnx_runtime_ir::NodeId(4)]
-            ]
+            vec![order.clone()]
+        );
+        assert_eq!(
+            build_contiguous_clusters(
+                &order,
+                &[true, true, false, true, true],
+                &[false; 5],
+                &[Shapeless, ShapeKeyed, Eager, ShapeKeyed, Shapeless]
+            ),
+            vec![order[0..2].to_vec(), order[3..5].to_vec()]
         );
     }
 
@@ -1141,5 +1332,122 @@ mod tests {
         assert_eq!(boundaries.len(), layers - 1);
         assert_eq!(boundaries[0], 3);
         assert_eq!(boundaries[layers - 2], (layers - 2) * 4 + 3);
+    }
+}
+
+#[cfg(test)]
+mod atomic_region_tests {
+    use super::*;
+    use onnx_runtime_ir::{DataType, Node, static_shape};
+
+    fn graph(parents: &[&[usize]]) -> (Graph, Vec<NodeId>, Vec<ValueId>) {
+        let mut graph = Graph::new();
+        let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
+        graph.add_input(input);
+        let values: Vec<_> = (0..parents.len())
+            .map(|i| {
+                graph.create_named_value(format!("v{i}"), DataType::Float32, static_shape([1]))
+            })
+            .collect();
+        let nodes = parents
+            .iter()
+            .enumerate()
+            .map(|(i, parents)| {
+                let inputs = if parents.is_empty() {
+                    vec![Some(input)]
+                } else {
+                    parents.iter().map(|&p| Some(values[p])).collect()
+                };
+                graph.insert_node(Node::new(NodeId(0), "Compute", inputs, vec![values[i]]))
+            })
+            .collect();
+        (graph, nodes, values)
+    }
+    fn region(nodes: &[NodeId], values: &[ValueId]) -> AtomicRegion {
+        AtomicRegion {
+            nodes: nodes.to_vec(),
+            internal_values: values.to_vec(),
+            certifiable: true,
+        }
+    }
+
+    #[test]
+    fn final_atomic_guard_rejects_split_and_disabled_regions_without_hiding_standalone_nodes() {
+        let (graph, nodes, values) = graph(&[&[], &[0], &[1], &[]]);
+        let regions = [region(&nodes[..3], &values[..2])];
+        let complete = vec![nodes[..3].to_vec(), vec![nodes[3]]];
+        assert!(broken_atomic_region_nodes(&graph, &complete, &regions, true).is_empty());
+        let expected = nodes[..3].iter().copied().collect::<HashSet<_>>();
+        let split = vec![nodes[..2].to_vec(), vec![nodes[2]], vec![nodes[3]]];
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &split, &regions, true),
+            expected
+        );
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &complete, &regions, false),
+            expected
+        );
+        assert!(broken_atomic_region_nodes(&graph, &complete, &[], false).is_empty());
+        let missing = vec![vec![nodes[0]], vec![nodes[3]]];
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &missing, &regions, true),
+            expected
+        );
+    }
+
+    #[test]
+    fn final_atomic_guard_closes_over_shared_decodes_and_external_uses() {
+        let (mut graph, nodes, values) = graph(&[&[], &[0], &[1], &[0], &[3], &[]]);
+        let regions = [
+            region(&[nodes[0], nodes[1], nodes[2]], &[values[0], values[1]]),
+            region(&[nodes[0], nodes[3], nodes[4]], &[values[0], values[3]]),
+        ];
+        let complete = vec![nodes[..5].to_vec(), vec![nodes[5]]];
+        assert!(broken_atomic_region_nodes(&graph, &complete, &regions, true).is_empty());
+        let split = vec![
+            nodes[..3].to_vec(),
+            vec![nodes[3]],
+            vec![nodes[4]],
+            vec![nodes[5]],
+        ];
+        let expected = nodes[..5].iter().copied().collect::<HashSet<_>>();
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &split, &regions, true),
+            expected
+        );
+        graph.add_output(values[0]);
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &complete, &regions, true),
+            expected
+        );
+    }
+
+    #[test]
+    fn final_atomic_guard_declines_classifier_proved_capture_owners_together() {
+        let (graph, nodes, values) = graph(&[&[], &[0], &[1], &[]]);
+        // The facade with actual lexical/initializer metadata certifies scopes;
+        // the partitioner must not infer captures from a payload-free IR whose
+        // initializer map intentionally omits local backing owners.
+        let region = AtomicRegion {
+            nodes: nodes.clone(),
+            internal_values: values[..2].to_vec(),
+            certifiable: false,
+        };
+        let clusters = vec![nodes[..3].to_vec(), vec![nodes[3]]];
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, &clusters, &[region], true),
+            nodes.into_iter().collect::<HashSet<_>>()
+        );
+    }
+
+    #[test]
+    fn final_atomic_guard_declines_uncertifiable_views() {
+        let (graph, nodes, values) = graph(&[&[], &[0], &[1]]);
+        let mut region = region(&nodes, &values[..2]);
+        region.certifiable = false;
+        assert_eq!(
+            broken_atomic_region_nodes(&graph, std::slice::from_ref(&nodes), &[region], true),
+            nodes.into_iter().collect::<HashSet<_>>()
+        );
     }
 }

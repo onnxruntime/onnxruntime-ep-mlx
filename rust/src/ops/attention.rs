@@ -125,6 +125,16 @@ fn gqa_composed(n: &NodeDesc) -> bool {
         || present(n, 11)
 }
 
+/// A non-sliding GQA whose batch-1 shared-buffer path attends with a plain causal SDPA, so it may
+/// read and rebuild only the valid K/V prefix (see `Plan::narrow_shared_kv`).
+pub(crate) fn gqa_kv_prefix_supported(n: &NodeDesc) -> bool {
+    attr_int(n, "causal", 1) != 0
+        && attr_int(n, "local_window_size", -1) != 0
+        && !gqa_composed(n)
+        && !(attr_int(n, "do_rotary", 0) != 0 && present(n, 9))
+        && !present(n, 10)
+}
+
 /// A row-major slice [start, stop) with unit stride over all axes.
 fn slice(
     ctx: &mut TranslationContext,
@@ -269,6 +279,88 @@ fn sdpa(
     } else {
         Ok(output)
     }
+}
+
+unsafe extern "C" {
+    fn onnxruntime_mlx_decode_attention(
+        res: *mut mlx::mlx_array,
+        q: mlx::mlx_array,
+        k: mlx::mlx_array,
+        v: mlx::mlx_array,
+        kn: mlx::mlx_array,
+        vn: mlx::mlx_array,
+        scale: f32,
+        stream: mlx::mlx_stream,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> i32;
+}
+
+/// Whether single-query attention over `past ++ new row` can run as the fused kernel in
+/// src/decode_attention.cpp instead of concatenating the whole past prefix every token.
+fn decode_attention_eligible(
+    ctx: &TranslationContext,
+    q: mlx::mlx_array,
+    past_k: mlx::mlx_array,
+    past_v: mlx::mlx_array,
+    k: mlx::mlx_array,
+    v: mlx::mlx_array,
+) -> Result<bool, MlxError> {
+    let (qs, ks) = (ctx.shape_of(q), ctx.shape_of(past_k));
+    let dtype = ctx.dtype_of(q);
+    let (head, groups) = (qs[3], qs[1] / ks[1].max(1));
+    Ok(qs[2] == 1
+        && ks[1] > 0
+        && qs[1] % ks[1] == 0
+        && head % 32 == 0
+        && head <= 256
+        && groups * head <= 2048
+        && matches!(
+            dtype,
+            mlx::mlx_dtype__MLX_FLOAT16
+                | mlx::mlx_dtype__MLX_BFLOAT16
+                | mlx::mlx_dtype__MLX_FLOAT32
+        )
+        && [past_k, past_v, k, v]
+            .iter()
+            .all(|&a| ctx.dtype_of(a) == dtype)
+        && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION")
+            .is_some_and(|value| value != "0" && !value.is_empty())
+        && crate::mlx::metal::is_gpu(ctx)?)
+}
+
+fn decode_attention(
+    ctx: &mut TranslationContext,
+    q: mlx::mlx_array,
+    past_k: mlx::mlx_array,
+    past_v: mlx::mlx_array,
+    k: mlx::mlx_array,
+    v: mlx::mlx_array,
+    scale: f32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let mut error = [0 as c_char; 256];
+    ctx.mark_fast("onnxruntime_mlx_decode_attention");
+    ctx.emit(|res, stream| unsafe {
+        onnxruntime_mlx_decode_attention(
+            res,
+            q,
+            past_k,
+            past_v,
+            k,
+            v,
+            scale,
+            stream,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    })
+    .map_err(|_| {
+        let detail = unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+        format!(
+            "GroupQueryAttention: fused decode attention failed ({detail}); set \
+             ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION=1 to concatenate K/V and use MLX SDPA instead"
+        )
+    })
 }
 
 /// Dispatch SDPA over the (mutually exclusive) causal / array-mask / no-mask cases.
@@ -860,7 +952,7 @@ fn gqa_rope_matmul(
     half: i32,
 ) -> Result<mlx::mlx_array, MlxError> {
     let dt = ctx.dtype_of(x);
-    let m = ctx.rotate_half_matrix(hd, half);
+    let m = ctx.rotate_half_matrix(hd, half)?;
     let m = ctx.astype(m, dt)?;
     let cos_c = ctx.astype(cos_full, dt)?;
     let sin_c = ctx.astype(sin_full, dt)?;
@@ -929,6 +1021,36 @@ fn gqa_shared_compiled(
     Ok((present_k, present_v, attn))
 }
 
+/// Write the S new rows `new` at axis-2 offset `valid_past` of a shared `[B,kv,cap,hd]` buffer and
+/// return `(present, attend)`, where `attend` covers the valid prefix `[0, valid_past+S)`. With
+/// `narrow`, present is only that prefix (copy-out restores the capacity), avoiding a whole-buffer
+/// rewrite of non-donatable ORT memory each step.
+fn shared_kv_write(
+    ctx: &mut TranslationContext,
+    past: mlx::mlx_array,
+    new: mlx::mlx_array,
+    valid_past: i32,
+    narrow: bool,
+) -> Result<(mlx::mlx_array, mlx::mlx_array), MlxError> {
+    let shape = ctx.shape_of(past);
+    let (b, kv, head) = (shape[0], shape[1], shape[3]);
+    let s = ctx.shape_of(new)[2];
+    if narrow {
+        let present = if valid_past == 0 {
+            ctx.contiguous(new)?
+        } else {
+            let prefix = slice(ctx, past, &[0, 0, 0, 0], &[b, kv, valid_past, head])?;
+            concat2(ctx, prefix, new, 2)?
+        };
+        return Ok((present, present));
+    }
+    let start = [0, 0, valid_past, 0];
+    let stop = [b, kv, valid_past + s, head];
+    let present = ctx.slice_update(past, new, &start, &stop)?;
+    let attend = slice(ctx, present, &[0, 0, 0, 0], &stop)?;
+    Ok((present, attend))
+}
+
 fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let num_heads = attr_int(n, "num_heads", 0) as i32;
     let kv_heads = attr_int(n, "kv_num_heads", 0) as i32;
@@ -987,6 +1109,20 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
     };
     let qs = ctx.shape_of(q);
     let (b, s) = (qs[0], qs[1]);
+    let lengths = ctx.resolve(&n.inputs[5])?;
+    let lengths_shape = ctx.shape_of(lengths);
+    let length_count = lengths_shape
+        .iter()
+        .try_fold(1i64, |count, &dim| count.checked_mul(i64::from(dim)));
+    if lengths_shape.is_empty()
+        || length_count != Some(i64::from(b))
+        || lengths_shape.iter().any(|&dim| dim != 1 && dim != b)
+    {
+        return Err(format!(
+            "GroupQueryAttention: seqlens_k shape {lengths_shape:?} must contain {b} elements \
+             with dimensions equal to 1 or batch; reshape it to [{b}]"
+        ));
+    }
     let ks = ctx.shape_of(k);
     let vs = ctx.shape_of(v);
     let new_seq = ks[1];
@@ -1060,6 +1196,14 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
     // past length exactly as before (bit-for-bit); in shared-buffer mode it must be valid_past, NOT
     // the buffer capacity.
     let past = valid_past;
+    // Plan-wide guard (`Plan::narrow_shared_kv`) ensures every past/present use tolerates a
+    // valid-prefix present; copy-out writes it back into the full-capacity ORT buffer.
+    let narrow_kv = shared_buffer
+        && !sliding
+        && ctx.narrow_shared_kv()
+        && n.inputs[3].source == Src::CtxInput
+        && kquant.is_none()
+        && vquant.is_none();
 
     let scale = attr_scale(n, head);
 
@@ -1082,11 +1226,14 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
         && (b != 1
             || !present(n, 3)
             || attr_int(n, "causal", 1) == 0
-            || local_window >= 0
+            || (local_window >= 0 && !(local_window > 0 && ctx.rope_dynamic()))
             || gqa_composed(n)
             || (do_rotary && present(n, 9))
             || new_seq == 0)
     {
+        if narrow_kv && ctx.shapeless_compile() {
+            return Err("GroupQueryAttention: the batched path needs the full K/V capacity, not the valid prefix fed to compiled decode; using eager".into());
+        }
         return gqa_batched(ctx, n, qh, kh, vh, past_k, past_v, scale);
     }
 
@@ -1380,26 +1527,49 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
             mlx::mlx_concatenate_axis(res, attn_batches.as_raw(), 0, st)
         })?;
         (pk, pv, a)
+    } else if shared_buffer && ctx.rope_dynamic() && narrow_kv && ctx.shapeless_compile() {
+        // Compiled decode: the closure receives past K/V already narrowed to the valid prefix
+        // (see `compiled::kv_prefix_input`), so the shapeless trace appends like a growing cache.
+        // The single query attends every key, so no mask is needed; a causal mask would bake the
+        // trace-time key length into MLX's composed SDPA fallback and mask new keys on replay.
+        // Present holds only the new rows (copy-out writes them after the aliased past), so the
+        // appended prefix stays a per-layer transient rather than a live closure output.
+        if s != 1 {
+            return Err(format!(
+                "GroupQueryAttention: compiled valid-prefix decode expects one query token, got {s}; using eager"
+            ));
+        }
+        let attn = if decode_attention_eligible(ctx, qh, past_k, past_v, kh, vh)? {
+            decode_attention(ctx, qh, past_k, past_v, kh, vh, scale)?
+        } else {
+            let ak = concat2(ctx, past_k, kh, 2)?;
+            let av = concat2(ctx, past_v, vh, 2)?;
+            sdpa(ctx, qh, ak, av, scale, b"\0", empty_array())?
+        };
+        // Copy-out reads present as dense rows after earlier outputs were written, so it must
+        // neither alias borrowed input storage nor keep a broadcast layout. MLX `Copy` and
+        // `Contiguous` may share the source buffer; an exact multiply by one cannot donate a
+        // borrowed input, and `contiguous` then densifies a broadcast result.
+        let one = ctx.scalar_f32(1.0);
+        let one = ctx.astype(one, ctx.dtype_of(kh))?;
+        let owned = |ctx: &mut TranslationContext, a| {
+            let a = ctx.emit(|res, st| unsafe { mlx::mlx_multiply(res, a, one, st) })?;
+            ctx.emit(|res, st| unsafe { mlx::mlx_contiguous(res, a, false, st) })
+        };
+        let kh = owned(ctx, kh)?;
+        let vh = owned(ctx, vh)?;
+        (kh, vh, attn)
     } else if shared_buffer && ctx.rope_dynamic() && ctx.compiled_shape_keyed() {
-        let start = [0, 0, valid_past, 0];
-        let stop = [b, kv_heads, valid_past + s, head];
-        let pk = ctx.slice_update(past_k, kh, &start, &stop)?;
-        let pv = ctx.slice_update(past_v, vh, &start, &stop)?;
-        let vp1 = valid_past + s;
-        let ak = slice(ctx, pk, &[0, 0, 0, 0], &[b, kv_heads, vp1, head])?;
-        let av = slice(ctx, pv, &[0, 0, 0, 0], &[b, kv_heads, vp1, head])?;
+        let (pk, ak) = shared_kv_write(ctx, past_k, kh, valid_past, narrow_kv)?;
+        let (pv, av) = shared_kv_write(ctx, past_v, vh, valid_past, narrow_kv)?;
         let attn = sdpa(ctx, qh, ak, av, scale, b"causal\0", empty_array())?;
         (pk, pv, attn)
     } else if shared_buffer && ctx.rope_dynamic() {
         gqa_shared_compiled(ctx, n, past_k, past_v, kh, vh, qh, s, cap, scale)?
     } else if shared_buffer {
-        let start = [0, 0, valid_past, 0];
-        let stop = [b, kv_heads, valid_past + s, head];
-        let pk = ctx.slice_update(past_k, kh, &start, &stop)?;
-        let pv = ctx.slice_update(past_v, vh, &start, &stop)?;
+        let (pk, ak) = shared_kv_write(ctx, past_k, kh, valid_past, narrow_kv)?;
+        let (pv, av) = shared_kv_write(ctx, past_v, vh, valid_past, narrow_kv)?;
         let vp1 = valid_past + s;
-        let ak = slice(ctx, pk, &[0, 0, 0, 0], &[b, kv_heads, vp1, head])?;
-        let av = slice(ctx, pv, &[0, 0, 0, 0], &[b, kv_heads, vp1, head])?;
         let attn = gqa_eager_sdpa(ctx, n, qh, ak, av, scale, s, valid_past, vp1)?;
         (pk, pv, attn)
     } else {
@@ -1433,12 +1603,14 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
     // is O(new-tokens) instead of O(capacity). (No-op for the growing path, which never sets
     // `shared_buffer`, keeping its full copy-out bit-for-bit unchanged.)
     if shared_buffer && !sliding {
+        let full_len = if narrow_kv { i64::from(cap) } else { 0 };
         if n.outputs.len() >= 2 {
             ctx.record_kv_present(
                 &n.outputs[1].name,
                 valid_past as i64,
                 s as i64,
                 n.inputs[3].ctx_index,
+                full_len,
             );
         }
         if n.outputs.len() >= 3 {
@@ -1447,6 +1619,7 @@ fn group_query_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Resul
                 valid_past as i64,
                 s as i64,
                 n.inputs[4].ctx_index,
+                full_len,
             );
         }
     }
@@ -2028,6 +2201,12 @@ fn rope_apply(
         let sin_full = concat2(ctx, sin4, sin4, 3)?;
         return gqa_rope_matmul(ctx, x4, cos_full, sin_full, hd, half);
     }
+    if ctx.shapeless_compile() {
+        return Err(format!(
+            "RotaryEmbedding: shapeless replay supports only full-head non-interleaved rotation \
+             (head size {hd}, rotary dim {rot}, interleaved {interleaved}); use eager execution"
+        ));
+    }
     let rotated = if !interleaved {
         let x1 = slice(ctx, x4, &[0, 0, 0, 0], &[b, nh, s, half])?;
         let x2 = slice(ctx, x4, &[0, 0, 0, half], &[b, nh, s, rot])?;
@@ -2136,9 +2315,13 @@ fn validate_rotary_positions(ctx: &mut TranslationContext, n: &NodeDesc) -> Resu
 }
 
 /// Boundary positions are checked before every compiled apply, not only on the first trace.
+/// In-plan positions are accepted only as a value-preserving reshape of a live boundary input,
+/// whose values are then checked against the cache: the live RoPE input's sequence rows for a
+/// rank-1 offset, one row per gathered position otherwise.
 pub(crate) fn validate_compiled_rotary_positions(
     ctx: &mut TranslationContext,
     nodes: &[NodeDesc],
+    plan_nodes: &[NodeDesc],
 ) -> Result<bool, MlxError> {
     for n in nodes {
         if n.subgraphs
@@ -2153,11 +2336,40 @@ pub(crate) fn validate_compiled_rotary_positions(
         if !present(n, pi) {
             continue;
         }
-        if [pi, ci]
-            .iter()
-            .any(|&i| n.inputs[i].source == Src::Intermediate)
-        {
+        if n.inputs[ci].source == Src::Intermediate {
             return Ok(false);
+        }
+        if n.inputs[pi].source == Src::Intermediate {
+            let producer = (n.op_type == "RotaryEmbedding")
+                .then(|| {
+                    plan_nodes
+                        .iter()
+                        .find(|p| p.outputs.iter().any(|o| o.name == n.inputs[pi].name))
+                })
+                .flatten();
+            let source =
+                producer.and_then(|_| reshaped_boundary_input(plan_nodes, &n.inputs[pi].name));
+            let (Some(producer), Some(source)) = (producer, source) else {
+                return Ok(false);
+            };
+            // Rank-1 positions are one offset covering the live sequence rows; higher ranks
+            // gather one row per position.
+            let span = match reshaped_rank(ctx, producer, source)? {
+                Some(rank) if rank >= 2 => 1,
+                Some(1) if n.inputs[0].source == Src::CtxInput => {
+                    let x = ctx.resolve(&n.inputs[0])?;
+                    let shape = ctx.shape_of(x);
+                    i64::from(shape[if shape.len() == 4 { 2 } else { 1 }])
+                }
+                _ => return Ok(false),
+            };
+            let cache = ctx.resolve(&n.inputs[ci])?;
+            let rows = ctx.shape_of(cache)[0] as i64;
+            let values = read_int_input(ctx, source)?;
+            if values.iter().any(|&value| value < 0 || value > rows - span) {
+                return Err("RotaryEmbedding: position_ids exceed the supplied cache".to_string());
+            }
+            continue;
         }
         let pos = ctx.resolve(&n.inputs[pi])?;
         if ctx.ndim(pos) == 1 && n.inputs[0].source == Src::Intermediate {
@@ -2166,6 +2378,99 @@ pub(crate) fn validate_compiled_rotary_positions(
         validate_rotary_positions(ctx, n)?;
     }
     Ok(true)
+}
+
+/// Live rank of a value-preserving reshape of `source`, when its target rank is fixed.
+fn reshaped_rank(
+    ctx: &mut TranslationContext,
+    producer: &NodeDesc,
+    source: &crate::engine::TensorRef,
+) -> Result<Option<usize>, MlxError> {
+    let resolved = ctx.resolve(source)?;
+    let shape = ctx.shape_of(resolved);
+    let constant = |i: usize| {
+        producer
+            .inputs
+            .get(i)
+            .filter(|r| r.is_constant_initializer())
+    };
+    let axes = |ctx: &mut TranslationContext| -> Result<Option<usize>, MlxError> {
+        Ok(match (producer.int_arrays.get("axes"), constant(1)) {
+            (Some(axes), _) => Some(axes.len()),
+            (None, Some(axes)) => Some(read_int_input(ctx, axes)?.len()),
+            (None, None) => None,
+        })
+    };
+    Ok(match producer.op_type.as_str() {
+        "Identity" => Some(shape.len()),
+        "Flatten" => Some(2),
+        "Reshape" => match constant(1) {
+            Some(target) => Some(read_int_input(ctx, target)?.len()),
+            None => None,
+        },
+        "Unsqueeze" => axes(ctx)?.map(|count| shape.len() + count),
+        "Squeeze" => match axes(ctx)? {
+            Some(count) => Some(shape.len().saturating_sub(count)),
+            // Only omitted axes squeeze every unit dimension; unreadable explicit axes are unknown.
+            None if !producer.int_arrays.contains_key("axes") && !present(producer, 1) => {
+                Some(shape.iter().filter(|&&d| d != 1).count())
+            }
+            None => None,
+        },
+        _ => None,
+    })
+}
+
+pub(crate) fn reshaped_boundary_input<'a>(
+    nodes: &'a [NodeDesc],
+    name: &str,
+) -> Option<&'a crate::engine::TensorRef> {
+    let producer = nodes
+        .iter()
+        .find(|p| p.outputs.iter().any(|o| o.name == name))?;
+    (matches!(producer.domain.as_str(), "" | "ai.onnx")
+        && matches!(
+            producer.op_type.as_str(),
+            "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Identity"
+        ))
+    .then(|| producer.inputs.first())
+    .flatten()
+    .filter(|input| input.source == Src::CtxInput)
+}
+
+/// Full-head, non-interleaved RoPE over a position-gathered cache traces without MLX Slice.
+fn rotary_embedding_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
+    let ms = node.domain() == "com.microsoft";
+    let (pi, ci) = if ms { (1, 2) } else { (3, 1) };
+    let half = node
+        .input_info(ci)
+        .filter(|cache| cache.shape.len() == 2)
+        .and_then(|cache| cache.shape.last().copied())
+        .filter(|&half| half > 0);
+    let head = node.input_info(0).and_then(|x| match x.shape.as_slice() {
+        [_, _, _, head] => Some(*head),
+        [_, _, hidden] => match node.int_attr("num_heads", 0) {
+            0 => half
+                .map(|half| 2 * half)
+                .filter(|&head| *hidden > 0 && hidden % head == 0),
+            heads if heads > 0 && *hidden > 0 && hidden % heads == 0 => Some(hidden / heads),
+            _ => None,
+        },
+        _ => None,
+    });
+    let rotary_dim = node.int_attr("rotary_embedding_dim", 0);
+    if node.int_attr("interleaved", 0) == 0
+        && node.input_present(pi)
+        && half.is_some_and(|half| {
+            head == Some(2 * half) && (rotary_dim == 0 || rotary_dim == 2 * half)
+        })
+    {
+        CompileShapeSafety::Shapeless
+    } else {
+        CompileShapeSafety::ShapeKeyedOnly {
+            reason: crate::registry::MLX_SLICE_SHAPE_REASON,
+        }
+    }
 }
 
 fn rotary_embedding_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
@@ -2272,18 +2577,6 @@ fn mrotary_embedding_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<()
         .ok_or("MRotaryEmbedding: mrope_section is required")?;
     let layout = attr_int(n, "mrope_layout", 0);
 
-    let mut cos_streams = Vec::with_capacity(3);
-    let mut sin_streams = Vec::with_capacity(3);
-    for stream in 0..3 {
-        let ids = slice(ctx, pos, &[stream, 0, 0], &[stream + 1, b, s])?;
-        let ids = ctx.squeeze(ids, 0)?;
-        let ids = ctx.astype(ids, mlx::mlx_dtype__MLX_INT32)?;
-        cos_streams
-            .push(ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, cos_cache, ids, 0, st) })?);
-        sin_streams
-            .push(ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, sin_cache, ids, 0, st) })?);
-    }
-
     let mut assignment = vec![0usize; half as usize];
     if layout == 0 {
         let mut col = 0usize;
@@ -2304,19 +2597,84 @@ fn mrotary_embedding_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<()
         }
     }
 
-    let combine = |ctx: &mut TranslationContext,
-                   streams: &[mlx::mlx_array]|
-     -> Result<mlx::mlx_array, MlxError> {
-        let mut out = slice(ctx, streams[assignment[0]], &[0, 0, 0], &[b, s, 1])?;
-        for col in 1..half {
-            let selected = slice(
-                ctx,
-                streams[assignment[col as usize]],
-                &[0, 0, col],
-                &[b, s, col + 1],
-            )?;
-            out = concat2(ctx, out, selected, 2)?;
+    let linear_gather = ctx.shape_of(cos_cache)[0].checked_mul(half).is_some();
+    let (cos_rows, sin_rows) = if linear_gather {
+        let key = format!("{}#mrope_columns", n.outputs[0].name);
+        let columns = match ctx.cache_get(&key) {
+            Some(array) => array,
+            None => {
+                let values: Vec<i32> = (0..half).collect();
+                ctx.build_cached(key, crate::resources::Class::Session, |_| {
+                    Ok(Array::from_data(
+                        values.as_ptr().cast(),
+                        &[half],
+                        mlx::mlx_dtype__MLX_INT32,
+                    ))
+                })?
+            }
+        };
+        let key = format!("{}#mrope_streams", n.outputs[0].name);
+        let streams = match ctx.cache_get(&key) {
+            Some(array) => array,
+            None => {
+                let values: Vec<i32> = assignment.iter().map(|&stream| stream as i32).collect();
+                ctx.build_cached(key, crate::resources::Class::Session, |_| {
+                    Ok(Array::from_data(
+                        values.as_ptr().cast(),
+                        &[half],
+                        mlx::mlx_dtype__MLX_INT32,
+                    ))
+                })?
+            }
+        };
+        let pos = ctx.astype(pos, mlx::mlx_dtype__MLX_INT32)?;
+        let selected =
+            ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, pos, streams, 0, st) })?;
+        let selected = ctx.transpose(selected, &[1, 2, 0])?;
+        let width = ctx.scalar_i32(half);
+        // Each column reads its assigned position stream, not a complete cache row.
+        let indices = ctx.mul(selected, width)?;
+        let indices = ctx.add(indices, columns)?;
+        let cos_flat = ctx.reshape(cos_cache, &[-1])?;
+        let sin_flat = ctx.reshape(sin_cache, &[-1])?;
+        let cos =
+            ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, cos_flat, indices, 0, st) })?;
+        let sin =
+            ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, sin_flat, indices, 0, st) })?;
+        ctx.mark_fast("mrope_column_gather");
+        (cos, sin)
+    } else {
+        let mut cos_streams = Vec::with_capacity(3);
+        let mut sin_streams = Vec::with_capacity(3);
+        for stream in 0..3 {
+            let ids = slice(ctx, pos, &[stream, 0, 0], &[stream + 1, b, s])?;
+            let ids = ctx.squeeze(ids, 0)?;
+            let ids = ctx.astype(ids, mlx::mlx_dtype__MLX_INT32)?;
+            cos_streams.push(
+                ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, cos_cache, ids, 0, st) })?,
+            );
+            sin_streams.push(
+                ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, sin_cache, ids, 0, st) })?,
+            );
         }
+        let combine = |ctx: &mut TranslationContext,
+                       streams: &[mlx::mlx_array]|
+         -> Result<mlx::mlx_array, MlxError> {
+            let mut out = slice(ctx, streams[assignment[0]], &[0, 0, 0], &[b, s, 1])?;
+            for col in 1..half {
+                let selected = slice(
+                    ctx,
+                    streams[assignment[col as usize]],
+                    &[0, 0, col],
+                    &[b, s, col + 1],
+                )?;
+                out = concat2(ctx, out, selected, 2)?;
+            }
+            Ok(out)
+        };
+        (combine(ctx, &cos_streams)?, combine(ctx, &sin_streams)?)
+    };
+    let scaled = |ctx: &mut TranslationContext, mut out: mlx::mlx_array| {
         let scale = n.floats.get("scale").copied().unwrap_or(1.0);
         if scale != 1.0 {
             let dtype = ctx.dtype_of(out);
@@ -2327,8 +2685,8 @@ fn mrotary_embedding_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<()
         }
         ctx.reshape(out, &[b, 1, s, half])
     };
-    let cos4 = combine(ctx, &cos_streams)?;
-    let sin4 = combine(ctx, &sin_streams)?;
+    let cos4 = scaled(ctx, cos_rows)?;
+    let sin4 = scaled(ctx, sin_rows)?;
     let interleaved = attr_int(n, "interleaved", 0) != 0;
     let out4 = rope_apply(ctx, x4, cos4, sin4, half, interleaved)?;
     if rank == 4 {
@@ -2349,6 +2707,18 @@ fn dtype_of(node: &NodeView, i: usize) -> Option<ort::ONNXTensorElementDataType>
 
 fn is_int32(t: ort::ONNXTensorElementDataType) -> bool {
     t == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+}
+
+fn gqa_seqlens_shape_compatible(shape: &[i64], batch: i64) -> bool {
+    if shape.is_empty() {
+        return false;
+    }
+    let mut non_singleton = shape.iter().copied().filter(|&dim| dim != 1);
+    match (non_singleton.next(), non_singleton.next()) {
+        (None, _) => batch < 0 || batch == 1,
+        (Some(dim), None) => dim < 0 || batch < 0 || dim == batch,
+        _ => false,
+    }
 }
 
 /// GroupQueryAttention (com.microsoft): separate-QKV decode/prefill layout. Three accepted layouts:
@@ -2595,10 +2965,12 @@ fn group_query_attention_claim(node: &NodeView) -> ClaimResult {
             "past key/value cache shapes must match"
         );
     }
+    let seqlens = node.input_info(5);
     require!(
-        node.input_info(5).is_some_and(|v| v.shape.len() == 1
-            && (v.shape[0] < 0 || q.shape[0] < 0 || v.shape[0] == q.shape[0])),
-        "seqlens_k must be [batch]"
+        seqlens
+            .as_ref()
+            .is_some_and(|v| gqa_seqlens_shape_compatible(&v.shape, q.shape[0])),
+        "seqlens_k must be [batch] or have one batch dimension and singleton dimensions"
     );
     require!(
         node.input_info(6)
@@ -2762,16 +3134,16 @@ fn group_query_attention_compile_shape_safety(node: &NodeView) -> CompileShapeSa
             reason: "composed GQA logits, diagnostics and sinks use live eager geometry",
         };
     }
+    // A symbolic batch and an unsaturated local window are admitted only because compiled replay
+    // checks the live batch is 1 and the window covers every key (see `compiled_gqa_geometry`).
     if node
         .input_info(0)
-        .is_none_or(|q| q.shape.first() != Some(&1))
+        .is_none_or(|q| q.shape.first().is_none_or(|&b| b != 1 && b >= 0))
         || !node.input_present(3)
         || node.int_attr("causal", 1) == 0
-        || (node.int_attr("local_window_size", -1) > 0
-            && node.int_attr("sliding_window_cache", 0) == 0)
     {
         return CompileShapeSafety::EagerOnly {
-            reason: "per-batch sequence lengths and local/bidirectional GQA use live eager geometry",
+            reason: "per-batch sequence lengths and bidirectional GQA use live eager geometry",
         };
     }
     group_query_attention_compile_shape_safety_for(
@@ -3639,6 +4011,7 @@ fn shapeless(
     claim: crate::registry::ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Unknown,
         domain,
         op_type,
         min_opset,
@@ -3661,6 +4034,7 @@ fn shape_keyed(
 ) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain,
             op_type,
             min_opset,
@@ -4184,10 +4558,26 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             (kh_new, vh_new)
         };
 
-        // GQA broadcast to full head count, then causal SDPA (query i attends keys [0, past+i]).
-        let kh = gqa_repeat_heads(ctx, kh, kv_heads, g, total, head)?; // [1,H,total,head]
-        let vh = gqa_repeat_heads(ctx, vh, kv_heads, g, total, v_head)?;
         let softcap = n.floats.get("softcap").copied().unwrap_or(0.0);
+        let native_prefill_gqa = nq > 8
+            && g > 1
+            && !latent
+            && kquant.is_none()
+            && vquant.is_none()
+            && head_sink.is_none()
+            && softcap == 0.0
+            && std::env::var_os("ONNXRUNTIME_EP_MLX_PAGED_PREFILL_GQA")
+                .is_none_or(|value| value != "0" && !value.is_empty())
+            && super::paged_attention::gpu_stream(ctx)?;
+        let (kh, vh) = if native_prefill_gqa {
+            ctx.mark_fast("paged_prefill_native_gqa");
+            (kh, vh)
+        } else {
+            (
+                gqa_repeat_heads(ctx, kh, kv_heads, g, total, head)?,
+                gqa_repeat_heads(ctx, vh, kv_heads, g, total, v_head)?,
+            )
+        };
         let mut compute_dt = f32t;
         if nq == 1
             && total < 1024
@@ -4596,6 +4986,7 @@ pub fn register_attention(registry: &mut OpRegistry) {
     // attention-bias forms emit Slice and remain eager; unsupported forms are conservative too.
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "com.microsoft",
             op_type: "GroupQueryAttention",
             min_opset: K_ANY_OPSET,
@@ -4610,6 +5001,7 @@ pub fn register_attention(registry: &mut OpRegistry) {
     // deliberately eager so dynamic decode never captures a first-call shape.
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "Attention",
             min_opset: 23,
@@ -4649,25 +5041,29 @@ pub fn register_attention(registry: &mut OpRegistry) {
         crate::registry::MLX_SLICE_SHAPE_REASON,
     );
     // RotaryEmbedding: ai.onnx entered at opset 23; com.microsoft is version-insensitive.
-    shape_keyed(
-        registry,
-        "",
-        "RotaryEmbedding",
-        23,
-        K_ANY_OPSET,
-        rotary_embedding_op,
-        rotary_embedding_claim,
-        crate::registry::MLX_SLICE_SHAPE_REASON,
+    registry.register_shape_classified(
+        OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
+            domain: "",
+            op_type: "RotaryEmbedding",
+            min_opset: 23,
+            max_opset: K_ANY_OPSET,
+            handler: rotary_embedding_op,
+            claim: rotary_embedding_claim,
+        },
+        rotary_embedding_compile_shape_safety,
     );
-    shape_keyed(
-        registry,
-        "com.microsoft",
-        "RotaryEmbedding",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
-        rotary_embedding_op,
-        rotary_embedding_claim,
-        crate::registry::MLX_SLICE_SHAPE_REASON,
+    registry.register_shape_classified(
+        OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
+            domain: "com.microsoft",
+            op_type: "RotaryEmbedding",
+            min_opset: K_ANY_OPSET,
+            max_opset: K_ANY_OPSET,
+            handler: rotary_embedding_op,
+            claim: rotary_embedding_claim,
+        },
+        rotary_embedding_compile_shape_safety,
     );
     shape_keyed(
         registry,

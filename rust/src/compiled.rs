@@ -42,6 +42,9 @@ use crate::registry::CompileShapeSafety;
 use crate::sys::mlx as mlxsys;
 use crate::sys::ort;
 
+/// Shared metadata-specialization bound; not a memory credit or a data/owner key.
+pub(crate) const MAX_COMPILED_SPECIALIZATIONS: usize = 16;
+
 /// Decide whether a compiled fast path is allowed for this plan. The caller passes whether that
 /// particular route has an unsupported graph-structure dependency. Static control flow is allowed
 /// on the general route and specialized below.
@@ -268,29 +271,84 @@ pub fn general_enabled(has_control_flow: bool, nodes: &[NodeDesc]) -> bool {
         && compile_shape_mode_supported(nodes, false)
 }
 
+/// Validate scalar metadata before touching control bytes. Shape [] is one
+/// scalar; zero, negative and multi-element dimensions are rejected first.
+///
+/// # Safety
+/// If metadata describes the requested one-element dtype, data must point to
+/// that live element. Invalid metadata may use a null/unreadable pointer: it is
+/// rejected without dereferencing it. Byte copying requires no i64 alignment.
+unsafe fn checked_control_bytes<const N: usize>(
+    data: *const std::ffi::c_void,
+    shape: &[i64],
+    dtype: ort::ONNXTensorElementDataType,
+    expected: ort::ONNXTensorElementDataType,
+    name: &str,
+) -> Result<[u8; N], MlxError> {
+    if dtype != expected {
+        return Err(format!(
+            "MLX control-flow input {name}: incorrect dtype {dtype}; supply the declared scalar control dtype {expected}"
+        ));
+    }
+    if shape.iter().any(|&dimension| dimension != 1) {
+        return Err(format!(
+            "MLX control-flow input {name}: shape {shape:?} must contain exactly one element; supply a scalar or singleton tensor"
+        ));
+    }
+    if data.is_null() {
+        return Err(format!(
+            "MLX control-flow input {name}: scalar control has null data; supply its live bytes"
+        ));
+    }
+    let mut bytes = [0; N];
+    unsafe { std::ptr::copy_nonoverlapping(data.cast::<u8>(), bytes.as_mut_ptr(), N) };
+    Ok(bytes)
+}
+
+fn host_control_bytes<const N: usize>(
+    r: &crate::engine::TensorRef,
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    expected: ort::ONNXTensorElementDataType,
+) -> Result<[u8; N], MlxError> {
+    let (data, shape, dtype) = match r.source {
+        Src::Initializer => {
+            let init = r
+                .init
+                .as_ref()
+                .ok_or_else(|| format!("control-flow initializer {} has no data", r.name))?;
+            if init.count != 1 {
+                return Err(format!(
+                    "MLX control-flow initializer {} has {} elements; supply exactly one scalar control",
+                    r.name, init.count
+                ));
+            }
+            (init.data, init.shape.clone(), init.dtype)
+        }
+        Src::CtxInput => read_ctx_input_raw(api, kctx, r.ctx_index)?,
+        _ => {
+            return Err(format!(
+                "control-flow input {} is not host-readable; use eager execution for body-local controls",
+                r.name
+            ));
+        }
+    };
+    // Source metadata and the dtype/shape guard establish N readable bytes for
+    // these two typed call sites; no cast to an aligned i64 pointer is used.
+    unsafe { checked_control_bytes(data, &shape, dtype, expected, &r.name) }
+}
+
 fn host_scalar_i64(
     r: &crate::engine::TensorRef,
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
 ) -> Result<i64, MlxError> {
-    let data = match r.source {
-        Src::Initializer => r
-            .init
-            .as_ref()
-            .map(|init| init.data)
-            .ok_or_else(|| format!("control-flow initializer {} has no data", r.name))?,
-        Src::CtxInput => read_ctx_input_raw(api, kctx, r.ctx_index)?.0,
-        _ => {
-            return Err(format!(
-                "control-flow input {} is not host-readable",
-                r.name
-            ));
-        }
-    };
-    if data.is_null() {
-        return Err(format!("control-flow input {} has null data", r.name));
-    }
-    Ok(unsafe { *(data as *const i64) })
+    Ok(i64::from_ne_bytes(host_control_bytes(
+        r,
+        api,
+        kctx,
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+    )?))
 }
 
 fn host_scalar_bool(
@@ -298,24 +356,13 @@ fn host_scalar_bool(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
 ) -> Result<bool, MlxError> {
-    let data = match r.source {
-        Src::Initializer => r
-            .init
-            .as_ref()
-            .map(|init| init.data)
-            .ok_or_else(|| format!("control-flow initializer {} has no data", r.name))?,
-        Src::CtxInput => read_ctx_input_raw(api, kctx, r.ctx_index)?.0,
-        _ => {
-            return Err(format!(
-                "control-flow input {} is not host-readable",
-                r.name
-            ));
-        }
-    };
-    if data.is_null() {
-        return Err(format!("control-flow input {} has null data", r.name));
-    }
-    Ok(unsafe { *(data as *const u8) } != 0)
+    let [value] = host_control_bytes(
+        r,
+        api,
+        kctx,
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+    )?;
+    Ok(value != 0)
 }
 
 /// Values that change the graph emitted by the eager Rust translator. MLX's shape-keyed cache only
@@ -457,6 +504,499 @@ pub fn detect_seq_len(
     None
 }
 
+/// Compiled GQA and RoPE traces assume one sequence: GQA ignores per-batch lengths and its batched
+/// fallback reads host values. Symbolic-batch decoders therefore replay compiled only at batch 1.
+fn compiled_attention_contract_holds(
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    plan: &Plan,
+    slot: Slot,
+) -> Result<bool, MlxError> {
+    let guarded = |n: &&crate::engine::NodeDesc| {
+        n.op_type == "GroupQueryAttention"
+            || (slot == Slot::Decode && n.op_type == "RotaryEmbedding")
+    };
+    // GQA's past KV and lengths carry its batch, so unrelated partition inputs may batch
+    // independently. A RoPE-only plan has no such anchor and checks every boundary input.
+    if !plan.nodes.iter().any(|n| guarded(&n)) {
+        return Ok(true);
+    }
+    let has_gqa = plan
+        .nodes
+        .iter()
+        .any(|n| n.op_type == "GroupQueryAttention");
+    // Compiled GQA ignores seqlens_k values, so the lengths must match the batch-1 contract that
+    // eager validates: one element equal to total_sequence_length - 1. Unreadable lengths decline.
+    // Replay shares one offset across the partition, and shape-keyed traces derive their static
+    // past from the attention_mask width, so every total and that width must agree.
+    let mask = plan
+        .nodes
+        .iter()
+        .flat_map(|n| n.inputs.iter())
+        .find(|inp| inp.source == Src::CtxInput && inp.name == "attention_mask");
+    let mask_width = match mask {
+        Some(mask) => read_ctx_input_metadata(api, kctx, mask.ctx_index)?
+            .0
+            .get(1)
+            .copied(),
+        None => None,
+    };
+    let mut shared_total = None;
+    for n in plan
+        .nodes
+        .iter()
+        .filter(|n| n.op_type == "GroupQueryAttention")
+    {
+        let (Some(lengths), Some(total)) = (n.inputs.get(5), n.inputs.get(6)) else {
+            continue;
+        };
+        let value = |t| host_int_tensor(api, kctx, plan, t, 0);
+        let (Some((lengths, _)), Some((total, _))) = (value(lengths)?, value(total)?) else {
+            return Ok(false);
+        };
+        if lengths.len() != 1 || total.len() != 1 || lengths[0] != total[0] - 1 {
+            return Ok(false);
+        }
+        let live_total = n.inputs[6].source == Src::CtxInput && !n.inputs[6].constant;
+        if *shared_total.get_or_insert(total[0]) != total[0]
+            || (mask.is_some() && mask_width != Some(total[0]))
+            || (mask.is_none() && !live_total)
+        {
+            return Ok(false);
+        }
+    }
+    let mut seen = HashSet::new();
+    for inp in plan
+        .nodes
+        .iter()
+        .filter(|n| !has_gqa || guarded(n))
+        .flat_map(|node| node.inputs.iter())
+    {
+        let inp = match inp.source {
+            Src::CtxInput => inp,
+            Src::Intermediate => {
+                match crate::ops::attention::reshaped_boundary_input(&plan.nodes, &inp.name) {
+                    Some(input) => input,
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        if !inp.constant && seen.insert(inp.ctx_index) {
+            let (shape, _dtype) = read_ctx_input_metadata(api, kctx, inp.ctx_index)?;
+            if shape.len() >= 2 && shape[0] != 1 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Shapeless replay broadcasts skip normalization's residual Add, while eager rejects incompatible
+/// input/skip extents. Boundary operands are checked live; in decode slots an in-plan operand
+/// inherits the query's [1,S] token extent, and elsewhere it cannot be proven and declines.
+fn skip_norm_shapes_hold(
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    plan: &Plan,
+    slot: Slot,
+) -> Result<bool, MlxError> {
+    let seq_len = (slot == Slot::Decode)
+        .then(|| detect_seq_len(api, kctx, plan))
+        .flatten()
+        .map(i64::from);
+    for n in plan.nodes.iter().filter(|n| {
+        matches!(
+            n.op_type.as_str(),
+            "SkipLayerNormalization" | "SkipSimplifiedLayerNormalization"
+        )
+    }) {
+        let mut shapes = Vec::with_capacity(2);
+        for inp in n.inputs.iter().take(2) {
+            shapes.push(match inp.source {
+                Src::CtxInput if !inp.constant => {
+                    Some(read_ctx_input_metadata(api, kctx, inp.ctx_index)?.0)
+                }
+                Src::Intermediate => None,
+                _ => continue,
+            });
+        }
+        match (&shapes[..], seq_len) {
+            ([Some(input), Some(skip)], _) => {
+                if !crate::ops::norm::skip_shapes_compatible(input, skip) {
+                    return Ok(false);
+                }
+            }
+            (operands, _) if operands.iter().all(Option::is_none) => {}
+            (operands, Some(s)) => {
+                let token = |shape: &Vec<i64>| match shape.len() {
+                    1 => true,
+                    2 => shape[0] == s,
+                    3 => shape[0] == 1 && shape[1] == s,
+                    _ => false,
+                };
+                if !operands.iter().flatten().all(token) {
+                    return Ok(false);
+                }
+            }
+            (_, None) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Host value and shape of a small integer tensor, following value-exact integer chains such as
+/// GenAI's `Cast(ReduceSum(mask) - 1)` and `Cast(Gather(Shape(mask), 1))`. `None` when the chain
+/// leaves those ops or exceeds the element budget.
+type HostInts = Option<(Vec<i64>, Vec<i64>)>;
+
+const MAX_HOST_INTS: usize = 1 << 20;
+
+fn host_integer_layout(
+    shape: &[i64],
+    dtype: ort::ONNXTensorElementDataType,
+    certified: Option<&crate::engine::InitData>,
+    name: &str,
+) -> Result<Option<(usize, usize, usize)>, MlxError> {
+    if shape.iter().any(|&dim| dim < 0) {
+        return Err(format!(
+            "MLX host integer input {name}: negative dimension in {shape:?}; supply a concrete nonnegative shape"
+        ));
+    }
+    let count = if shape.contains(&0) {
+        0
+    } else {
+        shape.iter().try_fold(1usize, |count, &dim| usize::try_from(dim).ok().and_then(|dim| count.checked_mul(dim))).ok_or_else(|| format!("MLX host integer input {name}: element count overflows for {shape:?}; reduce the input shape"))?
+    };
+    if let Some(metadata) = certified
+        && (metadata.dtype != dtype || metadata.shape != shape || metadata.count != count)
+    {
+        return Err(format!(
+            "MLX host integer input {name}: live dtype/shape/count differ from the certified initializer; keep the compiled initializer binding immutable"
+        ));
+    }
+    let width = match dtype {
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => 4,
+        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => 8,
+        _ => return Ok(None),
+    };
+    if count > MAX_HOST_INTS {
+        return Ok(None);
+    }
+    let bytes = count.checked_mul(width).ok_or_else(|| {
+        format!("MLX host integer input {name}: byte count overflows; reduce the input shape")
+    })?;
+    Ok(Some((count, width, bytes)))
+}
+
+/// Validate all metadata and the actual span before reading even one byte.
+/// # Safety
+/// A nonempty, admitted span must reference `actual_bytes` live readable bytes.
+unsafe fn checked_host_integer_values(
+    data: *const c_void,
+    shape: &[i64],
+    dtype: ort::ONNXTensorElementDataType,
+    actual_bytes: usize,
+    certified: Option<&crate::engine::InitData>,
+    name: &str,
+) -> Result<HostInts, MlxError> {
+    let Some((count, width, bytes)) = host_integer_layout(shape, dtype, certified, name)? else {
+        return Ok(None);
+    };
+    if actual_bytes != bytes {
+        return Err(format!(
+            "MLX host integer input {name}: storage has {actual_bytes} bytes, expected {bytes} for {shape:?}; supply a complete tensor span"
+        ));
+    }
+    if count == 0 {
+        return Ok(Some((Vec::new(), shape.to_vec())));
+    }
+    if data.is_null() {
+        return Err(format!(
+            "MLX host integer input {name}: nonempty tensor has null storage; supply its live bytes"
+        ));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), bytes) };
+    let values = if width == 4 {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| i64::from(i32::from_ne_bytes(*b)))
+            .collect()
+    } else {
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| i64::from_ne_bytes(*b))
+            .collect()
+    };
+    Ok(Some((values, shape.to_vec())))
+}
+
+fn host_int_tensor(
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    plan: &Plan,
+    t: &crate::engine::TensorRef,
+    depth: usize,
+) -> Result<HostInts, MlxError> {
+    if t.source == Src::CtxInput {
+        let value = read_ctx_input_value(api, kctx, t.ctx_index)?;
+        let api = unsafe { &*api };
+        let (shape, dtype) = crate::engine::read_ort_tensor_metadata(api, value)?;
+        let certified = t
+            .is_constant_initializer()
+            .then_some(t.init.as_ref())
+            .flatten();
+        let Some((count, _, expected_bytes)) =
+            host_integer_layout(&shape, dtype, certified, &t.name)?
+        else {
+            return Ok(None);
+        };
+        let get_size = api.GetTensorSizeInBytes.ok_or("MLX host integer inputs require ORT GetTensorSizeInBytes; rebuild with the matching SDK")?;
+        let mut bytes = 0;
+        crate::engine::ort_status(
+            api,
+            unsafe { get_size(value, &mut bytes) },
+            "GetTensorSizeInBytes for host integer input",
+        )?;
+        if bytes != expected_bytes {
+            return Err(format!(
+                "MLX host integer input {}: storage has {bytes} bytes, expected {expected_bytes}; supply a complete tensor span",
+                t.name
+            ));
+        }
+        // Zero tensors may legally expose null data; never construct a null slice.
+        let data = if count == 0 {
+            std::ptr::null()
+        } else if let Some(data) = crate::device::host_data(api, value)? {
+            data
+        } else {
+            let get_data = api
+                .GetTensorData
+                .ok_or("MLX host integer inputs require ORT GetTensorData")?;
+            let mut data = std::ptr::null();
+            crate::engine::ort_status(
+                api,
+                unsafe { get_data(value, &mut data) },
+                "GetTensorData for host integer input",
+            )?;
+            data
+        };
+        return unsafe {
+            checked_host_integer_values(data, &shape, dtype, bytes, certified, &t.name)
+        };
+    }
+    if let Some(init) = &t.init {
+        let Some((count, _, _)) =
+            host_integer_layout(&init.shape, init.dtype, Some(init), &t.name)?
+        else {
+            return Ok(None);
+        };
+        let bytes = match &init.owned {
+            Some(storage) => {
+                if count != 0 && init.data != storage.as_ptr().cast() {
+                    return Err(format!(
+                        "MLX host integer initializer {}: data does not reference its retained owner; rebuild the initializer binding",
+                        t.name
+                    ));
+                }
+                storage.len()
+            }
+            None if count == 0 => 0,
+            None => {
+                return Err(format!(
+                    "MLX host integer initializer {} has no retained payload owner; bind live context storage or retain owned bytes",
+                    t.name
+                ));
+            }
+        };
+        return unsafe {
+            checked_host_integer_values(
+                init.data,
+                &init.shape,
+                init.dtype,
+                bytes,
+                Some(init),
+                &t.name,
+            )
+        };
+    }
+    if t.source != Src::Intermediate || depth > 16 {
+        return Ok(None);
+    }
+    let Some(node) = plan
+        .nodes
+        .iter()
+        .find(|n| n.outputs.first().is_some_and(|o| o.name == t.name))
+    else {
+        return Ok(None);
+    };
+    if !matches!(node.domain.as_str(), "" | "ai.onnx") {
+        return Ok(None);
+    }
+    let input = |i: usize| -> Result<HostInts, MlxError> {
+        match node.inputs.get(i).filter(|t| !t.name.is_empty()) {
+            Some(t) => host_int_tensor(api, kctx, plan, t, depth + 1),
+            None => Ok(None),
+        }
+    };
+    Ok(match node.op_type.as_str() {
+        "Identity" => input(0)?,
+        "Cast" => match node.ints.get("to").map(|&to| to as u32) {
+            Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) => input(0)?,
+            Some(ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) => input(0)?
+                .map(|(values, shape)| {
+                    (values.iter().map(|&v| i64::from(v as i32)).collect(), shape)
+                }),
+            _ => None,
+        },
+        "Add" | "Sub" => match (input(0)?, input(1)?) {
+            (Some((a, a_shape)), Some((b, b_shape))) => {
+                let sub = node.op_type == "Sub";
+                let apply = |x: i64, y: i64| {
+                    if sub {
+                        x.wrapping_sub(y)
+                    } else {
+                        x.wrapping_add(y)
+                    }
+                };
+                if b.len() == 1 && a_shape.len() >= b_shape.len() {
+                    Some((a.iter().map(|&x| apply(x, b[0])).collect(), a_shape))
+                } else if a.len() == 1 && b_shape.len() >= a_shape.len() {
+                    Some((b.iter().map(|&y| apply(a[0], y)).collect(), b_shape))
+                } else if a_shape == b_shape {
+                    Some((
+                        a.iter().zip(&b).map(|(&x, &y)| apply(x, y)).collect(),
+                        a_shape,
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        "Shape" => node
+            .inputs
+            .first()
+            .filter(|t| t.source == Src::CtxInput && !t.constant)
+            .map(|t| read_ctx_input_metadata(api, kctx, t.ctx_index))
+            .transpose()?
+            .map(|(shape, _)| {
+                let rank = shape.len() as i64;
+                let clamp = |v: i64| (if v < 0 { v + rank } else { v }).clamp(0, rank) as usize;
+                let start = clamp(node.ints.get("start").copied().unwrap_or(0));
+                let end = clamp(node.ints.get("end").copied().unwrap_or(rank));
+                let dims = shape[start..end.max(start)].to_vec();
+                let len = dims.len() as i64;
+                (dims, vec![len])
+            }),
+        "Gather" => match (input(0)?, input(1)?) {
+            (Some((data, data_shape)), Some((indices, indices_shape)))
+                if data_shape.len() == 1 && node.ints.get("axis").copied().unwrap_or(0) == 0 =>
+            {
+                let n = data.len() as i64;
+                indices
+                    .iter()
+                    .map(|&i| {
+                        let i = if i < 0 { i + n } else { i };
+                        (0..n).contains(&i).then(|| data[i as usize])
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|values| (values, indices_shape))
+            }
+            _ => None,
+        },
+        "ReduceSum" => {
+            let Some((values, shape)) = input(0)? else {
+                return Ok(None);
+            };
+            let rank = shape.len() as i64;
+            let axes = if node.since_version >= 13 {
+                match input(1)? {
+                    Some((axes, _)) => Some(axes),
+                    None if node.inputs.get(1).is_none_or(|t| t.name.is_empty()) => None,
+                    None => return Ok(None),
+                }
+            } else {
+                node.int_arrays.get("axes").cloned()
+            };
+            let axes: Vec<usize> = match axes {
+                Some(axes) if !axes.is_empty() => {
+                    match axes
+                        .iter()
+                        .map(|&a| {
+                            let a = if a < 0 { a + rank } else { a };
+                            (0..rank).contains(&a).then_some(a as usize)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        Some(axes) => axes,
+                        None => return Ok(None),
+                    }
+                }
+                _ if node.ints.get("noop_with_empty_axes").copied().unwrap_or(0) != 0 => {
+                    return Ok(Some((values, shape)));
+                }
+                _ => (0..shape.len()).collect(),
+            };
+            let keep = node.ints.get("keepdims").copied().unwrap_or(1) != 0;
+            let out_dims: Vec<i64> = shape
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| if axes.contains(&i) { 1 } else { d })
+                .collect();
+            let Some(count) = out_dims
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?))
+                .filter(|&n| n <= MAX_HOST_INTS)
+            else {
+                return Ok(None);
+            };
+            let mut out = vec![0i64; count];
+            for (flat, &v) in values.iter().enumerate() {
+                let (mut rem, mut index, mut stride) = (flat, 0usize, 1usize);
+                for axis in (0..shape.len()).rev() {
+                    let coord = rem % shape[axis] as usize;
+                    rem /= shape[axis] as usize;
+                    if !axes.contains(&axis) {
+                        index += coord * stride;
+                    }
+                    stride *= out_dims[axis] as usize;
+                }
+                out[index] = out[index].wrapping_add(v);
+            }
+            let out_shape = if keep {
+                out_dims
+            } else {
+                (0..shape.len())
+                    .filter(|i| !axes.contains(i))
+                    .map(|i| shape[i])
+                    .collect()
+            };
+            Some((out, out_shape))
+        }
+        _ => None,
+    })
+}
+
+/// Smallest positive non-sliding GQA window. Compiled GQA attends to the whole valid prefix, which
+/// equals the windowed result only while every query sees at most `local_window_size` keys.
+fn compiled_gqa_window(plan: &Plan) -> i32 {
+    plan.nodes
+        .iter()
+        .filter(|n| {
+            n.op_type == "GroupQueryAttention"
+                && n.ints.get("sliding_window_cache").copied().unwrap_or(0) == 0
+        })
+        .filter_map(|n| n.ints.get("local_window_size").copied())
+        .filter(|&w| w > 0)
+        .min()
+        .map_or(i32::MAX, |w| w.min(i64::from(i32::MAX)) as i32)
+}
+
 pub fn detect_batch_size(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
@@ -530,7 +1070,7 @@ pub fn detect_attention_generation_key(
 /// valid keys after this step (= `total_sequence_length[0]`, or the `attention_mask` width when that
 /// scalar is computed in-subgraph). Shared iff `cap > total - S` (the buffer holds more than the
 /// valid past). Returns `(shared, mask_ctx_index, total_seq_ctx_index)`. `None` when the shape is not
-/// a recognizable decoder GQA.
+/// a recognizable decoder GQA or GQAs mix shared and growing caches.
 fn detect_shared_kv(
     plan: &Plan,
     api: *const ort::OrtApi,
@@ -544,6 +1084,7 @@ fn detect_shared_kv(
         .find(|inp| inp.source == Src::CtxInput && inp.name == "attention_mask")
         .map(|inp| inp.ctx_index as i32)
         .unwrap_or(-1);
+    let mut detected = None;
     for node in &plan.nodes {
         if node.op_type != "GroupQueryAttention" || node.inputs.len() < 7 {
             continue;
@@ -579,9 +1120,130 @@ fn detect_shared_kv(
         if s <= 0 || total < s || total - s > cap {
             return None;
         }
-        return Some((cap > total - s, mask_ctx_index, total_seq_ctx_index));
+        let found = (cap > total - s, mask_ctx_index, total_seq_ctx_index);
+        // One closure traces one cache contract; mixed shared and growing caches run eagerly.
+        if detected.is_some_and(|d: (bool, i32, i32)| d.0 != found.0) {
+            return None;
+        }
+        detected.get_or_insert(found);
     }
-    None
+    detected
+}
+
+/// The live valid past length when this apply feeds GQA past K/V as valid-prefix views (see
+/// [`Plan::narrow_shared_kv`]); `None` when the slot keeps full-capacity inputs.
+fn narrow_kv_valid_past(
+    plan_ptr: *mut Plan,
+    slot: Slot,
+    cfg: crate::engine::CompiledConfig,
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+) -> Result<Option<i32>, MlxError> {
+    let plan = unsafe { &*plan_ptr };
+    let c = slot.get(plan);
+    if !plan.narrow_shared_kv || !c.shared_kv || cfg.shape_mode != ShapeMode::Shapeless {
+        return Ok(None);
+    }
+    let s = detect_seq_len(api, kctx, plan).unwrap_or(1);
+    let total = if c.total_seq_ctx_index >= 0 {
+        let (data, _, _) = read_ctx_input_raw(api, kctx, c.total_seq_ctx_index as usize)?;
+        if data.is_null() {
+            return Ok(Some(0));
+        }
+        unsafe { *(data as *const i32) }
+    } else if c.mask_ctx_index >= 0 {
+        let (shape, _) = read_ctx_input_metadata(api, kctx, c.mask_ctx_index as usize)?;
+        shape.get(1).copied().unwrap_or(0) as i32
+    } else {
+        return Ok(Some(0));
+    };
+    Ok(Some((total - s).max(0)))
+}
+
+/// The valid past length of a shared-buffer slot this apply, from `total_sequence_length` or the
+/// `attention_mask` width; `None` when neither is a readable context input.
+fn shared_valid_past(
+    plan: &Plan,
+    slot: Slot,
+    api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    s: i32,
+) -> Result<Option<i32>, MlxError> {
+    let c = slot.get(plan);
+    let total = if c.total_seq_ctx_index >= 0 {
+        let (data, _, _) = read_ctx_input_raw(api, kctx, c.total_seq_ctx_index as usize)?;
+        if data.is_null() {
+            return Ok(None);
+        }
+        unsafe { *(data as *const i32) }
+    } else if c.mask_ctx_index >= 0 {
+        let (shape, _) = read_ctx_input_metadata(api, kctx, c.mask_ctx_index as usize)?;
+        *shape.get(1).unwrap_or(&0) as i32
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(total - s))
+}
+
+/// Metal page size used to round valid-prefix KV wraps and size classes.
+const KV_PAGE: usize = 16384;
+
+/// Wrap only the valid `[0, valid_past)` rows of each `[cap, hd]` slab of a borrowed
+/// `[B,kv,cap,hd]` KV buffer. A GPU kernel that binds a no-copy wrap maps the whole buffer, so
+/// importing the full fixed-capacity cache costs O(capacity) per token even when attention reads
+/// only the prefix. Each slab wrap is rounded up to whole Metal pages within its slab. A buffer that
+/// stays in place reuses a persistent whole-buffer wrap instead (see [`crate::input_wrap`]).
+fn kv_prefix_input(
+    data: *const std::os::raw::c_void,
+    shape: &[i32],
+    dtype: ort::ONNXTensorElementDataType,
+    valid_past: i32,
+    stream: mlxsys::mlx_stream,
+    arena: &mut Vec<Array>,
+) -> Result<Array, MlxError> {
+    let (cap, hd) = (shape[2], shape[3]);
+    let mdt = mlx_dtype_from_onnx(dtype);
+    let row = hd as usize * unsafe { mlxsys::mlx_dtype_size(mdt) };
+    let wrap_rows = if row > 0 && KV_PAGE.is_multiple_of(row) {
+        let per_page = (KV_PAGE / row) as i32;
+        (valid_past.saturating_add(per_page - 1) / per_page)
+            .max(1)
+            .saturating_mul(per_page)
+            .min(cap)
+    } else {
+        valid_past.max(1).min(cap)
+    };
+    let slabs = shape[0] as usize * shape[1] as usize;
+    let mut parts = VectorArray::new();
+    let mut views = Vec::with_capacity(slabs);
+    for slab in 0..slabs {
+        let ptr = unsafe { data.cast::<u8>().add(slab * cap as usize * row) };
+        let wrap = Array::from_data_managed(ptr.cast(), &[1, 1, wrap_rows, hd], mdt);
+        let view = mk_slice(wrap.as_raw(), &[0; 4], &[1, 1, valid_past, hd], stream)?;
+        parts.append(view.as_raw());
+        arena.push(wrap);
+        views.push(view);
+    }
+    if slabs == 1 {
+        return Ok(views.pop().expect("one slab view"));
+    }
+    let mut joined = unsafe { mlxsys::mlx_array_new() };
+    if unsafe { mlxsys::mlx_concatenate_axis(&mut joined, parts.as_raw(), 1, stream) } != 0 {
+        return Err(format!(
+            "MLX: failed to gather the valid KV prefix ({valid_past} of {cap} rows, shape {shape:?})"
+        ));
+    }
+    let joined = Array::from_raw(joined);
+    arena.extend(views);
+    let target = [shape[0], shape[1], valid_past, hd];
+    let mut out = unsafe { mlxsys::mlx_array_new() };
+    if unsafe { mlxsys::mlx_reshape(&mut out, joined.as_raw(), target.as_ptr(), 4, stream) } != 0 {
+        return Err(format!(
+            "MLX: failed to reshape the valid KV prefix to {target:?}"
+        ));
+    }
+    arena.push(joined);
+    Ok(Array::from_raw(out))
 }
 
 /// A contiguous unit-stride slice `[start, stop)` -> owning [`Array`].
@@ -639,6 +1301,89 @@ fn shape_of(a: mlxsys::mlx_array) -> Vec<i32> {
     (0..nd).map(|i| unsafe { *sh.add(i) }).collect()
 }
 
+struct LiveTraceContext<'a> {
+    payload: *mut TracePayload,
+    _resources: std::marker::PhantomData<&'a crate::resources::OperationResources>,
+}
+impl<'a> LiveTraceContext<'a> {
+    // The caller keeps this stable payload Box alive until the guard drops.
+    unsafe fn new(
+        payload: *mut TracePayload,
+        kctx: *mut ort::OrtKernelContext,
+        resources: &'a crate::resources::OperationResources,
+    ) -> Self {
+        unsafe {
+            (*payload).kctx = kctx;
+            (*payload).resources = resources;
+        }
+        Self {
+            payload,
+            _resources: std::marker::PhantomData,
+        }
+    }
+}
+impl Drop for LiveTraceContext<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.payload).resources = std::ptr::null();
+            (*self.payload).kctx = std::ptr::null_mut();
+        }
+    }
+}
+
+/// The same actual-view validation is required by whole and internal capture.
+pub(crate) fn needs_preflight(node: &NodeDesc) -> bool {
+    crate::ops::vision::needs_roi_validation(node)
+        || crate::ops::attention::needs_rotary_position_validation(node)
+        || crate::ops::quant::needs_matmul_integer_validation(node)
+}
+
+fn preflight_producer(node: &NodeDesc, all: &[NodeDesc]) -> bool {
+    matches!(
+        node.op_type.as_str(),
+        "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Identity"
+    ) && node.outputs.iter().any(|output| {
+        all.iter()
+            .filter(|n| crate::ops::attention::needs_rotary_position_validation(n))
+            .any(|n| n.inputs.iter().any(|i| i.name == output.name))
+    })
+}
+
+pub(crate) fn validate_preflight(
+    ctx: &mut TranslationContext<'_>,
+    all: &[NodeDesc],
+) -> Result<bool, MlxError> {
+    let nodes: Vec<_> = all
+        .iter()
+        .filter(|n| crate::ops::vision::needs_roi_validation(n))
+        .cloned()
+        .collect();
+    if !nodes.is_empty() && !crate::ops::vision::validate_compiled_rois(ctx, &nodes)? {
+        return Ok(false);
+    }
+    let nodes: Vec<_> = all
+        .iter()
+        .filter(|n| crate::ops::attention::needs_rotary_position_validation(n))
+        .cloned()
+        .collect();
+    if !nodes.is_empty() {
+        let producers: Vec<_> = all
+            .iter()
+            .filter(|p| preflight_producer(p, all))
+            .cloned()
+            .collect();
+        if !crate::ops::attention::validate_compiled_rotary_positions(ctx, &nodes, &producers)? {
+            return Ok(false);
+        }
+    }
+    let nodes: Vec<_> = all
+        .iter()
+        .filter(|n| crate::ops::quant::needs_matmul_integer_validation(n))
+        .cloned()
+        .collect();
+    Ok(nodes.is_empty() || crate::ops::quant::validate_compiled_matmul_integer(ctx, &nodes)?)
+}
+
 /// The compiled fast path for the given `slot`. Returns:
 ///   * `Ok(true)`  — the call was handled by the compiled closure (outputs already copied out).
 ///   * `Ok(false)` — the plan is not compile-eligible (caller must fall back to the eager path).
@@ -654,37 +1399,24 @@ pub fn try_compiled(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
     stream: mlxsys::mlx_stream,
+    resources: &crate::resources::OperationResources,
 ) -> Result<bool, MlxError> {
     let mut cfg = slot.get(unsafe { &*plan_ptr }).config;
     if !slot.get(unsafe { &*plan_ptr }).enabled {
         return Ok(false);
     }
-    {
-        let nodes: Vec<_> = unsafe { &*plan_ptr }
-            .nodes
+    let preflight = unsafe { &*plan_ptr }.nodes.iter().any(needs_preflight);
+    if preflight {
+        let all = &unsafe { &*plan_ptr }.nodes;
+        let nodes: Vec<_> = all
             .iter()
-            .filter(|n| crate::ops::vision::needs_roi_validation(n))
+            .filter(|node| needs_preflight(node) || preflight_producer(node, all))
             .cloned()
             .collect();
-        if !nodes.is_empty() {
-            let mut ctx = TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream);
-            if !crate::ops::vision::validate_compiled_rois(&mut ctx, &nodes)? {
-                return Ok(false);
-            }
-        }
-    }
-    {
-        let nodes: Vec<_> = unsafe { &*plan_ptr }
-            .nodes
-            .iter()
-            .filter(|n| crate::ops::attention::needs_rotary_position_validation(n))
-            .cloned()
-            .collect();
-        if !nodes.is_empty() {
-            let mut ctx = TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream);
-            if !crate::ops::attention::validate_compiled_rotary_positions(&mut ctx, &nodes)? {
-                return Ok(false);
-            }
+        let mut ctx =
+            TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources);
+        if !validate_preflight(&mut ctx, &nodes)? {
+            return Ok(false);
         }
     }
     let general = &unsafe { &*plan_ptr }.general;
@@ -714,7 +1446,7 @@ pub fn try_compiled(
             if let Some(&token) = general.host_specializations.get(&key) {
                 general.host_specialization_key = Some(key);
                 Some(token)
-            } else if general.host_specializations.len() >= 16 {
+            } else if general.host_specializations.len() >= MAX_COMPILED_SPECIALIZATIONS {
                 log::debug!("host-value specialization limit reached; using eager for new values");
                 return Ok(false);
             } else {
@@ -754,6 +1486,15 @@ pub fn try_compiled(
             cfg.contiguous_outputs = true;
             slot.get_mut(unsafe { &mut *plan_ptr }).config = cfg;
         }
+    }
+    if (slot != Slot::General
+        && (!compiled_attention_contract_holds(api, kctx, unsafe { &*plan_ptr }, slot)?
+            || (!(cfg.rope_as_data || cfg.kv_alias)
+                && compiled_gqa_window(unsafe { &*plan_ptr }) < i32::MAX)))
+        || (cfg.shape_mode == ShapeMode::Shapeless
+            && !skip_norm_shapes_hold(api, kctx, unsafe { &*plan_ptr }, slot)?)
+    {
+        return Ok(false);
     }
     // One-time discovery + compile. `build_closure` returns `false` for a TRANSIENT decline (the
     // constant cos/sin cache is not resident yet — it is only populated during the first eager
@@ -802,21 +1543,36 @@ pub fn try_compiled(
     // reuse them for both contrib MHA and native ONNX Attention.
     let mut arena: Vec<Array> = Vec::new();
     let mut borrowed_inputs = false;
+    let mut kv_prefix_bytes = 0usize;
+    // Bytes per valid row of the full-capacity shared K/V inputs a shape-keyed trace narrows itself.
+    let mut kv_row_bytes = 0usize;
     let mut input = VectorArray::new();
     {
         let dyn_inputs = slot.get(unsafe { &*plan_ptr }).dyn_inputs.clone();
-        let has_gqa = unsafe { &*plan_ptr }
-            .nodes
-            .iter()
-            .any(|n| n.op_type == "GroupQueryAttention");
+        // Native ONNX Attention supports empty past caches without freezing output geometry.
+        // GQA append/writeback and integer-matmul zero outputs require eager empty calls.
+        let reject_empty = cfg.shape_mode == ShapeMode::Shapeless
+            && unsafe { &*plan_ptr }.nodes.iter().any(|n| {
+                matches!(
+                    n.op_type.as_str(),
+                    "GroupQueryAttention"
+                        | "MatMulInteger"
+                        | "SkipLayerNormalization"
+                        | "SkipSimplifiedLayerNormalization"
+                )
+            });
         let stable_cross_indices = if unsafe { &*plan_ptr }.stable_cross_cache_enabled {
             unsafe { &*plan_ptr }.stable_cross_ctx_indices.clone()
         } else {
             Vec::new()
         };
+        let narrow_past = narrow_kv_valid_past(plan_ptr, slot, cfg, api, kctx)?;
         for di in &dyn_inputs {
             let value = read_ctx_input_value(api, kctx, di.ctx_index)?;
             if let Some(array) = crate::device::array(unsafe { &*api }, value)? {
+                if reject_empty && array.shape().contains(&0) {
+                    return Ok(false);
+                }
                 input.append(array.as_raw());
                 arena.push(array);
                 continue;
@@ -836,7 +1592,7 @@ pub fn try_compiled(
             }
             // Empty boundaries can become read-only K/V through intermediate elementwise ops.
             // Never replay the decoder trace's total-S append or delta writeback for that call.
-            if has_gqa && shape.contains(&0) {
+            if reject_empty && shape.contains(&0) {
                 return Ok(false);
             }
             let ishape: Vec<i32> = shape
@@ -846,7 +1602,11 @@ pub fn try_compiled(
             if stable_cross_indices.contains(&di.ctx_index)
                 && kv_sequence_length(&shape).is_some_and(|length| length > 1)
             {
-                let arr = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
+                let arr = resources.with_scope(crate::resources::Class::Kv, || {
+                    let array = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
+                    if unsafe { mlxsys::mlx_array_eval(array.as_raw()) } != 0 { return Err("MLX: generation-bound KV cache copy failed; check KvCache arena capacity".into()); }
+                    Ok(array)
+                })?;
                 input.append(arr.as_raw());
                 slot.get_mut(unsafe { &mut *plan_ptr })
                     .stable_cross_inputs
@@ -859,8 +1619,84 @@ pub fn try_compiled(
             // shared-buffer mode this is the per-token past K/V full [B,kv,cap,hd] buffer whose
             // memcpy dominated decode. (ORT KV buffers are 16 KB page-aligned, so Metal takes the
             // true no-copy path; small unaligned inputs fall back to MLX's internal copy.)
-            let arr = Array::from_data_managed(data, &ishape, mlx_dtype_from_onnx(dtype));
+            if let Some(imported) = resources.try_import_immutable_input(
+                di.ctx_index,
+                &ishape,
+                mlx_dtype_from_onnx(dtype),
+                &mut unsafe { &mut *plan_ptr }.immutable_inputs,
+            )? {
+                input.append(imported);
+                continue;
+            }
+            // Mutable owner retention grants lifetime, not permission to return
+            // before GPU reads complete. This flag covers both cold and warm wraps.
             borrowed_inputs = true;
+            let narrow_input = unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index);
+            let wrap = if resources.has_input_backing_api() {
+                unsafe { &mut *plan_ptr }.input_wraps.registered(
+                    di.ctx_index,
+                    data,
+                    &ishape,
+                    mlx_dtype_from_onnx(dtype),
+                    resources,
+                )?
+            } else if narrow_past.is_some() && narrow_input {
+                // Only the existing stock-ORT shared-K/V path uses VM pinning.
+                unsafe { &mut *plan_ptr }.input_wraps.unmanaged_kv(
+                    di.ctx_index,
+                    data,
+                    &ishape,
+                    mlx_dtype_from_onnx(dtype),
+                )
+            } else {
+                None
+            };
+            if resources.has_input_backing_api() {
+                crate::trace::tracer()
+                    .record_input_wrap(di.ctx_index, wrap.as_ref().map(|&(_, created)| created));
+            }
+            if let Some(vp) = narrow_past
+                && narrow_input
+            {
+                // A shared buffer always has capacity beyond the valid past; equality is a growing
+                // cache, whose present must not be returned as new rows only.
+                if ishape.len() != 4 || vp >= ishape[2] {
+                    return Ok(false);
+                }
+                kv_prefix_bytes = kv_prefix_bytes.max(
+                    ishape[0] as usize
+                        * ishape[1] as usize
+                        * vp as usize
+                        * ishape[3] as usize
+                        * unsafe { mlxsys::mlx_dtype_size(mlx_dtype_from_onnx(dtype)) },
+                );
+                crate::trace::tracer().record_kv_wrap(wrap.as_ref().map(|&(_, created)| created));
+                let view = match wrap {
+                    Some((full, _)) => mk_slice(
+                        full.as_raw(),
+                        &[0; 4],
+                        &[ishape[0], ishape[1], vp, ishape[3]],
+                        stream,
+                    )?,
+                    None => kv_prefix_input(data, &ishape, dtype, vp, stream, &mut arena)?,
+                };
+                input.append(view.as_raw());
+                arena.push(view);
+                continue;
+            }
+            if let Some((array, _)) = wrap {
+                input.append(array.as_raw());
+                continue;
+            }
+            if ishape.len() == 4 && narrow_input {
+                kv_row_bytes = kv_row_bytes.max(
+                    ishape[0] as usize
+                        * ishape[1] as usize
+                        * ishape[3] as usize
+                        * unsafe { mlxsys::mlx_dtype_size(mlx_dtype_from_onnx(dtype)) },
+                );
+            }
+            let arr = Array::from_data_managed(data, &ishape, mlx_dtype_from_onnx(dtype));
             input.append(arr.as_raw());
             arena.push(arr);
         }
@@ -890,16 +1726,11 @@ pub fn try_compiled(
         past = {
             let plan = unsafe { &*plan_ptr };
             let c = slot.get(plan);
-            if c.shared_kv && c.total_seq_ctx_index >= 0 {
-                let (data, _shape, _t) =
-                    read_ctx_input_raw(api, kctx, c.total_seq_ctx_index as usize)?;
-                if data.is_null() {
-                    return Ok(false);
+            if c.shared_kv && (c.total_seq_ctx_index >= 0 || c.mask_ctx_index >= 0) {
+                match shared_valid_past(plan, slot, api, kctx, s)? {
+                    Some(vp) => vp,
+                    None => return Ok(false),
                 }
-                (unsafe { *(data as *const i32) }) - s
-            } else if c.shared_kv && c.mask_ctx_index >= 0 {
-                let (shape, _t) = read_ctx_input_metadata(api, kctx, c.mask_ctx_index as usize)?;
-                (*shape.get(1).unwrap_or(&0) as i32) - s
             } else {
                 if c.rope_past_ctx_index < 0 {
                     return Ok(false);
@@ -935,6 +1766,13 @@ pub fn try_compiled(
             }
         }
 
+        if past
+            .checked_add(s)
+            .is_none_or(|total| total > compiled_gqa_window(unsafe { &*plan_ptr }))
+        {
+            return Ok(false);
+        }
+
         // Shared-buffer contract: append the live `valid_past` (= `past`) as a [1] int32 closure
         // input AFTER the synth RoPE rows. The compiled GQA op reads it to place the in-place K/V
         // write and build the causal mask — as pure per-step data, so shapeless compile never freezes
@@ -948,13 +1786,20 @@ pub fn try_compiled(
             );
             input.append(arr.as_raw());
             arena.push(arr);
-        }
-    }
-
-    // Refresh the live kernel context on the trace payload (only read during a (re)trace).
-    unsafe {
-        if let Some(p) = slot.get_mut(&mut *plan_ptr).payload.as_mut() {
-            p.kctx = kctx;
+            if cfg.shape_mode == ShapeMode::ShapeKeyed && past >= 0 {
+                // A shape-keyed trace bakes `valid_past` (see `build`); this `[valid_past + 1]`
+                // token makes MLX retrace when it changes even if no input shape encodes it.
+                let zeros = vec![0u8; past as usize + 1];
+                let token = Array::from_data(
+                    zeros.as_ptr() as *const std::os::raw::c_void,
+                    &[past + 1],
+                    mlxsys::mlx_dtype__MLX_UINT8,
+                );
+                input.append(token.as_raw());
+                arena.push(token);
+                // Its in-graph prefix transients grow with `valid_past` like decode's views.
+                kv_prefix_bytes = kv_prefix_bytes.max(kv_row_bytes * past as usize);
+            }
         }
     }
 
@@ -964,7 +1809,17 @@ pub fn try_compiled(
         Some(c) => c,
         None => return Ok(false),
     };
+    let payload = slot
+        .get_mut(unsafe { &mut *plan_ptr })
+        .payload
+        .as_deref_mut()
+        .ok_or("MLX: compiled closure has no trace payload; rebuild its plan")?
+        as *mut TracePayload;
+    // The Box stays stable through apply; retraces mutate caches, not payload ownership.
+    // RAII clears borrowed callback state on success, error and Rust unwinding.
+    let live = unsafe { LiveTraceContext::new(payload, kctx, resources) };
     let apply_res = closure.apply(&input);
+    drop(live);
     slot.get_mut(unsafe { &mut *plan_ptr }).closure = Some(closure);
 
     let outs = match apply_res {
@@ -984,10 +1839,29 @@ pub fn try_compiled(
     } else {
         None
     };
-    let ext_len = slot.get(unsafe { &*plan_ptr }).ext_outputs.len();
-    if outs.size() != ext_len {
+    let compiled = slot.get(unsafe { &*plan_ptr });
+    let ext_len = compiled.ext_outputs.len();
+    let guard_count = compiled.workspace_guards;
+    if outs.size() != ext_len + guard_count {
         return Err("MLX compiled closure returned an unexpected output count".into());
     }
+    for i in 0..guard_count {
+        if !crate::ops::quant::matmul_integer_partial_fits(&outs.get(ext_len + i).shape()) {
+            log::debug!("MatMulInteger: compiled workspace exceeds the limit; using eager");
+            return Ok(false);
+        }
+    }
+    let outs = if guard_count == 0 {
+        outs
+    } else {
+        let mut values = VectorArray::new();
+        for i in 0..ext_len {
+            values.append(outs.get(i).as_raw());
+        }
+        // Do not keep guard-only partials alive across evaluation and copy-out.
+        drop(outs);
+        values
+    };
     let mut device_outputs = !borrowed_inputs && ext_len > 0;
     if device_outputs {
         for i in 0..ext_len {
@@ -995,7 +1869,9 @@ pub fn try_compiled(
             device_outputs &= publish_device_output(api, kctx, output, &outs.get(i))?;
         }
     }
-    let eval_result = if device_outputs {
+    // A captured boundary must finish before its guard stops Metal capture.
+    let capture = tr.begin_gpu_capture();
+    let eval_result = if device_outputs && capture.is_none() {
         let result = unsafe { mlxsys::mlx_async_eval(outs.as_raw()) };
         if result == 0 {
             Ok(())
@@ -1003,7 +1879,6 @@ pub fn try_compiled(
             Err("MLX compiled device evaluation failed; inspect GPU availability".into())
         }
     } else {
-        let _capture = tr.begin_gpu_capture();
         let _eval_region = tr.eval_region();
         mlx::eval(&outs)
     };
@@ -1040,22 +1915,44 @@ pub fn try_compiled(
         let a = outs.get(i);
         // Clone the small OutRef so we don't hold a plan borrow across the copy-out FFI.
         let o: OutRef = slot.get(unsafe { &*plan_ptr }).ext_outputs[i].clone();
-        let delta = kv_present
-            .iter()
-            .find(|(name, _)| *name == o.name)
-            .and_then(|(_, past_ctx)| {
-                read_ctx_input_raw(api, kctx, *past_ctx)
-                    .ok()
-                    .map(|(p, _, _)| DeltaWrite {
-                        axis: 2,
-                        offset: past as i64,
-                        count: s_new as i64,
-                        alias_ptr: p as usize,
-                    })
-            });
+        let narrow = unsafe { &*plan_ptr }.narrow_shared_kv;
+        let delta = match kv_present.iter().find(|(name, _)| *name == o.name) {
+            Some((_, past_ctx)) => match read_ctx_input_raw(api, kctx, *past_ctx) {
+                Ok((p, shape, _)) => Some(DeltaWrite {
+                    axis: 2,
+                    offset: past as i64,
+                    count: s_new as i64,
+                    alias_ptr: p as usize,
+                    full_len: if narrow {
+                        shape.get(2).copied().unwrap_or(0)
+                    } else {
+                        0
+                    },
+                }),
+                // A valid-prefix present cannot take the full-shape fallback copy.
+                Err(e) if narrow => return Err(e),
+                Err(_) => None,
+            },
+            None => None,
+        };
         copy_out_raw_delta(api, kctx, &o, a.as_raw(), delta)?;
     }
     // `arena` (transient per-call inputs) drops here — after eval + copy-out have consumed them.
+    drop(arena);
+    drop(outs);
+    if kv_prefix_bytes > 0 {
+        // MLX reuses a cached buffer only within two pages of the request, so valid-prefix
+        // transients that grow each token would strand their predecessors in the cache. Release
+        // it whenever their size class moves (every 32 KiB of prefix per K/V buffer).
+        let bucket = kv_prefix_bytes / (2 * KV_PAGE);
+        let plan = unsafe { &mut *plan_ptr };
+        if plan.narrow_kv_bucket != bucket {
+            if plan.narrow_kv_bucket != 0 {
+                unsafe { mlxsys::mlx_clear_cache() };
+            }
+            plan.narrow_kv_bucket = bucket;
+        }
+    }
     Ok(true)
 }
 
@@ -1267,6 +2164,7 @@ fn build_closure(
         c.rope_past_axis = 2;
         c.payload = Some(Box::new(TracePayload {
             plan: plan_ptr,
+            resources: std::ptr::null(),
             ort_api: api,
             kctx,
             stream,
@@ -1311,7 +2209,14 @@ extern "C" fn trace_thunk(
     input: mlxsys::mlx_vector_array,
     payload: *mut c_void,
 ) -> std::os::raw::c_int {
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| trace_body(out, input, payload)));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let pl = unsafe { &*(payload as *const TracePayload) };
+        let resources = unsafe { pl.resources.as_ref() }
+            .ok_or("MLX: compiled trace has no live operation resource view")?;
+        resources.with_scope(crate::resources::Class::Session, || {
+            trace_body(out, input, payload)
+        })
+    }));
     match result {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => {
@@ -1359,32 +2264,26 @@ fn trace_body(
         )
     };
 
-    // Shape-keyed (prefill) shared-buffer traces know `valid_past` statically for this shape key (the
-    // attention_mask width = valid_past + S is part of the key). Recover it here from the live ctx so
-    // the compiled attention can be narrowed to the valid prefix `[0, valid_past+S)` instead of masked
-    // over the full KV capacity. Only enable the narrow path when valid_past is reliably known (mask
-    // width available and non-negative); otherwise leave `narrow` off so the trace keeps the safe
-    // full-cap masked path. Shapeless (decode) traces feed valid_past as data and never narrow.
+    // Shape-keyed (prefill) shared-buffer traces know `valid_past` statically: apply feeds a
+    // `[valid_past + 1]` shape token, so each value has its own trace. Narrow the compiled attention
+    // to the valid prefix `[0, valid_past+S)` instead of masking the full KV capacity.
+    // Shapeless (decode) traces feed valid_past as data.
     let mut narrow = false;
     let mut static_valid_past = 0i32;
-    if matches!(cfg.shape_mode, ShapeMode::ShapeKeyed) && cfg.rope_as_data && shared_kv {
+    if matches!(cfg.shape_mode, ShapeMode::ShapeKeyed) && shared_kv {
         let s = detect_seq_len(api, kctx, unsafe { &*plan_ptr }).unwrap_or(1);
-        let mask_idx = slot.get(unsafe { &*plan_ptr }).mask_ctx_index;
-        if mask_idx >= 0
-            && let Ok((_d, shape, _t)) = read_ctx_input_raw(api, kctx, mask_idx as usize)
+        if let Some(vp) = shared_valid_past(unsafe { &*plan_ptr }, slot, api, kctx, s)?
+            && vp >= 0
         {
-            let vp = (*shape.get(1).unwrap_or(&0) as i32) - s;
-            if vp >= 0 {
-                narrow = true;
-                static_valid_past = vp;
-            }
+            narrow = true;
+            static_valid_past = vp;
         }
     }
 
-    let (res_raw, arena, kv_present) = {
+    let (res_raw, kv_present, workspace_guards) = {
         let plan = unsafe { &mut *plan_ptr };
         let native_attention_decode = plan.native_attention_decode;
-        let mut tc = TranslationContext::new(plan, api, kctx, stream);
+        let mut tc = TranslationContext::new(plan, api, kctx, stream, unsafe { &*pl.resources });
         // Independent of the branch below: record ShapeKeyed-ness alone (general/prefill vs decode),
         // for opt-in fast kernels that must never run during (Shapeless) decode.
         tc.set_shape_keyed_compile(matches!(cfg.shape_mode, ShapeMode::ShapeKeyed));
@@ -1428,17 +2327,17 @@ fn trace_body(
 
         let res = tc.run_trace(&ext_outputs, cfg.contiguous_outputs)?;
         let kv_present = tc.take_compiled_kv_present();
-        let arena = tc.take_arena();
-        (res.into_raw(), arena, kv_present)
-        // `tc` dropped here (its arena already taken) — releases the plan borrow.
+        let workspace_guards = tc.compiled_workspace_guard_count();
+        (res.into_raw(), kv_present, workspace_guards)
+        // Owning outputs and MLX specialization tape retain reachable arrays.
+        // Drop transient C wrappers with this translation, including failed retraces.
     };
 
-    // Hand the trace's transient handles + discovered KV-present set to the slot so the compiled
-    // graph (walked after this thunk returns) keeps its inputs alive; they are freed once with the
-    // plan.
+    // Publish only output ownership and discovered KV metadata; the compiler
+    // receives owning arrays, not borrowed handles into TranslationContext.
     unsafe {
         let c = slot.get_mut(&mut *plan_ptr);
-        c.trace_transient.extend(arena);
+        c.workspace_guards = workspace_guards;
         if cfg.delta_copyout {
             c.kv_present_names = kv_present;
         }
@@ -1451,6 +2350,219 @@ fn trace_body(
 mod shape_inference_tests {
     use super::*;
     use crate::engine::TensorRef;
+
+    #[test]
+    fn host_integer_inputs_reject_bad_geometry_and_short_spans_before_reading() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let unreadable = std::ptr::dangling::<u8>().cast();
+        for shape in [&[-1][..], &[-1, 0][..], &[i64::MAX, 4][..]] {
+            let error =
+                unsafe { checked_host_integer_values(unreadable, shape, int64, 0, None, "axes") }
+                    .unwrap_err();
+            assert!(error.contains("axes"), "{error}");
+            assert!(
+                error.contains("negative") || error.contains("overflows"),
+                "{error}"
+            );
+        }
+        let error =
+            unsafe { checked_host_integer_values(unreadable, &[2], int64, 8, None, "short") }
+                .unwrap_err();
+        assert!(error.contains("expected 16"), "{error}");
+        assert!(
+            unsafe { checked_host_integer_values(std::ptr::null(), &[1], int64, 8, None, "null") }
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn host_integer_inputs_preserve_empty_and_unaligned_values_and_validate_certification() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let int32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+        assert_eq!(
+            unsafe {
+                checked_host_integer_values(
+                    std::ptr::null(),
+                    &[0, i64::MAX, i64::MAX],
+                    int64,
+                    0,
+                    None,
+                    "empty",
+                )
+            }
+            .unwrap(),
+            Some((vec![], vec![0, i64::MAX, i64::MAX]))
+        );
+        #[repr(C, align(8))]
+        struct AlignedBytes([u8; 17]);
+        let mut storage = AlignedBytes([0; 17]);
+        let bytes = &mut storage.0;
+        assert_eq!(bytes.as_ptr() as usize % 8, 0);
+        bytes[1..9].copy_from_slice(&(-7i64).to_ne_bytes());
+        bytes[9..17].copy_from_slice(&i64::MAX.to_ne_bytes());
+        let data = unsafe { bytes.as_ptr().add(1) }.cast();
+        assert_eq!(
+            unsafe { checked_host_integer_values(data, &[2], int64, 16, None, "unaligned") }
+                .unwrap(),
+            Some((vec![-7, i64::MAX], vec![2]))
+        );
+        let metadata = crate::engine::InitData {
+            data: std::ptr::null(),
+            shape: vec![2],
+            dtype: int64,
+            count: 2,
+            owned: None,
+        };
+        for (shape, dtype) in [(&[1, 2][..], int64), (&[2][..], int32)] {
+            assert!(
+                unsafe {
+                    checked_host_integer_values(
+                        std::ptr::dangling::<u8>().cast(),
+                        shape,
+                        dtype,
+                        16,
+                        Some(&metadata),
+                        "certified",
+                    )
+                }
+                .unwrap_err()
+                .contains("certified initializer")
+            );
+        }
+        let bad_count = crate::engine::InitData {
+            count: 3,
+            ..metadata
+        };
+        assert!(
+            unsafe {
+                checked_host_integer_values(
+                    std::ptr::dangling::<u8>().cast(),
+                    &[2],
+                    int64,
+                    16,
+                    Some(&bad_count),
+                    "count",
+                )
+            }
+            .is_err()
+        );
+        assert_eq!(
+            host_integer_layout(&[(MAX_HOST_INTS + 1) as i64], int64, None, "bounded").unwrap(),
+            None
+        );
+        assert_eq!(
+            host_integer_layout(
+                &[2],
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                None,
+                "float"
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn host_integer_owned_initializer_rejects_short_or_unowned_payloads() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let owned = std::sync::Arc::new(crate::host_bytes::HostBytes::from(vec![0u8; 8]));
+        let mut tensor = input("owned", Src::Initializer);
+        tensor.init = Some(crate::engine::InitData {
+            data: owned.as_ptr().cast(),
+            shape: vec![2],
+            dtype: int64,
+            count: 2,
+            owned: Some(owned),
+        });
+        let plan = Plan::new(vec![]);
+        let error =
+            host_int_tensor(std::ptr::null(), std::ptr::null_mut(), &plan, &tensor, 0).unwrap_err();
+        assert!(error.contains("expected 16"), "{error}");
+        tensor.init.as_mut().unwrap().owned = None;
+        assert!(
+            host_int_tensor(std::ptr::null(), std::ptr::null_mut(), &plan, &tensor, 0)
+                .unwrap_err()
+                .contains("payload owner")
+        );
+    }
+
+    #[test]
+    fn semantic_control_specialization_rejects_bad_metadata_before_reading_bytes() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let boolean = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+        // An unreadable non-null sentinel proves invalid metadata is checked
+        // before any attempted payload access; it must never be dereferenced.
+        let unreadable = std::ptr::dangling::<u8>().cast();
+        for shape in [&[0][..], &[2][..], &[-1][..], &[1, 0][..]] {
+            assert!(
+                unsafe { checked_control_bytes::<8>(unreadable, shape, int64, int64, "trip") }
+                    .is_err()
+            );
+        }
+        assert!(
+            unsafe { checked_control_bytes::<8>(unreadable, &[], boolean, int64, "trip") }.is_err()
+        );
+        assert!(
+            unsafe { checked_control_bytes::<1>(unreadable, &[], int64, boolean, "condition") }
+                .is_err()
+        );
+        assert!(
+            unsafe { checked_control_bytes::<8>(std::ptr::null(), &[], int64, int64, "trip") }
+                .is_err()
+        );
+        let mut initializer = input("trip", Src::Initializer);
+        initializer.init = Some(crate::engine::InitData {
+            data: unreadable,
+            shape: vec![],
+            dtype: int64,
+            count: 0,
+            owned: None,
+        });
+        assert!(host_scalar_i64(&initializer, std::ptr::null(), std::ptr::null_mut()).is_err());
+        initializer.init.as_mut().unwrap().count = 2;
+        assert!(host_scalar_i64(&initializer, std::ptr::null(), std::ptr::null_mut()).is_err());
+    }
+
+    #[test]
+    fn semantic_control_specialization_preserves_unaligned_exact_i64_and_bool_bytes() {
+        let int64 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        let boolean = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+        let mut storage = [0u8; 16];
+        let offset = usize::from(storage.as_ptr().align_offset(std::mem::align_of::<i64>()) == 0);
+        assert_ne!(
+            (storage.as_ptr() as usize + offset) % std::mem::align_of::<i64>(),
+            0
+        );
+        for value in [i64::MIN, -(1i64 << 53) - 1, 0, (1i64 << 53) + 1, i64::MAX] {
+            storage[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
+            for shape in [&[][..], &[1][..], &[1, 1][..]] {
+                let bytes = unsafe {
+                    checked_control_bytes(
+                        storage.as_ptr().add(offset).cast(),
+                        shape,
+                        int64,
+                        int64,
+                        "trip",
+                    )
+                }
+                .unwrap();
+                assert_eq!(i64::from_ne_bytes(bytes), value);
+            }
+        }
+        for value in [0u8, 1, 255] {
+            let bytes = unsafe {
+                checked_control_bytes::<1>(
+                    (&value as *const u8).cast(),
+                    &[],
+                    boolean,
+                    boolean,
+                    "condition",
+                )
+            }
+            .unwrap();
+            assert_eq!(bytes[0] != 0, value != 0);
+        }
+    }
 
     fn input(name: &str, source: Src) -> TensorRef {
         TensorRef {

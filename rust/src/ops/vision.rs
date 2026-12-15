@@ -2800,6 +2800,7 @@ fn shapeless(
     claim: crate::registry::ClaimPredicate,
 ) {
     registry.register_shapeless(OpRegistration {
+        semantic_state: crate::registry::SemanticState::Unknown,
         domain: "",
         op_type,
         min_opset: K_ANY_OPSET,
@@ -2818,6 +2819,7 @@ fn shape_keyed(
 ) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type,
             min_opset: K_ANY_OPSET,
@@ -2832,6 +2834,7 @@ fn shape_keyed(
 pub fn register_vision(registry: &mut OpRegistry) {
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "GridSample",
             min_opset: 16,
@@ -2843,6 +2846,7 @@ pub fn register_vision(registry: &mut OpRegistry) {
     );
     registry.register_shape_keyed(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "AffineGrid",
             min_opset: 20,
@@ -2861,6 +2865,7 @@ pub fn register_vision(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
             domain: "",
             op_type: "RoiAlign",
             min_opset: 10,
