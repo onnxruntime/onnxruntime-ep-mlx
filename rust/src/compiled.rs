@@ -194,24 +194,41 @@ pub fn boundary_shape_inputs(nodes: &[NodeDesc]) -> Vec<usize> {
     inputs
 }
 
+/// Returns `Ok(Some(key))` when all boundary inputs are integer specialization values,
+/// `Ok(None)` when specialization is cleanly declined (caller may fall back to eager), or
+/// `Err(...)` when a fatal shadow materialization/quarantine error occurred (must NOT fall back).
 fn boundary_shape_specialization_key(
     indices: &[usize],
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
-) -> Result<String, MlxError> {
+    shadow: Option<&crate::shadow::ShadowPipeline>,
+) -> Result<Option<String>, MlxError> {
+    if shadow.is_some_and(crate::shadow::ShadowPipeline::is_quarantined) {
+        return Err(
+            "onnxruntime-mlx: shadow pipeline quarantined after device completion failure; \
+             recreate the InferenceSession"
+                .into(),
+        );
+    }
     let mut key = String::new();
     for &index in indices {
-        let (data, shape, dtype) = read_ctx_input_raw(api, kctx, index)?;
+        let Ok((data, shape, dtype)) = read_ctx_input_raw(api, kctx, index) else {
+            return Ok(None);
+        };
+        if let Some(shadow) = shadow {
+            let byte_len = crate::shadow::tensor_byte_len(&shape, dtype);
+            shadow.materialize_if_present(data as usize, byte_len)?;
+        }
         let count = shape.iter().try_fold(1usize, |count, &dim| {
             usize::try_from(dim)
                 .ok()
                 .and_then(|dim| count.checked_mul(dim))
         });
-        let count = count
-            .filter(|&count| count > 0 && count <= 64)
-            .ok_or_else(|| "boundary shape specialization requires 1..=64 integers".to_string())?;
+        let Some(count) = count.filter(|&count| count > 0 && count <= 64) else {
+            return Ok(None);
+        };
         if data.is_null() {
-            return Err("boundary shape specialization input has null data".to_string());
+            return Ok(None);
         }
         let values: Vec<i64> = match dtype {
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => unsafe {
@@ -223,11 +240,11 @@ fn boundary_shape_specialization_key(
                     .map(|&v| i64::from(v))
                     .collect()
             },
-            _ => return Err("boundary shape specialization requires int32/int64".to_string()),
+            _ => return Ok(None),
         };
         key.push_str(&format!("P{index}:{dtype}:{shape:?}={values:?};"));
     }
-    Ok(key)
+    Ok(Some(key))
 }
 
 /// Shape-keyed MLX caches do not observe input values. Only initializers, proven shape-constant
@@ -1311,10 +1328,12 @@ impl<'a> LiveTraceContext<'a> {
         payload: *mut TracePayload,
         kctx: *mut ort::OrtKernelContext,
         resources: &'a crate::resources::OperationResources,
+        shadow: Option<&'a crate::shadow::ShadowPipeline>,
     ) -> Self {
         unsafe {
             (*payload).kctx = kctx;
             (*payload).resources = resources;
+            (*payload).shadow = shadow.map_or(std::ptr::null(), |s| s as *const _);
         }
         Self {
             payload,
@@ -1325,6 +1344,7 @@ impl<'a> LiveTraceContext<'a> {
 impl Drop for LiveTraceContext<'_> {
     fn drop(&mut self) {
         unsafe {
+            (*self.payload).shadow = std::ptr::null();
             (*self.payload).resources = std::ptr::null();
             (*self.payload).kctx = std::ptr::null_mut();
         }
@@ -1400,6 +1420,7 @@ pub fn try_compiled(
     kctx: *mut ort::OrtKernelContext,
     stream: mlxsys::mlx_stream,
     resources: &crate::resources::OperationResources,
+    shadow: Option<&crate::shadow::ShadowPipeline>,
 ) -> Result<bool, MlxError> {
     let mut cfg = slot.get(unsafe { &*plan_ptr }).config;
     if !slot.get(unsafe { &*plan_ptr }).enabled {
@@ -1414,7 +1435,8 @@ pub fn try_compiled(
             .cloned()
             .collect();
         let mut ctx =
-            TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources);
+            TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources)
+                .with_shadow_opt(shadow);
         if !validate_preflight(&mut ctx, &nodes)? {
             return Ok(false);
         }
@@ -1432,10 +1454,11 @@ pub fn try_compiled(
         } else {
             String::new()
         };
-        match boundary_shape_specialization_key(&general.boundary_shape_inputs, api, kctx) {
-            Ok(parameters) => key.push_str(&parameters),
-            Err(error) => {
-                log::debug!("boundary shape specialization declined ({error}); using eager");
+        match boundary_shape_specialization_key(&general.boundary_shape_inputs, api, kctx, shadow)?
+        {
+            Some(parameters) => key.push_str(&parameters),
+            None => {
+                log::debug!("boundary shape specialization declined; using eager");
                 return Ok(false);
             }
         }
@@ -1542,11 +1565,25 @@ pub fn try_compiled(
     // generation and very large, so separate-QKV attention decoders copy them into MLX once and
     // reuse them for both contrib MHA and native ONNX Attention.
     let mut arena: Vec<Array> = Vec::new();
+    // Unowned `Array::from_data_managed` / `unmanaged_kv` / `kv_prefix_input` wrappers (only
+    // populated when `!shadow_active`): kept alive across synchronous `eval` + `synchronize` and
+    // NEVER passed into process-global quarantine.
+    let mut unowned_arena: Vec<Array> = Vec::new();
     let mut borrowed_inputs = false;
+    let mut consumed_shadow_tokens: Vec<crate::shadow::ShadowToken> = Vec::new();
+    let mut consumed_shadow_ctx_indices: std::collections::HashSet<usize> =
+        std::collections::HashSet::new();
     let mut kv_prefix_bytes = 0usize;
     // Bytes per valid row of the full-capacity shared K/V inputs a shape-keyed trace narrows itself.
     let mut kv_row_bytes = 0usize;
     let mut input = VectorArray::new();
+    let shadow_active = shadow.is_some_and(crate::shadow::ShadowPipeline::is_run_active);
+    let narrow_past = narrow_kv_valid_past(plan_ptr, slot, cfg, api, kctx)?;
+    let can_shadow_emit = shadow_active
+        && narrow_past.is_none()
+        && !unsafe { &*plan_ptr }.requires_cpu_stream
+        && !unsafe { &*plan_ptr }.narrow_shared_kv
+        && !unsafe { &*plan_ptr }.has_paged_attention;
     {
         let dyn_inputs = slot.get(unsafe { &*plan_ptr }).dyn_inputs.clone();
         // Native ONNX Attention supports empty past caches without freezing output geometry.
@@ -1566,7 +1603,6 @@ pub fn try_compiled(
         } else {
             Vec::new()
         };
-        let narrow_past = narrow_kv_valid_past(plan_ptr, slot, cfg, api, kctx)?;
         for di in &dyn_inputs {
             let value = read_ctx_input_value(api, kctx, di.ctx_index)?;
             if let Some(array) = crate::device::array(unsafe { &*api }, value)? {
@@ -1599,9 +1635,13 @@ pub fn try_compiled(
                 .iter()
                 .map(|&d| dim_i32(d))
                 .collect::<Result<_, _>>()?;
+            let byte_len = crate::shadow::tensor_byte_len_i32(&ishape, dtype);
             if stable_cross_indices.contains(&di.ctx_index)
                 && kv_sequence_length(&shape).is_some_and(|length| length > 1)
             {
+                if let Some(shadow) = shadow {
+                    shadow.materialize_if_present(data as usize, byte_len)?;
+                }
                 let arr = resources.with_scope(crate::resources::Class::Kv, || {
                     let array = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
                     if unsafe { mlxsys::mlx_array_eval(array.as_raw()) } != 0 { return Err("MLX: generation-bound KV cache copy failed; check KvCache arena capacity".into()); }
@@ -1612,6 +1652,47 @@ pub fn try_compiled(
                     .stable_cross_inputs
                     .insert(di.ctx_index, arr);
                 continue;
+            }
+            let narrow_input = unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index);
+            if let Some(shadow) = shadow
+                && shadow_active
+            {
+                if let Some((arr, token)) =
+                    shadow.lookup(data as usize, byte_len, &ishape, mlx_dtype_from_onnx(dtype))?
+                {
+                    if let Some(vp) = narrow_past
+                        && narrow_input
+                    {
+                        if ishape.len() != 4 || vp >= ishape[2] {
+                            return Ok(false);
+                        }
+                        kv_prefix_bytes = kv_prefix_bytes.max(
+                            ishape[0] as usize
+                                * ishape[1] as usize
+                                * vp as usize
+                                * ishape[3] as usize
+                                * unsafe { mlxsys::mlx_dtype_size(mlx_dtype_from_onnx(dtype)) },
+                        );
+                        let view = mk_slice(
+                            arr.as_raw(),
+                            &[0; 4],
+                            &[ishape[0], ishape[1], vp, ishape[3]],
+                            stream,
+                        )?;
+                        consumed_shadow_tokens.push(token);
+                        consumed_shadow_ctx_indices.insert(di.ctx_index);
+                        input.append(view.as_raw());
+                        arena.push(arr);
+                        arena.push(view);
+                        continue;
+                    }
+                    consumed_shadow_tokens.push(token);
+                    consumed_shadow_ctx_indices.insert(di.ctx_index);
+                    input.append(arr.as_raw());
+                    arena.push(arr);
+                    continue;
+                }
+                shadow.materialize_if_present(data as usize, byte_len)?;
             }
             // Zero-copy wrap of the live ORT input buffer: MLX borrows it (no-op deallocator) for
             // this apply only. `arena` keeps the wrapper alive until after eval + copy-out, and the
@@ -1628,11 +1709,13 @@ pub fn try_compiled(
                 input.append(imported);
                 continue;
             }
-            // Mutable owner retention grants lifetime, not permission to return
-            // before GPU reads complete. This flag covers both cold and warm wraps.
-            borrowed_inputs = true;
-            let narrow_input = unsafe { &*plan_ptr }.narrow_kv_past(di.ctx_index);
-            let wrap = if resources.has_input_backing_api() {
+            let wrap = if shadow_active {
+                // Mutable caller buffers (`InputOwner` guarantees lifetime, not immutability) must
+                // be copied into MLX-owned storage while shadow pipelining is active so async
+                // batches and failed-sync quarantine never read caller memory after `Session::Run`
+                // returns.
+                None
+            } else if resources.has_input_backing_api() {
                 unsafe { &mut *plan_ptr }.input_wraps.registered(
                     di.ctx_index,
                     data,
@@ -1641,7 +1724,7 @@ pub fn try_compiled(
                     resources,
                 )?
             } else if narrow_past.is_some() && narrow_input {
-                // Only the existing stock-ORT shared-K/V path uses VM pinning.
+                // Only the existing stock-ORT unshadowed shared-K/V path uses VM pinning.
                 unsafe { &mut *plan_ptr }.input_wraps.unmanaged_kv(
                     di.ctx_index,
                     data,
@@ -1658,6 +1741,11 @@ pub fn try_compiled(
             if let Some(vp) = narrow_past
                 && narrow_input
             {
+                if shadow_active {
+                    return Ok(false);
+                }
+                // Mutable owner retention grants lifetime, not permission to return before GPU reads complete.
+                borrowed_inputs = true;
                 // A shared buffer always has capacity beyond the valid past; equality is a growing
                 // cache, whose present must not be returned as new rows only.
                 if ishape.len() != 4 || vp >= ishape[2] {
@@ -1672,19 +1760,29 @@ pub fn try_compiled(
                 );
                 crate::trace::tracer().record_kv_wrap(wrap.as_ref().map(|&(_, created)| created));
                 let view = match wrap {
-                    Some((full, _)) => mk_slice(
-                        full.as_raw(),
-                        &[0; 4],
-                        &[ishape[0], ishape[1], vp, ishape[3]],
-                        stream,
-                    )?,
-                    None => kv_prefix_input(data, &ishape, dtype, vp, stream, &mut arena)?,
+                    Some((full, _)) => {
+                        let slice = mk_slice(
+                            full.as_raw(),
+                            &[0; 4],
+                            &[ishape[0], ishape[1], vp, ishape[3]],
+                            stream,
+                        )?;
+                        input.append(slice.as_raw());
+                        unowned_arena.push(full.retained()?);
+                        unowned_arena.push(slice);
+                        continue;
+                    }
+                    None => kv_prefix_input(data, &ishape, dtype, vp, stream, &mut unowned_arena)?,
                 };
                 input.append(view.as_raw());
-                arena.push(view);
+                unowned_arena.push(view);
                 continue;
             }
             if let Some((array, _)) = wrap {
+                borrowed_inputs = true;
+                // Synchronous caller-backed wraps stay in `unowned_arena` so failed eval proves
+                // stream sync before returning to the caller and never quarantines mutable buffers.
+                unowned_arena.push(array.retained()?);
                 input.append(array.as_raw());
                 continue;
             }
@@ -1696,9 +1794,31 @@ pub fn try_compiled(
                         * unsafe { mlxsys::mlx_dtype_size(mlx_dtype_from_onnx(dtype)) },
                 );
             }
-            let arr = Array::from_data_managed(data, &ishape, mlx_dtype_from_onnx(dtype));
-            input.append(arr.as_raw());
-            arena.push(arr);
+            let exact_byte_len = ishape
+                .iter()
+                .try_fold(1usize, |acc, &d| {
+                    usize::try_from(d).ok().and_then(|dim| acc.checked_mul(dim))
+                })
+                .and_then(|count| {
+                    onnx_runtime_ir::DataType::from_onnx(dtype as i32)
+                        .and_then(|dt| dt.checked_storage_bytes(count))
+                });
+            // While a shadowed run is active, ALWAYS copy unregistered host inputs into MLX-owned
+            // storage so async batches and failure quarantine never reference unowned caller memory.
+            if shadow_active || exact_byte_len.is_some_and(|b| b <= 4096) {
+                let arr = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
+                input.append(arr.as_raw());
+                arena.push(arr);
+            } else {
+                let arr = Array::from_data_managed(data, &ishape, mlx_dtype_from_onnx(dtype));
+                input.append(arr.as_raw());
+                if !data.is_null() && std::ptr::eq(arr.data_bytes().cast(), data) {
+                    borrowed_inputs = true;
+                    unowned_arena.push(arr);
+                } else {
+                    arena.push(arr);
+                }
+            }
         }
         if let Some(token) = host_specialization_token {
             let zeros = vec![0u8; token as usize];
@@ -1817,7 +1937,7 @@ pub fn try_compiled(
         as *mut TracePayload;
     // The Box stays stable through apply; retraces mutate caches, not payload ownership.
     // RAII clears borrowed callback state on success, error and Rust unwinding.
-    let live = unsafe { LiveTraceContext::new(payload, kctx, resources) };
+    let live = unsafe { LiveTraceContext::new(payload, kctx, resources, shadow) };
     let apply_res = closure.apply(&input);
     drop(live);
     slot.get_mut(unsafe { &mut *plan_ptr }).closure = Some(closure);
@@ -1825,15 +1945,18 @@ pub fn try_compiled(
     let outs = match apply_res {
         Ok(v) => v,
         Err(e) => {
-            if crate::trace::tracer().active() {
-                log::debug!("compiled closure apply failed ({e}); falling back to eager");
-            }
             let plan = unsafe { &mut *plan_ptr };
+            slot.get_mut(plan).valid = false; // disable, fall back to eager
             if slot.get(plan).used_fast_topk {
                 plan.fast_topk_disabled = true;
                 slot.get_mut(plan).used_fast_topk = false;
             }
-            slot.get_mut(plan).valid = false; // disable, fall back to eager
+            if shadow.is_some_and(crate::shadow::ShadowPipeline::is_quarantined) {
+                return Err(e);
+            }
+            if crate::trace::tracer().active() {
+                log::debug!("compiled closure apply failed ({e}); falling back to eager");
+            }
             return Ok(false);
         }
     };
@@ -1879,6 +2002,56 @@ pub fn try_compiled(
     }
     // A captured boundary must finish before its guard stops Metal capture.
     let capture = tr.begin_gpu_capture();
+    // Async cross-subgraph shadow pipeline fast path for compiled subgraphs.
+    if let Some(shadow) = shadow
+        && can_shadow_emit
+        && unowned_arena.is_empty()
+        && !device_outputs
+        && capture.is_none()
+        && ext_len > 0
+        && kv_prefix_bytes == 0
+        && !slot.get(unsafe { &*plan_ptr }).used_fast_topk
+    {
+        let kv_present: Vec<(String, usize)> = if cfg.delta_copyout {
+            slot.get(unsafe { &*plan_ptr }).kv_present_names.clone()
+        } else {
+            Vec::new()
+        };
+        let ext_outputs: Vec<OutRef> = slot.get(unsafe { &*plan_ptr }).ext_outputs.clone();
+        let deltas: Vec<Option<DeltaWrite>> = ext_outputs
+            .iter()
+            .map(
+                |o| match kv_present.iter().find(|(name, _)| *name == o.name) {
+                    Some((_, past_ctx)) => match read_ctx_input_raw(api, kctx, *past_ctx) {
+                        Ok((p, _, _)) => Some(DeltaWrite {
+                            axis: 2,
+                            offset: past as i64,
+                            count: s_new as i64,
+                            alias_ptr: p as usize,
+                            full_len: 0,
+                        }),
+                        Err(_) => None,
+                    },
+                    None => None,
+                },
+            )
+            .collect();
+        shadow.emit_outputs(
+            api,
+            kctx,
+            unsafe { &*plan_ptr },
+            stream,
+            &ext_outputs,
+            &outs,
+            &deltas,
+            arena,
+            Vec::new(),
+            consumed_shadow_tokens,
+            &consumed_shadow_ctx_indices,
+        )?;
+        drop(outs);
+        return Ok(true);
+    }
     let eval_result = if device_outputs && capture.is_none() {
         let result = unsafe { mlxsys::mlx_async_eval(outs.as_raw()) };
         if result == 0 {
@@ -1897,6 +2070,23 @@ pub fn try_compiled(
         if used_fast_topk {
             plan.fast_topk_disabled = true;
             slot.get_mut(plan).used_fast_topk = false;
+        }
+        let sync_ok = if let Some(shadow) = shadow {
+            shadow.sync_or_quarantine_failed_eval(stream, outs, arena, Vec::new())
+        } else {
+            crate::shadow::sync_or_quarantine_unowned_eval(stream, outs, arena, Vec::new())
+        };
+        crate::shadow::verify_unowned_sync_or_abort(
+            stream,
+            sync_ok,
+            &unowned_arena,
+            "compiled evaluation",
+        );
+        // Drop unowned wrappers ONLY after stream synchronization above has been proven —
+        // never pass them into `GLOBAL_QUARANTINE`.
+        drop(unowned_arena);
+        if !sync_ok || shadow.is_some_and(crate::shadow::ShadowPipeline::is_quarantined) {
+            return Err(error);
         }
         if crate::device::enabled() && !(used_fast_topk && !published_device_output) {
             return Err(format!(
@@ -1949,9 +2139,24 @@ pub fn try_compiled(
             },
             None => None,
         };
-        copy_out_raw_delta(api, kctx, &o, a.as_raw(), delta)?;
+        let retain_src = shadow.is_some_and(crate::shadow::ShadowPipeline::is_run_active)
+            && unowned_arena.is_empty();
+        copy_out_raw_delta(api, kctx, &o, a.as_raw(), delta, stream, shadow, retain_src)?;
     }
-    // `arena` (transient per-call inputs) drops here — after eval + copy-out have consumed them.
+    // Release consumed input shadow tokens AFTER copy-out so any delta/prefix materialization of a
+    // single-consumer shadowed `past` buffer still finds the shadow entry live.
+    if let Some(shadow) = shadow {
+        shadow.release_all_consumed_inputs(
+            api,
+            kctx,
+            unsafe { &*plan_ptr },
+            &consumed_shadow_ctx_indices,
+            &mut consumed_shadow_tokens,
+        );
+    }
+    // `arena` and `unowned_arena` (transient per-call inputs) drop here — after eval + copy-out
+    // have consumed them.
+    drop(unowned_arena);
     drop(arena);
     drop(outs);
     if kv_prefix_bytes > 0 {
@@ -2182,6 +2387,7 @@ fn build_closure(
             ort_api: api,
             kctx,
             stream,
+            shadow: std::ptr::null(),
             slot,
         }));
     }
@@ -2297,7 +2503,8 @@ fn trace_body(
     let (res_raw, kv_present, workspace_guards, used_fast_topk) = {
         let plan = unsafe { &mut *plan_ptr };
         let native_attention_decode = plan.native_attention_decode;
-        let mut tc = TranslationContext::new(plan, api, kctx, stream, unsafe { &*pl.resources });
+        let mut tc = TranslationContext::new(plan, api, kctx, stream, unsafe { &*pl.resources })
+            .with_shadow_opt(unsafe { pl.shadow.as_ref() });
         // Independent of the branch below: record ShapeKeyed-ness alone (general/prefill vs decode),
         // for opt-in fast kernels that must never run during (Shapeless) decode.
         tc.set_shape_keyed_compile(matches!(cfg.shape_mode, ShapeMode::ShapeKeyed));

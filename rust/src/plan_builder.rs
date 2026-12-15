@@ -25,6 +25,15 @@ struct GraphSidecars {
     subgraphs: HashMap<(NodeId, String), GraphSidecars>,
 }
 
+/// Output of [`build_plan`] carrying boundary metadata for `Compile`-time shadow confirmation.
+pub(crate) struct CompiledPlanBundle {
+    pub plan: Plan,
+    pub ctx_input_names: HashMap<String, usize>,
+    pub ctx_output_names: HashMap<String, usize>,
+    pub raw_node_count: usize,
+    pub has_control_flow: bool,
+}
+
 /// Build an execution plan while ORT's compile-time graph views are valid.
 ///
 /// # Safety
@@ -34,8 +43,9 @@ pub(crate) unsafe fn build_plan(
     graph: *const ort::OrtGraph,
     fused_node: *const ort::OrtNode,
     immutable_sources: bool,
-) -> Result<Plan, String> {
+) -> Result<CompiledPlanBundle, String> {
     let snapshot = unsafe { OrtGraphSnapshot::from_ort(api, graph)? };
+    let raw_node_count = snapshot.nodes.len();
     let ctx_inputs = unsafe { fused_boundary_indices(api, fused_node, true, &snapshot)? };
     let ctx_outputs = unsafe { fused_boundary_indices(api, fused_node, false, &snapshot)? };
     let context_initializers = if immutable_sources {
@@ -45,6 +55,7 @@ pub(crate) unsafe fn build_plan(
     };
     let sidecars = unsafe { GraphSidecars::capture(api, graph, &snapshot, &context_initializers)? };
     let ctx_input_names = boundary_names(&ctx_inputs, &snapshot);
+    let ctx_output_names = boundary_names(&ctx_outputs, &snapshot);
     let no_enclosing_initializers = HashMap::new();
     let nodes = build_graph(
         api,
@@ -95,7 +106,13 @@ pub(crate) unsafe fn build_plan(
     {
         plan.regional = crate::regional::Schedule::build(&plan.nodes);
     }
-    Ok(plan)
+    Ok(CompiledPlanBundle {
+        plan,
+        ctx_input_names,
+        ctx_output_names,
+        raw_node_count,
+        has_control_flow,
+    })
 }
 
 fn fence_live_shape_values(plan: &mut Plan) {

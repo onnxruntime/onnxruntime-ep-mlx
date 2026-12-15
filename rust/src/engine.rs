@@ -369,6 +369,8 @@ pub struct TracePayload {
     pub ort_api: *const ort::OrtApi,
     pub kctx: *mut ort::OrtKernelContext,
     pub stream: mlxsys::mlx_stream,
+    /// Session-scoped shadow pipeline borrowed for the duration of one `Compute` callback.
+    pub shadow: *const crate::shadow::ShadowPipeline,
     /// Which `CompiledSubgraph` slot on the plan this closure is tracing (so the unified core writes
     /// its discovered schema / transient handles back to the right slot).
     pub slot: Slot,
@@ -599,6 +601,8 @@ pub struct Plan {
     /// Shared-buffer GQA past/present caches are touched by GQA alone, so attention may read and
     /// rebuild only their valid prefix instead of the whole fixed-capacity buffer.
     pub narrow_shared_kv: bool,
+    /// Subgraph contains a `PagedAttention` node with large caller-owned paged KV caches.
+    pub has_paged_attention: bool,
     /// Ctx indices of the GQA past K/V inputs covered by `narrow_shared_kv`.
     pub narrow_kv_inputs: Vec<usize>,
     /// Size bucket of the last valid-prefix decode transients (see `compiled::apply`).
@@ -615,6 +619,12 @@ pub struct Plan {
     pub(crate) regional: Option<crate::regional::Schedule>,
     /// Set if the custom Metal TopK kernel fails at evaluation time so recovery rebuilds with argsort.
     pub fast_topk_disabled: bool,
+    /// Ctx output indices that map directly to root ONNX graph outputs (copied before Compute returns).
+    pub(crate) graph_output_ctx_indices: HashSet<usize>,
+    /// Downstream fused-cluster consumer count per ctx output index (for shadow lifetime tracking).
+    pub(crate) output_consumer_counts: HashMap<usize, usize>,
+    /// Ctx input indices produced by another compiled MLX cluster (including metadata-only inputs).
+    pub(crate) shadow_consumer_input_indices: Vec<usize>,
 }
 
 impl Plan {
@@ -877,6 +887,7 @@ impl Plan {
                 })
         });
         let narrow_kv_inputs = narrow_shared_kv_inputs(&nodes);
+        let has_paged_attention = nodes.iter().any(|node| node.op_type == "PagedAttention");
         Plan {
             nodes,
             cache: HashMap::new(),
@@ -889,6 +900,7 @@ impl Plan {
             stable_cross_cache_enabled,
             stable_cross_ctx_indices,
             narrow_shared_kv: !narrow_kv_inputs.is_empty(),
+            has_paged_attention,
             narrow_kv_inputs,
             narrow_kv_bucket: 0,
             input_wraps: Default::default(),
@@ -897,6 +909,9 @@ impl Plan {
             general: CompiledSubgraph::new(CompiledConfig::general()),
             regional: None,
             fast_topk_disabled: false,
+            graph_output_ctx_indices: HashSet::new(),
+            output_consumer_counts: HashMap::new(),
+            shadow_consumer_input_indices: Vec::new(),
         }
     }
 }
@@ -906,12 +921,19 @@ pub(crate) fn initializer_array(
     data: *const c_void,
     shape: &[i32],
     dtype: mlxsys::mlx_dtype,
+    retain_for_shadow: bool,
 ) -> Array {
-    if !crate::device::enabled() {
+    if !crate::device::enabled() && !retain_for_shadow {
         return Array::from_data_managed(data, shape, dtype);
     }
-    // Lazy device outputs can outlive the plan that originally owned the initializer.
-    if let Some(storage) = input.init.as_ref().and_then(|init| init.owned.as_ref()) {
+    // Lazy device outputs and quarantined shadow batches can outlive the plan that originally
+    // owned the initializer, so retain the backing storage (zero-copy) or copy unowned pointers.
+    if let Some(storage) = input
+        .init
+        .as_ref()
+        .and_then(|init| init.owned.as_ref())
+        .filter(|storage| std::ptr::eq(storage.as_ptr().cast(), data))
+    {
         Array::from_owned_data(storage.clone(), shape, dtype)
     } else {
         Array::from_data(data, shape, dtype)
@@ -1030,9 +1052,13 @@ pub struct TranslationContext<'a> {
     /// Arrays produced during translation. Boundary roots retain their own references before
     /// these handles are released, allowing MLX to recycle intermediates during eager eval.
     arena: Vec<Array>,
-    /// Runtime input wrappers stay referenced through eval, preventing donation of caller-owned
-    /// zero-copy buffers when intermediate handles are released.
+    /// Owned or `InputOwner`-retained runtime input arrays stay referenced through eval/shadow
+    /// batches and can safely enter quarantine if completion cannot be proven.
     input_arena: Vec<Array>,
+    /// Unowned zero-copy `Array::from_data_managed` input wrappers (only populated on unshadowed
+    /// synchronous runs). Kept alive across synchronous `eval` + `synchronize`, and never placed
+    /// into process-global quarantine.
+    unowned_input_arena: Vec<Array>,
     /// Per-translation cast CSE. This is intentionally scoped to one graph build: runtime inputs
     /// must never be retained across Compute calls, while repeated Q/K/V and gate/up projections
     /// should share one explicit activation cast inside the compiled closure.
@@ -1102,6 +1128,12 @@ pub struct TranslationContext<'a> {
     used_fast_topk: bool,
     /// True once external ORT outputs have been published or mutated during this execution.
     outputs_mutated: bool,
+    /// Optional session-scoped cross-subgraph GPU shadow pipeline.
+    shadow: Option<&'a crate::shadow::ShadowPipeline>,
+    /// Shadowed host input tokens consumed during this translation.
+    consumed_shadow_tokens: Vec<crate::shadow::ShadowToken>,
+    /// Ctx input indices whose shadow tokens were already recorded via `lookup`.
+    consumed_shadow_ctx_indices: HashSet<usize>,
 }
 
 impl<'a> TranslationContext<'a> {
@@ -1122,6 +1154,7 @@ impl<'a> TranslationContext<'a> {
             float8_formats: HashMap::new(),
             arena: Vec::new(),
             input_arena: Vec::new(),
+            unowned_input_arena: Vec::new(),
             astype_cache: HashMap::new(),
             temporary_arrays: HashMap::new(),
             shape_stream: None,
@@ -1145,7 +1178,23 @@ impl<'a> TranslationContext<'a> {
             empty_scan_template: false,
             used_fast_topk: false,
             outputs_mutated: false,
+            shadow: None,
+            consumed_shadow_tokens: Vec::new(),
+            consumed_shadow_ctx_indices: HashSet::new(),
         }
+    }
+
+    pub(crate) fn with_shadow(mut self, shadow: &'a crate::shadow::ShadowPipeline) -> Self {
+        self.shadow = Some(shadow);
+        self
+    }
+
+    pub(crate) fn with_shadow_opt(
+        mut self,
+        shadow: Option<&'a crate::shadow::ShadowPipeline>,
+    ) -> Self {
+        self.shadow = shadow;
+        self
     }
 
     fn with_shape_stream<T>(
@@ -1319,21 +1368,51 @@ impl<'a> TranslationContext<'a> {
         Ok(raw)
     }
 
-    fn runtime_input_array(&mut self, data: *const c_void, shape: &[i32], dtype: u32) -> Array {
+    fn must_own_unregistered_inputs(&self) -> bool {
+        self.shadow
+            .is_some_and(crate::shadow::ShadowPipeline::is_run_active)
+    }
+
+    fn can_shadow_emit_inputs(&self) -> bool {
+        self.must_own_unregistered_inputs()
+            && !self.plan.narrow_shared_kv
+            && !self.plan.has_paged_attention
+            && !self.plan.requires_cpu_stream
+    }
+
+    fn retain_initializers_for_shadow(&self) -> bool {
+        self.shadow
+            .is_some_and(crate::shadow::ShadowPipeline::may_shadow)
+    }
+
+    fn keep_runtime_input(
+        &mut self,
+        data: *const c_void,
+        shape: &[i32],
+        dtype: u32,
+    ) -> mlxsys::mlx_array {
         let count = shape.iter().try_fold(1usize, |count, &dim| {
             count.checked_mul(usize::try_from(dim).ok()?)
         });
-        let small = count
-            .and_then(|count| {
-                onnx_runtime_ir::DataType::from_onnx(dtype as i32)
-                    .and_then(|dtype| dtype.checked_storage_bytes(count))
-            })
-            .is_some_and(|bytes| bytes <= 4096);
-        if small {
-            Array::from_data(data, shape, mlx_dtype_from_onnx(dtype))
+        let bytes = count.and_then(|count| {
+            onnx_runtime_ir::DataType::from_onnx(dtype as i32)
+                .and_then(|dtype| dtype.checked_storage_bytes(count))
+        });
+        // While a shadowed run is active, ALWAYS copy unregistered host inputs into MLX-owned
+        // storage so async batches and failure quarantine never reference unowned caller memory.
+        if self.must_own_unregistered_inputs() || bytes.is_some_and(|b| b <= 4096) {
+            let arr = Array::from_data(data, shape, mlx_dtype_from_onnx(dtype));
+            self.keep_input(arr)
         } else {
-            self.borrowed_runtime_inputs = true;
-            Array::from_data_managed(data, shape, mlx_dtype_from_onnx(dtype))
+            let arr = Array::from_data_managed(data, shape, mlx_dtype_from_onnx(dtype));
+            let raw = arr.as_raw();
+            if !data.is_null() && std::ptr::eq(arr.data_bytes().cast(), data) {
+                self.borrowed_runtime_inputs = true;
+                self.unowned_input_arena.push(arr);
+            } else {
+                self.input_arena.push(arr);
+            }
+            raw
         }
     }
 
@@ -1353,9 +1432,10 @@ impl<'a> TranslationContext<'a> {
             self.plan.shared_initializers.push(shared);
             return Ok(handle);
         }
+        let retain = self.retain_initializers_for_shadow();
         self.resources
             .with_scope(crate::resources::Class::Weights, || {
-                Ok(initializer_array(input, data, shape, dtype))
+                Ok(initializer_array(input, data, shape, dtype, retain))
             })
     }
 
@@ -1849,13 +1929,42 @@ impl<'a> TranslationContext<'a> {
                         Ok(Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype)))
                     })
                 } else {
-                    let wrap = self.plan.input_wraps.registered(
-                        r.ctx_index,
-                        data,
-                        &ishape,
-                        mlx_dtype_from_onnx(dtype),
-                        self.resources,
-                    )?;
+                    let byte_len = crate::shadow::tensor_byte_len_i32(&ishape, dtype);
+                    let shadow_active = self
+                        .shadow
+                        .is_some_and(crate::shadow::ShadowPipeline::is_run_active);
+                    if let Some(shadow) = self.shadow
+                        && shadow_active
+                    {
+                        if let Some((arr, token)) = shadow.lookup(
+                            data as usize,
+                            byte_len,
+                            &ishape,
+                            mlx_dtype_from_onnx(dtype),
+                        )? {
+                            self.consumed_shadow_tokens.push(token);
+                            self.consumed_shadow_ctx_indices.insert(r.ctx_index);
+                            let raw = self.keep_input(arr);
+                            self.env.insert(r.name.clone(), raw);
+                            return Ok(raw);
+                        }
+                        shadow.materialize_if_present(data as usize, byte_len)?;
+                    }
+                    let wrap = if self.must_own_unregistered_inputs() {
+                        // Mutable caller buffers (`InputOwner` guarantees lifetime, not
+                        // immutability) must be copied into MLX-owned storage while shadow
+                        // pipelining is active so async batches and failed-sync quarantine never
+                        // read caller memory after `Session::Run` returns.
+                        None
+                    } else {
+                        self.plan.input_wraps.registered(
+                            r.ctx_index,
+                            data,
+                            &ishape,
+                            mlx_dtype_from_onnx(dtype),
+                            self.resources,
+                        )?
+                    };
                     if self.resources.has_input_backing_api() {
                         crate::trace::tracer().record_input_wrap(
                             r.ctx_index,
@@ -1865,13 +1974,18 @@ impl<'a> TranslationContext<'a> {
                     if let Some((array, _)) = wrap {
                         self.borrowed_runtime_inputs = true;
                         let raw = array.as_raw();
+                        // Synchronous caller-backed wraps stay in `unowned_input_arena` so failed
+                        // eval proves stream sync before returning to the caller and never
+                        // quarantines mutable buffers.
+                        let retained = array.retained()?;
+                        self.unowned_input_arena.push(retained);
                         self.env.insert(r.name.clone(), raw);
                         return Ok(raw);
                     }
-                    // Owned small inputs can outlive Compute; borrowed large inputs still require
-                    // synchronous evaluation before ORT may reuse their zero-copy buffers.
-                    let arr = self.runtime_input_array(data, &ishape, dtype);
-                    let raw = self.keep_input(arr);
+                    // Owned small inputs (and unregistered inputs while a shadowed run is active)
+                    // can outlive Compute; unshadowed synchronous runs may borrow large inputs
+                    // zero-copy inside `unowned_input_arena`.
+                    let raw = self.keep_runtime_input(data, &ishape, dtype);
                     self.env.insert(r.name.clone(), raw);
                     Ok(raw)
                 }
@@ -1908,12 +2022,14 @@ impl<'a> TranslationContext<'a> {
                     self.plan.cache.insert(cache_key, handle);
                     return Ok(raw);
                 }
+                let retain = self.retain_initializers_for_shadow();
                 self.build_cached(cache_key, crate::resources::Class::Weights, |_| {
                     Ok(initializer_array(
                         r,
                         init.data,
                         &ishape,
                         mlx_dtype_from_onnx(init.dtype),
+                        retain,
                     ))
                 })
             }
@@ -2005,12 +2121,11 @@ impl<'a> TranslationContext<'a> {
                 ))
             })?
         } else {
-            let array = self.runtime_input_array(
+            self.keep_runtime_input(
                 host.data,
                 &storage_shape,
                 ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
-            );
-            self.keep_input(array)
+            )
         };
         Ok(Some(Packed4 {
             data,
@@ -2080,9 +2195,10 @@ impl<'a> TranslationContext<'a> {
         } else if count == 0 {
             self.zeros(&shape, mlxsys::mlx_dtype__MLX_UINT8)?
         } else if r.source == Src::Initializer || r.constant {
+            let retain = self.retain_initializers_for_shadow();
             self.build_cached(cache_key, crate::resources::Class::Weights, |_| {
                 Ok(if r.source == Src::Initializer && !misaligned {
-                    initializer_array(r, host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8)
+                    initializer_array(r, host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8, retain)
                 } else {
                     Array::from_data(host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8)
                 })
@@ -2091,8 +2207,7 @@ impl<'a> TranslationContext<'a> {
             let array = Array::from_data(host.data, &shape, mlxsys::mlx_dtype__MLX_UINT8);
             self.keep_input(array)
         } else {
-            let array = self.runtime_input_array(host.data, &shape, uint8);
-            self.keep_input(array)
+            self.keep_runtime_input(host.data, &shape, uint8)
         };
         Ok(Some((data, format)))
     }
@@ -2117,6 +2232,10 @@ impl<'a> TranslationContext<'a> {
 
             Src::CtxInput => {
                 let (data, shape, dtype) = self.read_ctx_input(r.ctx_index)?;
+                if let Some(shadow) = self.shadow {
+                    let byte_len = crate::shadow::tensor_byte_len(&shape, dtype);
+                    shadow.materialize_if_present(data as usize, byte_len)?;
+                }
                 if r.is_constant_initializer()
                     && let Some(metadata) = &r.init
                     && (metadata.dtype != dtype || metadata.shape != shape)
@@ -2823,6 +2942,26 @@ impl<'a> TranslationContext<'a> {
         self.keep(Array::from_data(data, shape, dtype))
     }
 
+    /// Handle a failed `mlx::eval` / `mlx_async_eval` (either mid-graph or at the boundary):
+    /// synchronize or quarantine pinned inputs/handles, then prove stream synchronization before
+    /// releasing any caller-owned buffers in `self.unowned_input_arena`.
+    pub(crate) fn handle_failed_eval(
+        &mut self,
+        stream: mlxsys::mlx_stream,
+        eval_handles: VectorArray,
+        context: &str,
+    ) {
+        let pinned = std::mem::take(&mut self.input_arena);
+        let unowned = std::mem::take(&mut self.unowned_input_arena);
+        let sync_ok = if let Some(shadow) = self.shadow {
+            shadow.sync_or_quarantine_failed_eval(stream, eval_handles, pinned, Vec::new())
+        } else {
+            crate::shadow::sync_or_quarantine_unowned_eval(stream, eval_handles, pinned, Vec::new())
+        };
+        crate::shadow::verify_unowned_sync_or_abort(stream, sync_ok, &unowned, context);
+        drop(unowned);
+    }
+
     /// Force `a` contiguous, evaluate it, and return `(kept handle, shape, dtype)` so a handler can
     /// read its host bytes mid-graph (the host-computed ops: Det / NonZero / Unique). The kept handle
     /// stays alive for the rest of the run.
@@ -2838,7 +2977,10 @@ impl<'a> TranslationContext<'a> {
         let r = self.contiguous(a)?;
         let mut v = VectorArray::new();
         v.append(r);
-        mlx::eval(&v)?;
+        if let Err(err) = mlx::eval(&v) {
+            self.handle_failed_eval(self.stream, v, "mid-graph contiguous evaluation");
+            return Err(err);
+        }
         Ok(r)
     }
 
@@ -2857,7 +2999,10 @@ impl<'a> TranslationContext<'a> {
         let r = self.contiguous(a)?;
         let mut v = VectorArray::new();
         v.append(r);
-        mlx::eval(&v)?;
+        if let Err(err) = mlx::eval(&v) {
+            self.handle_failed_eval(self.stream, v, "mid-graph constant evaluation");
+            return Err(err);
+        }
         Ok(r)
     }
 
@@ -3268,8 +3413,15 @@ impl<'a> TranslationContext<'a> {
         *mut ort::OrtKernelContext,
         mlxsys::mlx_stream,
         &crate::resources::OperationResources,
+        Option<&crate::shadow::ShadowPipeline>,
     ) {
-        (self.ort_api, self.kctx, self.stream, self.resources)
+        (
+            self.ort_api,
+            self.kctx,
+            self.stream,
+            self.resources,
+            self.shadow,
+        )
     }
 
     /// The pre-sliced full-width cos/sin RoPE row placeholder for `cache_name`, reshaped to
@@ -3338,6 +3490,9 @@ impl<'a> TranslationContext<'a> {
             && self.used_fast_topk
             && !self.plan.fast_topk_disabled
             && !self.outputs_mutated
+            && !self
+                .shadow
+                .is_some_and(crate::shadow::ShadowPipeline::is_quarantined)
         {
             self.plan.fast_topk_disabled = true;
             self.plan.regional = None;
@@ -3348,6 +3503,9 @@ impl<'a> TranslationContext<'a> {
                 self.stream,
                 self.resources,
             );
+            if let Some(shadow) = self.shadow {
+                retry = retry.with_shadow(shadow);
+            }
             return retry.execute_once(false);
         }
         result
@@ -3435,18 +3593,73 @@ impl<'a> TranslationContext<'a> {
         // A captured boundary must finish before its guard stops Metal capture.
         let capture = tr.begin_gpu_capture();
         if device_outputs {
+            if let Some(shadow) = self.shadow {
+                shadow.release_all_consumed_inputs(
+                    self.ort_api,
+                    self.kctx,
+                    self.plan,
+                    &self.consumed_shadow_ctx_indices,
+                    &mut self.consumed_shadow_tokens,
+                );
+            }
             if capture.is_some() {
                 let _eval = tr.eval_region();
-                mlx::eval(&outs)?;
+                if let Err(err) = mlx::eval(&outs) {
+                    self.handle_failed_eval(self.stream, outs, "captured device evaluation");
+                    return Err(err);
+                }
                 return Ok(());
             }
             let result = unsafe { mlxsys::mlx_async_eval(outs.as_raw()) };
             if result != 0 {
+                self.handle_failed_eval(self.stream, outs, "asynchronous device evaluation");
                 return Err(
                     "MLX: asynchronous device output evaluation failed; inspect GPU availability"
                         .into(),
                 );
             }
+            return Ok(());
+        }
+        // Async cross-subgraph shadow pipeline fast path: pure inter-subgraph float intermediates
+        // execute asynchronously on GPU while root graph outputs and non-shadowable intermediates
+        // are copied to their ORT host buffers before Compute returns.
+        let has_kv_prefix_delta = ext.iter().enumerate().any(|(index, o)| {
+            self.kv_deltas.get(&o.name).is_some_and(|d| {
+                let shape = outs.get(index).shape();
+                d.axis < shape.len() && d.full_len > shape[d.axis]
+            })
+        });
+        if let Some(shadow) = self.shadow
+            && self.can_shadow_emit_inputs()
+            && self.unowned_input_arena.is_empty()
+            && capture.is_none()
+            && writebacks.is_empty()
+            && self.patched_alias_outputs.is_empty()
+            && !ext.is_empty()
+            && !has_kv_prefix_delta
+            && !self.used_fast_topk
+        {
+            self.outputs_mutated = true;
+            let ext_outputs: Vec<OutRef> = ext.iter().map(|o| (*o).clone()).collect();
+            let deltas: Vec<Option<DeltaWrite>> = ext
+                .iter()
+                .map(|o| self.kv_deltas.get(&o.name).copied())
+                .collect();
+            let pinned = std::mem::take(&mut self.input_arena);
+            let consumed = std::mem::take(&mut self.consumed_shadow_tokens);
+            shadow.emit_outputs(
+                self.ort_api,
+                self.kctx,
+                self.plan,
+                self.stream,
+                &ext_outputs,
+                &outs,
+                &deltas,
+                pinned,
+                Vec::new(),
+                consumed,
+                &self.consumed_shadow_ctx_indices,
+            )?;
             return Ok(());
         }
         // The single synchronous `mlx_eval` boundary: with tracing on this is wrapped
@@ -3461,7 +3674,10 @@ impl<'a> TranslationContext<'a> {
         };
         {
             let _eval = tr.eval_region();
-            mlx::eval(&outs)?;
+            if let Err(err) = mlx::eval(&outs) {
+                self.handle_failed_eval(self.stream, outs, "synchronous evaluation");
+                return Err(err);
+            }
         }
         if let Some(t0) = eval_t0 {
             // Timing attribution: the synchronous GPU-inclusive eval phase (summary).
@@ -3476,10 +3692,20 @@ impl<'a> TranslationContext<'a> {
             self.copy_out(o, a.as_raw())?;
         }
         for (dst, index, copies) in writebacks {
-            let arr = outs.get(index);
+            let raw_arr = outs.get(index);
+            let contig = crate::shadow::ensure_row_contiguous_array(
+                &raw_arr,
+                Some(self.stream),
+                self.shadow,
+                self.must_own_unregistered_inputs() && self.unowned_input_arena.is_empty(),
+            )?;
+            let arr = contig.as_ref().unwrap_or(&raw_arr);
             let started = tr.active().then(std::time::Instant::now);
             let mut bytes = 0;
             for (range, offset) in copies {
+                if let Some(shadow) = self.shadow {
+                    shadow.invalidate_overlap((dst as usize).wrapping_add(offset), range.len())?;
+                }
                 bytes += range.len();
                 unsafe {
                     std::ptr::copy(
@@ -3493,6 +3719,17 @@ impl<'a> TranslationContext<'a> {
                 tr.record_copyout(true, bytes as u64, started.elapsed());
             }
         }
+        // Release consumed input shadow tokens AFTER copy_out and writebacks so any delta/prefix
+        // materialization of a single-consumer shadowed `past` buffer still sees the entry live.
+        if let Some(shadow) = self.shadow {
+            shadow.release_all_consumed_inputs(
+                self.ort_api,
+                self.kctx,
+                self.plan,
+                &self.consumed_shadow_ctx_indices,
+                &mut self.consumed_shadow_tokens,
+            );
+        }
         Ok(())
     }
 
@@ -3500,7 +3737,17 @@ impl<'a> TranslationContext<'a> {
     /// shared-buffer KV `present` output only the newly written rows are copied (delta write).
     fn copy_out(&self, o: &OutRef, a: mlxsys::mlx_array) -> Result<(), MlxError> {
         let delta = self.kv_deltas.get(&o.name).copied();
-        copy_out_raw_delta(self.ort_api, self.kctx, o, a, delta)
+        let retain_src = self.must_own_unregistered_inputs() && self.unowned_input_arena.is_empty();
+        copy_out_raw_delta(
+            self.ort_api,
+            self.kctx,
+            o,
+            a,
+            delta,
+            self.stream,
+            self.shadow,
+            retain_src,
+        )
     }
 }
 
@@ -3656,30 +3903,102 @@ pub(crate) fn read_ctx_input_raw(
     read_ort_tensor_raw(unsafe { &*ort_api }, value)
 }
 
+/// Allocate the ORT output tensor matching `arr`'s shape and return its mutable host pointer,
+/// shape, and byte length without evaluating `arr` or copying data yet.
+pub(crate) fn prepare_ort_output_buffer(
+    ort_api: *const ort::OrtApi,
+    kctx: *mut ort::OrtKernelContext,
+    o: &OutRef,
+    arr: &Array,
+) -> Result<(*mut c_void, Vec<i64>, usize), MlxError> {
+    let shape = arr.shape();
+    let count: usize = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| {
+            usize::try_from(d).ok().and_then(|dim| acc.checked_mul(dim))
+        })
+        .ok_or_else(|| {
+            format!(
+                "MLX: output {} shape {shape:?} overflows element count",
+                o.name
+            )
+        })?;
+    let byte_len = count.checked_mul(arr.itemsize()).ok_or_else(|| {
+        format!(
+            "MLX: output {} shape {shape:?} overflows byte length",
+            o.name
+        )
+    })?;
+    unsafe {
+        let api = &*ort_api;
+        let mut out: *mut ort::OrtValue = std::ptr::null_mut();
+        ort_status(
+            api,
+            (api.KernelContext_GetOutput.unwrap())(
+                kctx,
+                o.ctx_index,
+                shape.as_ptr(),
+                shape.len(),
+                &mut out,
+            ),
+            "KernelContext_GetOutput",
+        )?;
+        if out.is_null() {
+            return Err(format!(
+                "MLX: KernelContext_GetOutput({}) returned null",
+                o.ctx_index
+            ));
+        }
+        let mut dst: *mut c_void = std::ptr::null_mut();
+        ort_status(
+            api,
+            (api.GetTensorMutableData.unwrap())(out, &mut dst),
+            "GetTensorMutableData",
+        )?;
+        if byte_len > 0 && dst.is_null() {
+            return Err(format!(
+                "MLX: GetTensorMutableData({}) returned null for {byte_len}-byte output",
+                o.ctx_index
+            ));
+        }
+        Ok((dst, shape, byte_len))
+    }
+}
+
 /// Create the ORT output tensor with the MLX result shape and memcpy on unified memory; when
 /// `delta` is `Some` only the `count` rows at `offset` along `axis` are memcpy'd back (shared-buffer
 /// `axis` are memcpy'd back (shared-buffer KV `present`: the rest of the buffer already holds the
 /// correct `past` rows because `present` aliases `past` in ORT memory). The ORT output tensor is
 /// still created at the MLX array's FULL shape so ORT sees the whole `[B,kv,cap,hd]` present.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_out_raw_delta(
     ort_api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
     o: &OutRef,
     a: mlxsys::mlx_array,
     delta: Option<DeltaWrite>,
+    stream: mlxsys::mlx_stream,
+    shadow: Option<&crate::shadow::ShadowPipeline>,
+    retain_src: bool,
 ) -> Result<(), MlxError> {
-    let arr = std::mem::ManuallyDrop::new(Array::from_raw(a)); // borrow, do not free
-    let shape = arr.shape();
+    let raw_arr = std::mem::ManuallyDrop::new(Array::from_raw(a)); // borrow, do not free
+    let shape = raw_arr.shape();
     let count: usize = shape.iter().map(|&d| d as usize).product();
-    let itemsize = arr.itemsize();
+    let itemsize = raw_arr.itemsize();
     // A valid-prefix KV result is shorter than its fixed-capacity ORT output along `axis`.
     let prefix = delta.filter(|d| d.axis < shape.len() && d.full_len > shape[d.axis]);
     if let Some(d) = prefix {
-        return copy_out_kv_prefix(ort_api, kctx, o, &arr, &shape, d);
+        let contig =
+            crate::shadow::ensure_row_contiguous_array(&raw_arr, Some(stream), shadow, retain_src)?;
+        let arr: &Array = contig.as_ref().unwrap_or(&raw_arr);
+        return copy_out_kv_prefix(ort_api, kctx, o, arr, &shape, d, shadow);
     }
-    if publish_device_output(ort_api, kctx, o, &arr)? {
+    if publish_device_output(ort_api, kctx, o, &raw_arr)? {
         return Ok(());
     }
+    let contig =
+        crate::shadow::ensure_row_contiguous_array(&raw_arr, Some(stream), shadow, retain_src)?;
+    let arr: &Array = contig.as_ref().unwrap_or(&raw_arr);
     unsafe {
         let api = &*ort_api;
         let mut out: *mut ort::OrtValue = std::ptr::null_mut();
@@ -3701,6 +4020,23 @@ pub(crate) fn copy_out_raw_delta(
         let src = arr.data_bytes();
         if src.is_null() || dst.is_null() {
             return Ok(());
+        }
+        if let Some(shadow) = shadow
+            && count > 0
+            && itemsize > 0
+        {
+            let total_bytes = count.saturating_mul(itemsize);
+            let is_in_place_delta = delta.is_some_and(|d| {
+                d.count > 0
+                    && d.axis < shape.len()
+                    && d.alias_ptr != 0
+                    && d.alias_ptr == dst as usize
+            });
+            if is_in_place_delta {
+                shadow.materialize_if_present(dst as usize, total_bytes)?;
+            } else {
+                shadow.invalidate_overlap(dst as usize, total_bytes)?;
+            }
         }
         // Memory + timing view: record whether this copy-out took the delta (new-rows-only) or full
         // path, the bytes moved, and the wall time. Gated so a traced-off run pays one atomic load.
@@ -3784,6 +4120,7 @@ fn copy_out_kv_prefix(
     arr: &Array,
     shape: &[i64],
     d: DeltaWrite,
+    shadow: Option<&crate::shadow::ShadowPipeline>,
 ) -> Result<(), MlxError> {
     let prefix = shape[d.axis] as usize;
     let full = d.full_len as usize;
@@ -3821,12 +4158,22 @@ fn copy_out_kv_prefix(
         if src.is_null() || dst.is_null() {
             return Ok(());
         }
+        let full_len = outer * full * inner * itemsize;
+        if let Some(shadow) = shadow
+            && full_len > 0
+        {
+            if d.alias_ptr == dst as usize {
+                shadow.materialize_if_present(dst as usize, full_len)?;
+            } else {
+                shadow.invalidate_overlap(dst as usize, full_len)?;
+                shadow.materialize_if_present(d.alias_ptr, full_len)?;
+            }
+        }
         let tr = crate::trace::tracer();
         let t0 = tr.active().then(std::time::Instant::now);
         // The result may borrow input storage that overlaps the output or past buffer; snapshot it
         // before any output write so the new rows survive.
         let src_len = outer * prefix * inner * itemsize;
-        let full_len = outer * full * inner * itemsize;
         let overlaps =
             |base: usize| (src as usize) < base + full_len && base < src as usize + src_len;
         let snapshot;
@@ -4123,6 +4470,189 @@ mod tests {
         contrib.inputs[1] = ctx_input("w", 8);
         contrib.inputs[2] = ctx_input("bias", 9);
         assert!(Plan::new(vec![contrib]).stable_cross_ctx_indices.is_empty());
+    }
+
+    #[test]
+    fn active_shadow_run_copies_unregistered_inputs_and_separates_unowned_wrappers() {
+        use crate::shadow::{CompiledClusterBoundary, RootGraphProposal, ShadowPipeline};
+        use std::collections::{HashMap, HashSet};
+
+        let shadow = ShadowPipeline::new();
+        let mut counts = HashMap::new();
+        counts.insert("mid".to_string(), 1);
+        shadow.record_root_graph(RootGraphProposal {
+            all_claimed: true,
+            cluster_count: 2,
+            total_nodes: 2,
+            has_subgraphs: false,
+            root_outputs: HashSet::from(["out".to_string()]),
+            consumer_cluster_counts: counts,
+        });
+        let c0_in = HashMap::from([("in".to_string(), 0)]);
+        let c0_out = HashMap::from([("mid".to_string(), 0)]);
+        let c1_in = HashMap::from([("mid".to_string(), 0)]);
+        let c1_out = HashMap::from([("out".to_string(), 0)]);
+        shadow.confirm_compiled(
+            &[
+                CompiledClusterBoundary {
+                    ctx_input_names: &c0_in,
+                    ctx_output_names: &c0_out,
+                    raw_node_count: 1,
+                },
+                CompiledClusterBoundary {
+                    ctx_input_names: &c1_in,
+                    ctx_output_names: &c1_out,
+                    raw_node_count: 1,
+                },
+            ],
+            false,
+        );
+        shadow.on_run_start().unwrap();
+
+        // Even if a plan disables shadow emission (e.g. `narrow_shared_kv`), an active shadowed
+        // run must copy unregistered host inputs (>4 KiB) into MLX-owned storage (`input_arena`),
+        // never borrowing unowned caller pointers into quarantine.
+        let large = vec![3.0f32; 4096];
+        let mut plan = Plan::new(vec![]);
+        plan.narrow_shared_kv = true;
+        let mut ctx = empty_context(&mut plan).with_shadow(&shadow);
+        let raw = ctx.keep_runtime_input(
+            large.as_ptr().cast(),
+            &[4096],
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        );
+        assert_eq!(ctx.input_arena.len(), 1);
+        assert!(ctx.unowned_input_arena.is_empty());
+        assert!(!std::ptr::eq(
+            unsafe { mlxsys::mlx_array_data_uint8(raw).cast() },
+            large.as_ptr()
+        ));
+        shadow.on_run_end().unwrap();
+
+        // Outside an active shadowed run, any zero-copy `Array::from_data_managed` wrapper is kept
+        // in `unowned_input_arena` (never `input_arena`) so quarantine never retains unowned views.
+        let mut unshadowed_plan = Plan::new(vec![]);
+        let mut unshadowed_ctx = empty_context(&mut unshadowed_plan);
+        let raw2 = unshadowed_ctx.keep_runtime_input(
+            large.as_ptr().cast(),
+            &[4096],
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        );
+        let aliased = std::ptr::eq(
+            unsafe { mlxsys::mlx_array_data_uint8(raw2).cast() },
+            large.as_ptr(),
+        );
+        if aliased {
+            assert!(unshadowed_ctx.input_arena.is_empty());
+            assert_eq!(unshadowed_ctx.unowned_input_arena.len(), 1);
+        } else {
+            assert_eq!(unshadowed_ctx.input_arena.len(), 1);
+            assert!(unshadowed_ctx.unowned_input_arena.is_empty());
+        }
+    }
+
+    #[test]
+    fn paged_attention_disqualifies_shadow_and_keeps_large_inputs_zero_copy() {
+        use crate::shadow::{CompiledClusterBoundary, RootGraphProposal, ShadowPipeline};
+
+        let mut plan = Plan::new(vec![node("PagedAttention", &["q", "k", "v"], "out")]);
+        assert!(plan.has_paged_attention);
+
+        let shadow = ShadowPipeline::new();
+        let mut consumer_cluster_counts = HashMap::new();
+        consumer_cluster_counts.insert("h".to_string(), 1);
+        shadow.record_root_graph(RootGraphProposal {
+            all_claimed: true,
+            cluster_count: 2,
+            total_nodes: 2,
+            has_subgraphs: false,
+            root_outputs: ["y".to_string()].into_iter().collect(),
+            consumer_cluster_counts,
+        });
+        let c0_in = HashMap::from([("x".to_string(), 0)]);
+        let c0_out = HashMap::from([("h".to_string(), 0)]);
+        let c1_in = HashMap::from([("h".to_string(), 0)]);
+        let c1_out = HashMap::from([("y".to_string(), 0)]);
+        shadow.confirm_compiled(
+            &[
+                CompiledClusterBoundary {
+                    ctx_input_names: &c0_in,
+                    ctx_output_names: &c0_out,
+                    raw_node_count: 1,
+                },
+                CompiledClusterBoundary {
+                    ctx_input_names: &c1_in,
+                    ctx_output_names: &c1_out,
+                    raw_node_count: 1,
+                },
+            ],
+            plan.has_paged_attention,
+        );
+        shadow.on_run_start().unwrap();
+        assert!(!shadow.is_run_active());
+
+        let large = vec![1.0f32; 4096];
+        let mut ctx = empty_context(&mut plan).with_shadow(&shadow);
+        assert!(!ctx.must_own_unregistered_inputs());
+        assert!(!ctx.can_shadow_emit_inputs());
+        let raw = ctx.keep_runtime_input(
+            large.as_ptr().cast(),
+            &[4096],
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        );
+        let aliased = std::ptr::eq(
+            unsafe { mlxsys::mlx_array_data_uint8(raw).cast() },
+            large.as_ptr(),
+        );
+        if aliased {
+            assert!(ctx.input_arena.is_empty());
+            assert_eq!(ctx.unowned_input_arena.len(), 1);
+        }
+        shadow.on_run_end().unwrap();
+    }
+
+    #[test]
+    fn mid_graph_failed_eval_verifies_unowned_sync_and_drains_arenas() {
+        let mut plan = Plan::new(vec![]);
+        let large = vec![3.0f32; 4096];
+        let gpu = crate::mlx::Stream::new_default_gpu();
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let raw = ctx.keep_runtime_input(
+            large.as_ptr().cast(),
+            &[4096],
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        );
+        let aliased = std::ptr::eq(
+            unsafe { mlxsys::mlx_array_data_uint8(raw).cast() },
+            large.as_ptr(),
+        );
+        let mut eval_handles = VectorArray::new();
+        eval_handles.append(raw);
+        let stream = ctx.stream;
+        if aliased {
+            assert_eq!(ctx.unowned_input_arena.len(), 1);
+            // Fault-injected sync failure with unowned caller buffers bound must fail the sync check.
+            let err = crate::shadow::check_unowned_sync_streams(
+                stream,
+                false,
+                ctx.unowned_input_arena.len(),
+                "mid-graph contiguous evaluation",
+            )
+            .expect_err("failed sync with bound unowned inputs must trigger abort guard");
+            assert!(err.contains("mid-graph contiguous evaluation"));
+        }
+        // Live stream synchronization drains both arenas safely before caller memory drops.
+        ctx.handle_failed_eval(stream, eval_handles, "mid-graph contiguous evaluation");
+        assert!(ctx.unowned_input_arena.is_empty());
+        assert!(ctx.input_arena.is_empty());
+        drop(ctx);
+        drop(large);
     }
 }
 

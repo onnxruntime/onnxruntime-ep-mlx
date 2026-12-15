@@ -41,6 +41,7 @@ mod resources;
 mod runtime;
 #[cfg(any(nxrt_resources, test))]
 mod semantic_state;
+mod shadow;
 mod shared_initializers;
 mod sys;
 mod trace;

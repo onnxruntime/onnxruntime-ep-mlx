@@ -7,8 +7,12 @@
 
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
+use std::sync::Arc;
 
+use crate::config::SessionExecutionMode;
 use crate::factory::ORT_API_VERSION;
+use crate::runtime::{ParallelWorker, SessionQuarantine};
+use crate::shadow::ShadowPipeline;
 use crate::sys::ort;
 
 #[repr(C)]
@@ -19,6 +23,9 @@ pub struct MlxEp {
     name: CString,
     enable_compile: bool,
     memory_info: *mut ort::OrtMemoryInfo,
+    quarantine: Arc<SessionQuarantine>,
+    shadow: Arc<ShadowPipeline>,
+    parallel_worker: Option<Arc<ParallelWorker>>,
 }
 
 impl MlxEp {
@@ -28,6 +35,7 @@ impl MlxEp {
         name: &CStr,
         _logger: *const ort::OrtLogger,
         enable_compile: bool,
+        execution_mode: SessionExecutionMode,
         memory_info: *mut ort::OrtMemoryInfo,
     ) -> Box<Self> {
         let mut base: ort::OrtEp = unsafe { std::mem::zeroed() };
@@ -37,6 +45,16 @@ impl MlxEp {
         base.Compile = Some(compile);
         base.ReleaseNodeComputeInfos = Some(release_node_compute_infos);
         base.GetDefaultMemoryDevice = Some(get_default_memory_device);
+        base.OnRunStart = Some(on_run_start);
+        base.OnRunEnd = Some(on_run_end);
+        let shadow = Arc::new(ShadowPipeline::new());
+        if execution_mode != SessionExecutionMode::Sequential {
+            // Non-sequential execution modes (including `ORT_PARALLEL`) may dispatch subgraphs
+            // across worker threads; disable cross-subgraph shadowing before execution.
+            shadow.mark_ineligible();
+        }
+        let parallel_worker = (execution_mode == SessionExecutionMode::Parallel)
+            .then(|| Arc::new(ParallelWorker::new()));
         Box::new(Self {
             base,
             ort_api,
@@ -44,6 +62,9 @@ impl MlxEp {
             name: name.to_owned(),
             enable_compile,
             memory_info,
+            quarantine: Arc::new(SessionQuarantine::new()),
+            shadow,
+            parallel_worker,
         })
     }
 
@@ -103,7 +124,53 @@ unsafe extern "C" fn get_capability(
                 graph,
                 support,
                 ep.enable_compile,
+                &ep.shadow,
             )
+        })
+    }
+}
+
+unsafe extern "C" fn on_run_start(
+    ep: *mut ort::OrtEp,
+    _run_options: *const ort::OrtRunOptions,
+) -> *mut ort::OrtStatus {
+    let ep = unsafe { &*this(ep) };
+    unsafe {
+        crate::guard_ffi_status(ep.ort_api, "on_run_start", || {
+            match ep.shadow.on_run_start() {
+                Ok(()) => ptr::null_mut(),
+                Err(message) => {
+                    let api = &*ep.ort_api;
+                    let msg =
+                        CString::new(format!("MLX shadow pipeline OnRunStart failed: {message}"))
+                            .unwrap_or_else(|_| {
+                                CString::new("MLX shadow pipeline OnRunStart failed").unwrap()
+                            });
+                    (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, msg.as_ptr())
+                }
+            }
+        })
+    }
+}
+
+unsafe extern "C" fn on_run_end(
+    ep: *mut ort::OrtEp,
+    _run_options: *const ort::OrtRunOptions,
+    _sync_stream: bool,
+) -> *mut ort::OrtStatus {
+    let ep = unsafe { &*this(ep) };
+    unsafe {
+        crate::guard_ffi_status(ep.ort_api, "on_run_end", || match ep.shadow.on_run_end() {
+            Ok(()) => ptr::null_mut(),
+            Err(message) => {
+                ep.quarantine.invalidate();
+                let api = &*ep.ort_api;
+                let msg = CString::new(format!("MLX shadow pipeline OnRunEnd failed: {message}"))
+                    .unwrap_or_else(|_| {
+                        CString::new("MLX shadow pipeline OnRunEnd failed").unwrap()
+                    });
+                (api.CreateStatus.unwrap())(ort::OrtErrorCode_ORT_EP_FAIL, msg.as_ptr())
+            }
         })
     }
 }
@@ -123,6 +190,9 @@ unsafe extern "C" fn compile(
                 ep.ort_api,
                 crate::runtime::CompileOptions {
                     enable_compile: ep.enable_compile,
+                    quarantine: Arc::clone(&ep.quarantine),
+                    shadow: Arc::clone(&ep.shadow),
+                    parallel_worker: ep.parallel_worker.clone(),
                 },
                 graphs,
                 fused_nodes,

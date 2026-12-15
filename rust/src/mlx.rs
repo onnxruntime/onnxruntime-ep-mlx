@@ -294,6 +294,21 @@ impl Array {
         unsafe { mlx::mlx_array_eval(self.raw) };
     }
 
+    /// Whether this (evaluated) array's elements are stored in C/row-contiguous order.
+    pub fn is_row_contiguous(&self) -> bool {
+        let mut res = false;
+        unsafe { mlx::_mlx_array_is_row_contiguous(&mut res, self.raw) == 0 && res }
+    }
+
+    /// Return a lazy row-contiguous (`allow_col_major = false`) array on `stream`.
+    pub fn to_row_contiguous(&self, stream: mlx::mlx_stream) -> Result<Self, String> {
+        let mut out = Self::new();
+        if unsafe { mlx::mlx_contiguous(&mut out.raw, self.raw, false, stream) } != 0 {
+            return Err("MLX: mlx_contiguous failed".into());
+        }
+        Ok(out)
+    }
+
     /// Raw byte pointer to the (evaluated) contiguous buffer, for the unified-memory copy-out.
     pub fn data_bytes(&self) -> *const u8 {
         unsafe { mlx::mlx_array_data_uint8(self.raw) }
@@ -387,6 +402,30 @@ pub fn eval(outputs: &VectorArray) -> Result<(), String> {
         return Err("mlx_eval failed".to_string());
     }
     Ok(())
+}
+
+/// Enqueue boundary graph evaluation asynchronously without blocking the calling CPU thread.
+pub fn async_eval(outputs: &VectorArray) -> Result<(), String> {
+    let rc = unsafe { mlx::mlx_async_eval(outputs.as_raw()) };
+    if rc != 0 {
+        return Err("mlx_async_eval failed".to_string());
+    }
+    Ok(())
+}
+
+/// Block until all operations previously submitted on `stream` have completed.
+pub fn synchronize(stream: mlx::mlx_stream) -> Result<(), String> {
+    let rc = unsafe { mlx::mlx_synchronize(stream) };
+    if rc != 0 {
+        return Err("mlx_synchronize failed".to_string());
+    }
+    Ok(())
+}
+
+/// Return whether two MLX stream handles refer to the same underlying stream.
+#[inline]
+pub fn stream_equal(lhs: mlx::mlx_stream, rhs: mlx::mlx_stream) -> bool {
+    unsafe { mlx::mlx_stream_equal(lhs, rhs) }
 }
 
 /// Owning wrapper over an `mlx_closure` (a captured/compiled callable), freed once on drop.

@@ -73,11 +73,19 @@ fn random_normal_with_shape(
             let out = ctx.emit(|res, _| unsafe { mlx::mlx_astype(res, shifted, dtype, s) })?;
             let mut outputs = VectorArray::new();
             outputs.append(out);
-            crate::mlx::eval(&outputs)?;
+            if let Err(err) = crate::mlx::eval(&outputs) {
+                ctx.handle_failed_eval(s, outputs, "mid-graph BF16 Normal CPU evaluation");
+                return Err(err);
+            }
             Ok::<_, MlxError>(out)
         })();
         // Drain even when construction/eval fails, while all wrappers and inputs are still alive.
         if unsafe { mlx::mlx_synchronize(s) } != 0 {
+            ctx.handle_failed_eval(
+                s,
+                VectorArray::new(),
+                "mid-graph BF16 Normal CPU synchronization",
+            );
             return Err(match affine {
                 Err(error) => {
                     format!("{error}; BF16 Normal CPU affine synchronization also failed")
