@@ -597,7 +597,7 @@ impl Schedule {
         for (id, region) in self.regions.iter_mut().enumerate() {
             parent.translate_nodes(&nodes[cursor..region.schema.range.start])?;
             let original = &nodes[region.schema.range.clone()];
-            if !region.apply(parent, original, id, nodes.as_ptr() as usize)? {
+            if !region.apply(parent, original, nodes, id, nodes.as_ptr() as usize)? {
                 parent.translate_nodes(original)?;
             }
             cursor = region.schema.range.end;
@@ -611,6 +611,7 @@ impl Region {
         &mut self,
         parent: &mut TranslationContext<'_>,
         original: &[NodeDesc],
+        plan_nodes: &[NodeDesc],
         id: usize,
         partition: usize,
     ) -> Result<bool, MlxError> {
@@ -628,7 +629,9 @@ impl Region {
             );
             return Ok(false);
         }
-        if self.needs_preflight && !crate::compiled::validate_preflight(parent, original)? {
+        if self.needs_preflight
+            && !crate::compiled::validate_preflight(parent, original, plan_nodes)?
+        {
             crate::trace::tracer().record_region(
                 partition,
                 id,
@@ -1788,7 +1791,7 @@ mod tests {
             let x_raw = ctx.keep(x_arr);
             ctx.seed("A".into(), x_raw);
             let ran = schedule.regions[0]
-                .apply(&mut ctx, &nodes[1..3], 0, 0)
+                .apply(&mut ctx, &nodes[1..3], &nodes, 0, 0)
                 .expect("regional shadow execute");
             assert!(ran, "region must execute through compiled closure");
             let y_raw = ctx.env_get("Y").expect("regional output Y");

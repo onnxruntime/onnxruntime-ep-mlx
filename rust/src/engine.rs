@@ -631,6 +631,9 @@ pub struct Plan {
     /// Precomputed operand occurrence counts for GPU in-place KV scatter checks (persists even
     /// while `execute()` temporarily takes `self.plan.nodes`).
     pub(crate) scatter_stats: ScatterPlanStats,
+    /// Precomputed top-level value-preserving reshape outputs (`output_name -> boundary CtxInput`),
+    /// kept available even while `execute()` temporarily takes `self.plan.nodes`.
+    pub(crate) reshaped_boundary_inputs: HashMap<String, TensorRef>,
 }
 
 #[derive(Default)]
@@ -967,6 +970,22 @@ impl Plan {
         let narrow_kv_inputs = narrow_shared_kv_inputs(&nodes);
         let scatter_stats = ScatterPlanStats::from_nodes(&nodes);
         let has_paged_attention = scatter_stats.has_paged_attention;
+        let mut reshaped_boundary_inputs = HashMap::new();
+        for node in &nodes {
+            if matches!(node.domain.as_str(), "" | "ai.onnx")
+                && matches!(
+                    node.op_type.as_str(),
+                    "Reshape" | "Squeeze" | "Unsqueeze" | "Flatten" | "Identity"
+                )
+                && let Some(input) = node.inputs.first().filter(|i| i.source == Src::CtxInput)
+            {
+                for out in &node.outputs {
+                    if !out.name.is_empty() {
+                        reshaped_boundary_inputs.insert(out.name.clone(), input.clone());
+                    }
+                }
+            }
+        }
         Plan {
             nodes,
             cache: HashMap::new(),
@@ -992,6 +1011,7 @@ impl Plan {
             output_consumer_counts: HashMap::new(),
             shadow_consumer_input_indices: Vec::new(),
             scatter_stats,
+            reshaped_boundary_inputs,
         }
     }
 }
@@ -1225,6 +1245,12 @@ pub struct TranslationContext<'a> {
     consumed_shadow_tokens: Vec<crate::shadow::ShadowToken>,
     /// Ctx input indices whose shadow tokens were already recorded via `lookup`.
     consumed_shadow_ctx_indices: HashSet<usize>,
+    /// Rotary position bounds already verified for `(ctx_index, cache_rows, span)` in this call.
+    validated_rotary_bounds: HashSet<(usize, i64, i64)>,
+    /// Nesting depth inside `run_subgraph` (top-level plan execution is 0).
+    subgraph_depth: usize,
+    /// Cached `(stream_ctx_addr, is_gpu)` result for `is_gpu_stream`.
+    is_gpu_stream_cache: std::cell::Cell<Option<(usize, bool)>>,
 }
 
 impl<'a> TranslationContext<'a> {
@@ -1276,7 +1302,49 @@ impl<'a> TranslationContext<'a> {
             shadow: None,
             consumed_shadow_tokens: Vec::new(),
             consumed_shadow_ctx_indices: HashSet::new(),
+            validated_rotary_bounds: HashSet::new(),
+            subgraph_depth: 0,
+            is_gpu_stream_cache: std::cell::Cell::new(None),
         }
+    }
+
+    pub(crate) fn is_gpu_stream(&self) -> Result<bool, MlxError> {
+        let key = self.stream.ctx as usize;
+        if let Some((cached_key, is_gpu)) = self.is_gpu_stream_cache.get()
+            && cached_key == key
+        {
+            return Ok(is_gpu);
+        }
+        let mut device = unsafe { mlxsys::mlx_device_new() };
+        let mut kind = mlxsys::mlx_device_type__MLX_CPU;
+        let mut rc = unsafe { mlxsys::mlx_stream_get_device(&mut device, self.stream) };
+        if rc == 0 {
+            rc = unsafe { mlxsys::mlx_device_get_type(&mut kind, device) };
+        }
+        unsafe { mlxsys::mlx_device_free(device) };
+        if rc != 0 {
+            return Err(format!(
+                "PagedAttention: cannot inspect MLX stream device (status {rc}); verify MLX runtime and stream initialization"
+            ));
+        }
+        let is_gpu = kind == mlxsys::mlx_device_type__MLX_GPU;
+        self.is_gpu_stream_cache.set(Some((key, is_gpu)));
+        Ok(is_gpu)
+    }
+
+    pub(crate) fn rotary_bounds_validated(&self, ctx_index: usize, rows: i64, span: i64) -> bool {
+        self.validated_rotary_bounds
+            .contains(&(ctx_index, rows, span))
+    }
+
+    pub(crate) fn mark_rotary_bounds_validated(&mut self, ctx_index: usize, rows: i64, span: i64) {
+        self.validated_rotary_bounds.insert((ctx_index, rows, span));
+    }
+
+    pub(crate) fn reshaped_boundary_input(&self, name: &str) -> Option<&TensorRef> {
+        (self.subgraph_depth == 0)
+            .then(|| self.plan.reshaped_boundary_inputs.get(name))
+            .flatten()
     }
 
     pub(crate) fn with_shadow(mut self, shadow: &'a crate::shadow::ShadowPipeline) -> Self {
@@ -1880,6 +1948,76 @@ impl<'a> TranslationContext<'a> {
             copies,
         });
         Ok(updated)
+    }
+
+    pub fn can_skip_scattered_cache(
+        &self,
+        input: &TensorRef,
+        output: Option<&OutRef>,
+    ) -> Result<bool, MlxError> {
+        if self.in_compiled_trace
+            || self.in_general_trace
+            || input.constant
+            || self.ort_api.is_null()
+            || self.kctx.is_null()
+            || input.source != Src::CtxInput
+        {
+            return Ok(false);
+        }
+        let Some(output) = output.filter(|o| o.external && !o.name.is_empty()) else {
+            return Ok(false);
+        };
+        let stats = &self.plan.scatter_stats;
+        if stats.input_name_uses.get(&input.name).copied().unwrap_or(0) != 1
+            || stats
+                .ctx_input_uses
+                .get(&input.ctx_index)
+                .copied()
+                .unwrap_or(0)
+                != 1
+            || stats
+                .input_name_uses
+                .get(&output.name)
+                .copied()
+                .unwrap_or(0)
+                != 0
+            || stats
+                .ext_output_ctx_uses
+                .get(&output.ctx_index)
+                .copied()
+                .unwrap_or(0)
+                != 1
+        {
+            return Ok(false);
+        }
+        let api = unsafe { &*self.ort_api };
+        let input_value = read_ctx_input_value(self.ort_api, self.kctx, input.ctx_index)?;
+        if crate::device::enabled() && crate::device::array(api, input_value)?.is_some() {
+            return Ok(false);
+        }
+        let (data, shape, dtype) = self.read_ctx_input(input.ctx_index)?;
+        if data.is_null() || shape.len() != 4 {
+            return Ok(false);
+        }
+        let mut out_val = std::ptr::null_mut();
+        ort_status(
+            api,
+            unsafe {
+                (api.KernelContext_GetOutput.unwrap())(
+                    self.kctx,
+                    output.ctx_index,
+                    shape.as_ptr(),
+                    shape.len(),
+                    &mut out_val,
+                )
+            },
+            "KernelContext_GetOutput for cache scatter skip",
+        )?;
+        if out_val.is_null() {
+            return Ok(false);
+        }
+        let (destination, output_shape, output_dtype) = read_ort_tensor_raw(api, out_val)?;
+        Ok(destination == data && output_shape == shape && output_dtype == dtype)
     }
 
     /// Return true when an INT8 paged KV cache input is a zero-copy unified-memory view of its
@@ -3449,23 +3587,28 @@ impl<'a> TranslationContext<'a> {
                 self.env.insert(nm.clone(), inputs[i]);
             }
         }
-        for node in &sg.nodes {
-            crate::registry::translate(self, node)?;
-        }
-        // Collect the body's formal outputs (before restoring the env).
-        let mut outs = Vec::with_capacity(sg.output_names.len());
-        for on in &sg.output_names {
-            match self.env.get(on) {
-                Some(&a) => outs.push(a),
-                None => {
-                    return Err(format!(
-                        "MLX RunSubgraph: body '{}' did not produce output {on}",
-                        sg.attr_name
-                    ));
+        self.subgraph_depth += 1;
+        let body_result = (|| -> Result<Vec<mlxsys::mlx_array>, MlxError> {
+            for node in &sg.nodes {
+                crate::registry::translate(self, node)?;
+            }
+            // Collect the body's formal outputs (before restoring the env).
+            let mut outs = Vec::with_capacity(sg.output_names.len());
+            for on in &sg.output_names {
+                match self.env.get(on) {
+                    Some(&a) => outs.push(a),
+                    None => {
+                        return Err(format!(
+                            "MLX RunSubgraph: body '{}' did not produce output {on}",
+                            sg.attr_name
+                        ));
+                    }
                 }
             }
-        }
-        // Restore the enclosing scope.
+            Ok(outs)
+        })();
+        self.subgraph_depth -= 1;
+        // Restore the enclosing scope (even if a body node returned an error).
         for nm in &body_names {
             self.env.remove(nm);
             self.frozen_views.remove(nm);
@@ -3474,7 +3617,7 @@ impl<'a> TranslationContext<'a> {
         for (k, v) in saved {
             self.env.insert(k, v);
         }
-        Ok(outs)
+        body_result
     }
 
     // ---- compiled decode support ---------------------------------------------------------------

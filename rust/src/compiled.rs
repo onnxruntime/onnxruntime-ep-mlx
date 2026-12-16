@@ -1371,37 +1371,49 @@ fn preflight_producer(node: &NodeDesc, all: &[NodeDesc]) -> bool {
 
 pub(crate) fn validate_preflight(
     ctx: &mut TranslationContext<'_>,
-    all: &[NodeDesc],
+    region_nodes: &[NodeDesc],
+    plan_nodes: &[NodeDesc],
 ) -> Result<bool, MlxError> {
-    let nodes: Vec<_> = all
+    if region_nodes
         .iter()
-        .filter(|n| crate::ops::vision::needs_roi_validation(n))
-        .cloned()
-        .collect();
-    if !nodes.is_empty() && !crate::ops::vision::validate_compiled_rois(ctx, &nodes)? {
-        return Ok(false);
-    }
-    let nodes: Vec<_> = all
-        .iter()
-        .filter(|n| crate::ops::attention::needs_rotary_position_validation(n))
-        .cloned()
-        .collect();
-    if !nodes.is_empty() {
-        let producers: Vec<_> = all
+        .any(crate::ops::vision::needs_roi_validation)
+    {
+        let nodes: Vec<_> = region_nodes
             .iter()
-            .filter(|p| preflight_producer(p, all))
+            .filter(|n| crate::ops::vision::needs_roi_validation(n))
             .cloned()
             .collect();
-        if !crate::ops::attention::validate_compiled_rotary_positions(ctx, &nodes, &producers)? {
+        if !crate::ops::vision::validate_compiled_rois(ctx, &nodes)? {
             return Ok(false);
         }
     }
-    let nodes: Vec<_> = all
+    if region_nodes
         .iter()
-        .filter(|n| crate::ops::quant::needs_matmul_integer_validation(n))
-        .cloned()
-        .collect();
-    Ok(nodes.is_empty() || crate::ops::quant::validate_compiled_matmul_integer(ctx, &nodes)?)
+        .any(crate::ops::attention::needs_rotary_position_validation)
+    {
+        let nodes: Vec<_> = region_nodes
+            .iter()
+            .filter(|n| crate::ops::attention::needs_rotary_position_validation(n))
+            .cloned()
+            .collect();
+        if !crate::ops::attention::validate_compiled_rotary_positions(ctx, &nodes, plan_nodes)? {
+            return Ok(false);
+        }
+    }
+    if region_nodes
+        .iter()
+        .any(crate::ops::quant::needs_matmul_integer_validation)
+    {
+        let nodes: Vec<_> = region_nodes
+            .iter()
+            .filter(|n| crate::ops::quant::needs_matmul_integer_validation(n))
+            .cloned()
+            .collect();
+        if !crate::ops::quant::validate_compiled_matmul_integer(ctx, &nodes)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The compiled fast path for the given `slot`. Returns:
@@ -1437,7 +1449,7 @@ pub fn try_compiled(
         let mut ctx =
             TranslationContext::new(unsafe { &mut *plan_ptr }, api, kctx, stream, resources)
                 .with_shadow_opt(shadow);
-        if !validate_preflight(&mut ctx, &nodes)? {
+        if !validate_preflight(&mut ctx, &nodes, &nodes)? {
             return Ok(false);
         }
     }
