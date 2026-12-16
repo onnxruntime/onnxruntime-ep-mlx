@@ -1387,169 +1387,193 @@ fn matmulnbits_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
         // Reuse the packed uint32 weight and affine parameters across native paths.
         let w = matmulnbits_repack(ctx, n, big_n, k, block, bits)?;
         let mut scales2d = matmulnbits_scales(ctx, n, big_n as i32, nblocks)?;
-        // Computing -zp*scale in fp16/bf16 can erase a large fraction of a
-        // near-zero weight. Dequantize with fp32 parameters, then round the weight to the
-        // activation dtype before the dense matmul.
-        let promote_to_f32 = large_block && has_zp && act_dt != mlx::mlx_dtype__MLX_FLOAT32;
-        if promote_to_f32 {
-            scales2d = ctx.cache_astype(
-                format!(
-                    "{}#large_dequant_fp32_scales#{big_n}x{nblocks}",
-                    n.inputs[2].cache_key()
-                ),
-                scales2d,
-                mlx::mlx_dtype__MLX_FLOAT32,
-            )?;
-        }
-        let mut biases = if has_zp {
-            matmulnbits_asymmetric_biases(
+        let use_nax_std_int4 = !large_block
+            && !has_zp
+            && bits == 4
+            && block == 32
+            && act_dt == mlx::mlx_dtype__MLX_FLOAT16
+            && ctx.dtype_of(scales2d) == mlx::mlx_dtype__MLX_FLOAT16
+            && big_n % 32 == 0
+            && k % 32 == 0
+            && (1..=16).contains(&m)
+            && crate::ops::packed_matmul::supports_nax_matmul(ctx);
+        if use_nax_std_int4 {
+            let a2 = ctx.reshape(a, &[m, k as i32])?;
+            ctx.mark_fast("mlx_nax_std_int4_matmul");
+            crate::ops::packed_matmul::nax_std_int4_matmul(
                 ctx,
-                n,
-                big_n as i32,
-                nblocks,
-                bits,
+                a2,
+                w,
                 scales2d,
-                promote_to_f32,
+                big_n as i32,
+                k as i32,
             )?
         } else {
-            matmulnbits_symmetric_biases(ctx, n, big_n as i32, nblocks, bits, scales2d)?
-        };
-        let group = if large_block {
-            let repeats = (block / 128) as i32;
-            scales2d = matmulnbits_repeat_groups(
-                ctx,
-                scales2d,
-                matmulnbits_large_dequant_scale_key(n, big_n, nblocks, repeats, bits),
-                repeats,
-            )?;
-            let bias_key = format!(
-                "{}#{}#large_dequant_biases#{big_n}x{nblocks}x{repeats}b{bits}",
-                n.inputs[2].cache_key(),
-                n.inputs
-                    .get(3)
-                    .filter(|_| has_zp)
-                    .map(|input| input.cache_key())
-                    .unwrap_or_default()
-            );
-            biases = matmulnbits_repeat_groups(ctx, biases, bias_key, repeats)?;
-            128
-        } else {
-            block
-        };
-
-        if explicit_fp16_qmm_eligible(
-            ctx,
-            ashape.len(),
-            m,
-            block,
-            bits,
-            act_dt,
-            ctx.dtype_of(scales2d),
-            ctx.dtype_of(biases),
-            ctx.dtype_of(w),
-        ) {
-            // MLX intentionally requires callers to select FP16 computation explicitly. Share one
-            // activation cast across sibling projections, cast constant-derived quantization
-            // parameters inside the compiled closure, and restore the ONNX BF16 output contract.
-            let a_fp16 = ctx.astype_once(a, mlx::mlx_dtype__MLX_FLOAT16)?;
-            let a2_fp16 = ctx.reshape(a_fp16, &[m, k as i32])?;
-            let a2_fp16 = pad_last_dim(
-                ctx,
-                a2_fp16,
-                (padded_k - k) as i32,
-                mlx::mlx_dtype__MLX_FLOAT16,
-            )?;
-            let scales_constant = n.inputs[2].constant || n.inputs[2].source == Src::Initializer;
-            let biases_constant = scales_constant
-                && (!has_zp || n.inputs[3].constant || n.inputs[3].source == Src::Initializer);
-            let scales_fp16 = if scales_constant {
-                ctx.cache_astype(
-                    format!("{}#qs_fp16#{big_n}x{nblocks}", n.inputs[2].cache_key()),
-                    scales2d,
-                    mlx::mlx_dtype__MLX_FLOAT16,
-                )?
-            } else {
-                ctx.astype_once(scales2d, mlx::mlx_dtype__MLX_FLOAT16)?
-            };
-            let biases_fp16 = if biases_constant {
-                ctx.cache_astype(
+            // Computing -zp*scale in fp16/bf16 can erase a large fraction of a
+            // near-zero weight. Dequantize with fp32 parameters, then round the weight to the
+            // activation dtype before the dense matmul.
+            let promote_to_f32 = large_block && has_zp && act_dt != mlx::mlx_dtype__MLX_FLOAT32;
+            if promote_to_f32 {
+                scales2d = ctx.cache_astype(
                     format!(
-                        "{}#{}#qb_fp16#{big_n}x{nblocks}b{bits}",
-                        n.inputs[2].cache_key(),
-                        n.inputs
-                            .get(3)
-                            .map(|input| input.cache_key())
-                            .unwrap_or_default()
+                        "{}#large_dequant_fp32_scales#{big_n}x{nblocks}",
+                        n.inputs[2].cache_key()
                     ),
-                    biases,
-                    mlx::mlx_dtype__MLX_FLOAT16,
+                    scales2d,
+                    mlx::mlx_dtype__MLX_FLOAT32,
+                )?;
+            }
+            let mut biases = if has_zp {
+                matmulnbits_asymmetric_biases(
+                    ctx,
+                    n,
+                    big_n as i32,
+                    nblocks,
+                    bits,
+                    scales2d,
+                    promote_to_f32,
                 )?
             } else {
-                ctx.astype_once(biases, mlx::mlx_dtype__MLX_FLOAT16)?
+                matmulnbits_symmetric_biases(ctx, n, big_n as i32, nblocks, bits, scales2d)?
             };
-            let y_fp16 = quantized_matmul(
-                ctx,
-                a2_fp16,
-                w,
-                scales_fp16,
-                biases_fp16,
-                [block, bits],
-                true,
-            )?;
-            let y = ctx.astype(y_fp16, mlx::mlx_dtype__MLX_BFLOAT16)?;
-            ctx.mark_fast("mlx_quantized_matmul_fp16");
-            y
-        } else {
-            let a2 = ctx.reshape(a, &[m, k as i32])?;
-            let a2 = pad_last_dim(ctx, a2, (padded_k - k) as i32, act_dt)?;
-            if large_block && exact_qgemv_eligible(ctx, m, bits)? {
-                ctx.mark_fast("mlx_exact_large_block_gemv");
-                exact_qgemv(
+            let group = if large_block {
+                let repeats = (block / 128) as i32;
+                scales2d = matmulnbits_repeat_groups(
                     ctx,
-                    a2,
-                    w,
                     scales2d,
-                    biases,
-                    big_n as i32,
-                    bits as i32,
-                    group as i32,
-                )?
-            } else if large_block {
-                let group_size = mlx::mlx_optional_int_ {
-                    value: group as i32,
-                    has_value: true,
+                    matmulnbits_large_dequant_scale_key(n, big_n, nblocks, repeats, bits),
+                    repeats,
+                )?;
+                let bias_key = format!(
+                    "{}#{}#large_dequant_biases#{big_n}x{nblocks}x{repeats}b{bits}",
+                    n.inputs[2].cache_key(),
+                    n.inputs
+                        .get(3)
+                        .filter(|_| has_zp)
+                        .map(|input| input.cache_key())
+                        .unwrap_or_default()
+                );
+                biases = matmulnbits_repeat_groups(ctx, biases, bias_key, repeats)?;
+                128
+            } else {
+                block
+            };
+
+            if explicit_fp16_qmm_eligible(
+                ctx,
+                ashape.len(),
+                m,
+                block,
+                bits,
+                act_dt,
+                ctx.dtype_of(scales2d),
+                ctx.dtype_of(biases),
+                ctx.dtype_of(w),
+            ) {
+                // MLX intentionally requires callers to select FP16 computation explicitly. Share one
+                // activation cast across sibling projections, cast constant-derived quantization
+                // parameters inside the compiled closure, and restore the ONNX BF16 output contract.
+                let a_fp16 = ctx.astype_once(a, mlx::mlx_dtype__MLX_FLOAT16)?;
+                let a2_fp16 = ctx.reshape(a_fp16, &[m, k as i32])?;
+                let a2_fp16 = pad_last_dim(
+                    ctx,
+                    a2_fp16,
+                    (padded_k - k) as i32,
+                    mlx::mlx_dtype__MLX_FLOAT16,
+                )?;
+                let scales_constant =
+                    n.inputs[2].constant || n.inputs[2].source == Src::Initializer;
+                let biases_constant = scales_constant
+                    && (!has_zp || n.inputs[3].constant || n.inputs[3].source == Src::Initializer);
+                let scales_fp16 = if scales_constant {
+                    ctx.cache_astype(
+                        format!("{}#qs_fp16#{big_n}x{nblocks}", n.inputs[2].cache_key()),
+                        scales2d,
+                        mlx::mlx_dtype__MLX_FLOAT16,
+                    )?
+                } else {
+                    ctx.astype_once(scales2d, mlx::mlx_dtype__MLX_FLOAT16)?
                 };
-                let bit_width = mlx::mlx_optional_int_ {
-                    value: bits as i32,
-                    has_value: true,
+                let biases_fp16 = if biases_constant {
+                    ctx.cache_astype(
+                        format!(
+                            "{}#{}#qb_fp16#{big_n}x{nblocks}b{bits}",
+                            n.inputs[2].cache_key(),
+                            n.inputs
+                                .get(3)
+                                .map(|input| input.cache_key())
+                                .unwrap_or_default()
+                        ),
+                        biases,
+                        mlx::mlx_dtype__MLX_FLOAT16,
+                    )?
+                } else {
+                    ctx.astype_once(biases, mlx::mlx_dtype__MLX_FLOAT16)?
                 };
-                let output_dtype = mlx::mlx_optional_dtype {
-                    value: act_dt,
-                    has_value: true,
-                };
-                let empty = mlx::mlx_array {
-                    ctx: std::ptr::null_mut(),
-                };
-                let weight = ctx.emit(|res, stream| unsafe {
-                    mlx::mlx_dequantize(
-                        res,
+                let y_fp16 = quantized_matmul(
+                    ctx,
+                    a2_fp16,
+                    w,
+                    scales_fp16,
+                    biases_fp16,
+                    [block, bits],
+                    true,
+                )?;
+                let y = ctx.astype(y_fp16, mlx::mlx_dtype__MLX_BFLOAT16)?;
+                ctx.mark_fast("mlx_quantized_matmul_fp16");
+                y
+            } else {
+                let a2 = ctx.reshape(a, &[m, k as i32])?;
+                let a2 = pad_last_dim(ctx, a2, (padded_k - k) as i32, act_dt)?;
+                if large_block && exact_qgemv_eligible(ctx, m, bits)? {
+                    ctx.mark_fast("mlx_exact_large_block_gemv");
+                    exact_qgemv(
+                        ctx,
+                        a2,
                         w,
                         scales2d,
                         biases,
-                        group_size,
-                        bit_width,
-                        c"affine".as_ptr(),
-                        empty,
-                        output_dtype,
-                        stream,
-                    )
-                })?;
-                let transposed = ctx.transpose(weight, &[1, 0])?;
-                ctx.mark_fast("mlx_dequantize_large_block_matmul");
-                ctx.binary(mlx::mlx_matmul, a2, transposed)?
-            } else {
-                ctx.mark_fast("mlx_quantized_matmul");
-                quantized_matmul(ctx, a2, w, scales2d, biases, [group, bits], true)?
+                        big_n as i32,
+                        bits as i32,
+                        group as i32,
+                    )?
+                } else if large_block {
+                    let group_size = mlx::mlx_optional_int_ {
+                        value: group as i32,
+                        has_value: true,
+                    };
+                    let bit_width = mlx::mlx_optional_int_ {
+                        value: bits as i32,
+                        has_value: true,
+                    };
+                    let output_dtype = mlx::mlx_optional_dtype {
+                        value: act_dt,
+                        has_value: true,
+                    };
+                    let empty = mlx::mlx_array {
+                        ctx: std::ptr::null_mut(),
+                    };
+                    let weight = ctx.emit(|res, stream| unsafe {
+                        mlx::mlx_dequantize(
+                            res,
+                            w,
+                            scales2d,
+                            biases,
+                            group_size,
+                            bit_width,
+                            c"affine".as_ptr(),
+                            empty,
+                            output_dtype,
+                            stream,
+                        )
+                    })?;
+                    let transposed = ctx.transpose(weight, &[1, 0])?;
+                    ctx.mark_fast("mlx_dequantize_large_block_matmul");
+                    ctx.binary(mlx::mlx_matmul, a2, transposed)?
+                } else {
+                    ctx.mark_fast("mlx_quantized_matmul");
+                    quantized_matmul(ctx, a2, w, scales2d, biases, [group, bits], true)?
+                }
             }
         }
     } else {

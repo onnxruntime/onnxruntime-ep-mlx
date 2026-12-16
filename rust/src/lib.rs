@@ -33,6 +33,7 @@ mod memory;
 mod mlx;
 mod ops;
 mod ort_graph;
+mod packed_schema;
 mod partition;
 mod plan_builder;
 mod regional;
@@ -167,7 +168,10 @@ unsafe fn CreateEpFactories_impl(
         }
 
         mlx::install_error_handler();
-        let factory = MlxEpFactory::new(registration_name, ort_api, ep_api);
+        let factory = match MlxEpFactory::new(registration_name, ort_api, ep_api) {
+            Ok(factory) => factory,
+            Err(status) => return status,
+        };
         *factories.add(0) = factory.as_ptr();
         *num_factories = 1;
         ptr::null_mut()
