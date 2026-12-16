@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::os::raw::c_void;
+use std::sync::{Arc, OnceLock};
 
 use crate::mlx::Array;
 use crate::sys::mlx as mlxsys;
@@ -197,6 +198,38 @@ impl Drop for Pins {
     }
 }
 
+fn pinned_array(
+    data: *const c_void,
+    shape: &[i32],
+    dtype: mlxsys::mlx_dtype,
+    pins: &Arc<OnceLock<Pins>>,
+) -> Option<Array> {
+    unsafe extern "C" fn release_pins(payload: *mut c_void) {
+        drop(unsafe { Arc::<OnceLock<Pins>>::from_raw(payload.cast()) });
+    }
+
+    let payload = Arc::into_raw(Arc::clone(pins)).cast_mut().cast();
+    let raw = unsafe {
+        mlxsys::mlx_array_new_data_managed_payload(
+            data.cast_mut(),
+            shape.as_ptr(),
+            shape.len() as i32,
+            dtype,
+            payload,
+            Some(release_pins),
+        )
+    };
+    if raw.ctx.is_null() {
+        if Arc::strong_count(pins) == 2 {
+            unsafe { release_pins(payload) };
+        }
+        return None;
+    }
+    let array = Array::from_raw(raw);
+    // MLX copies a buffer Metal refuses to wrap; a cached copy would go stale.
+    (array.data_bytes() == data.cast()).then_some(array)
+}
+
 /// The exact contiguous layout represented by a native wrap. Equal byte extents
 /// do not imply equal Array metadata.
 struct WrapDescriptor {
@@ -210,6 +243,12 @@ impl WrapDescriptor {
     fn matches(&self, ptr: usize, bytes: usize, shape: &[i32], dtype: mlxsys::mlx_dtype) -> bool {
         self.ptr == ptr && self.bytes == bytes && self.shape == shape && self.dtype == dtype
     }
+}
+
+struct VmSlot {
+    descriptor: WrapDescriptor,
+    array: Array,
+    identity: Vec<Segment>,
 }
 
 struct Entry {
@@ -250,6 +289,10 @@ pub(crate) struct InputWraps {
     /// Repetition controls admission timing only, never ownership identity.
     /// Interleaved callers avoid rebuilding whole native wraps every invocation.
     last_seen: HashMap<usize, WrapDescriptor>,
+    /// Bounded multi-slot VM-pinned wraps for callers that ping-pong a small
+    /// fixed ring of caller-owned buffers (e.g. recurrent state pools and paged KV).
+    multi_entries: HashMap<usize, Vec<VmSlot>>,
+    multi_seen: HashMap<usize, Vec<WrapDescriptor>>,
 }
 
 impl InputWraps {
@@ -296,6 +339,12 @@ impl InputWraps {
             } => identity(e.descriptor.ptr, e.descriptor.bytes).as_ref() == Some(original),
             #[cfg(nxrt_resources)]
             WrapBacking::Owned { .. } => true, // Certified physical stability, not Mach polling.
+        });
+        self.multi_entries.retain(|_, slots| {
+            slots.retain(|e| {
+                identity(e.descriptor.ptr, e.descriptor.bytes).as_ref() == Some(&e.identity)
+            });
+            !slots.is_empty()
         });
     }
 
@@ -437,6 +486,75 @@ impl InputWraps {
             .get(&index)
             .and_then(|entry| entry.array().map(|array| (array, !hit)))
     }
+
+    /// Bounded multi-slot VM-pinned no-copy wrap for caller-owned buffers that
+    /// either remain stationary (paged KV caches) or ping-pong across a small
+    /// fixed ring of slots (double-buffered recurrent states). Promotes on the
+    /// second sighting of `(data, shape, dtype)` and pins Mach VM objects inside
+    /// the MLX managed-buffer deleter so pins always outlive `prune()`.
+    pub(crate) fn unmanaged_slots(
+        &mut self,
+        index: usize,
+        data: *const c_void,
+        shape: &[i32],
+        dtype: mlxsys::mlx_dtype,
+        max_slots: usize,
+    ) -> Option<(&Array, bool)> {
+        if max_slots <= 1 {
+            return self.unmanaged_kv(index, data, shape, dtype);
+        }
+        let ptr = data as usize;
+        let bytes = shape
+            .iter()
+            .try_fold(unsafe { mlxsys::mlx_dtype_size(dtype) }, |n, &d| {
+                n.checked_mul(usize::try_from(d).ok()?)
+            })?;
+        if let Some(pos) = self.multi_entries.get(&index).and_then(|slots| {
+            slots
+                .iter()
+                .position(|e| e.descriptor.matches(ptr, bytes, shape, dtype))
+        }) {
+            return Some((&self.multi_entries[&index][pos].array, false));
+        }
+        let seen = self.multi_seen.entry(index).or_default();
+        let repeat = seen.iter().any(|d| d.matches(ptr, bytes, shape, dtype));
+        if !repeat {
+            if seen.len() >= max_slots {
+                seen.remove(0);
+            }
+            seen.push(WrapDescriptor {
+                ptr,
+                bytes,
+                shape: shape.to_vec(),
+                dtype,
+            });
+            return None;
+        }
+        if bytes == 0 || !ptr.is_multiple_of(PAGE) {
+            return None;
+        }
+        let pins_cell = Arc::new(OnceLock::new());
+        let array = pinned_array(data, shape, dtype, &pins_cell)?;
+        // Pin, then read identity: wrapping and pinning may resolve the range's backing.
+        let pins = Pins::new(ptr, bytes)?;
+        let _ = pins_cell.set(pins);
+        let identity = identity(ptr, bytes)?;
+        let slots = self.multi_entries.entry(index).or_default();
+        if slots.len() >= max_slots {
+            slots.remove(0);
+        }
+        slots.push(VmSlot {
+            descriptor: WrapDescriptor {
+                ptr,
+                bytes,
+                shape: shape.to_vec(),
+                dtype,
+            },
+            array,
+            identity,
+        });
+        slots.last().map(|slot| (&slot.array, true))
+    }
 }
 
 #[cfg(test)]
@@ -569,6 +687,68 @@ mod tests {
             assert!(wraps.unmanaged_kv(0, p, &shape, dtype).is_none());
         }
         for p in [a, b] {
+            unsafe { libc::munmap(p, bytes) };
+        }
+    }
+
+    #[test]
+    fn multi_slot_wraps_ping_pong_buffers_and_prunes_remapped_slot() {
+        let bytes = 2 * PAGE;
+        let a = map(bytes, std::ptr::null_mut(), false);
+        let b = map(bytes, std::ptr::null_mut(), false);
+        for p in [a, b] {
+            unsafe { std::ptr::write_bytes(p.cast::<u8>(), 1, bytes) };
+        }
+        let shape = [i32::try_from(bytes / 4).unwrap()];
+        let dtype = mlxsys::mlx_dtype__MLX_FLOAT32;
+        let mut wraps = InputWraps::default();
+
+        // First sighting of each slot warms the history without wrapping.
+        assert!(wraps.unmanaged_slots(0, a, &shape, dtype, 2).is_none());
+        assert!(wraps.unmanaged_slots(0, b, &shape, dtype, 2).is_none());
+
+        // Second sighting promotes both slots.
+        let (arr_a, created_a) = wraps
+            .unmanaged_slots(0, a, &shape, dtype, 2)
+            .expect("second sighting of A wraps");
+        assert!(created_a);
+        assert_eq!(arr_a.data_bytes() as usize, a as usize);
+
+        let (arr_b, created_b) = wraps
+            .unmanaged_slots(0, b, &shape, dtype, 2)
+            .expect("second sighting of B wraps");
+        assert!(created_b);
+        assert_eq!(arr_b.data_bytes() as usize, b as usize);
+
+        // Subsequent alternating calls hit both cached wraps without recreation.
+        for _ in 0..3 {
+            let (hit_a, created) = wraps.unmanaged_slots(0, a, &shape, dtype, 2).unwrap();
+            assert!(!created);
+            assert_eq!(hit_a.data_bytes() as usize, a as usize);
+            let (hit_b, created) = wraps.unmanaged_slots(0, b, &shape, dtype, 2).unwrap();
+            assert!(!created);
+            assert_eq!(hit_b.data_bytes() as usize, b as usize);
+        }
+
+        // Remapping slot A drops only A while keeping B intact.
+        unsafe { libc::munmap(a, bytes) };
+        let a2 = map(bytes, a, true);
+        assert_eq!(a2, a);
+        unsafe { std::ptr::write_bytes(a2.cast::<u8>(), 2, bytes) };
+        wraps.prune();
+        assert_eq!(wraps.multi_entries.get(&0).map(Vec::len), Some(1));
+        assert!(
+            wraps
+                .unmanaged_slots(0, b, &shape, dtype, 2)
+                .is_some_and(|(_, created)| !created)
+        );
+        // Slot A is already in multi_seen, so next sighting creates a fresh wrap for the new backing.
+        let (fresh_a, created) = wraps.unmanaged_slots(0, a2, &shape, dtype, 2).unwrap();
+        assert!(created);
+        assert_eq!(fresh_a.data_bytes() as usize, a2 as usize);
+
+        drop(wraps);
+        for p in [a2, b] {
             unsafe { libc::munmap(p, bytes) };
         }
     }

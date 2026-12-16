@@ -249,6 +249,8 @@ pub struct NodeDesc {
     pub(crate) qdq: Option<Box<crate::ops::qdq::QuantizedMatMul>>,
     pub(crate) lut4: Option<Box<crate::ops::lut4::LookupMatMul>>,
     pub(crate) packed_weight: Option<Box<crate::ops::packed::FusedWeight>>,
+    /// Static output column width for `GatedDeltaNet` output 2 (`[B, cols]`), if known.
+    pub gdn_updates_cols: Option<i64>,
 }
 
 impl NodeDesc {
@@ -324,6 +326,7 @@ impl NodeDesc {
             qdq: None,
             lut4: None,
             packed_weight: None,
+            gdn_updates_cols: None,
         }
     }
 }
@@ -486,6 +489,40 @@ impl CompiledConfig {
     }
 }
 
+/// Kind of SSM output eligible for direct GPU writeback into an ORT output tensor.
+#[derive(Clone, Copy)]
+pub enum DirectOutputKind {
+    /// `GatedDeltaNet` output 1 (`present_recurrent`, FP32 `[B, H, V, K]`).
+    GdnState,
+    /// `GatedDeltaNet` output 2 (`recurrent_capsule`, FP32 `[B, cols]`).
+    GdnUpdates { cols: i64 },
+    /// `VarlenCausalConvWithState` output 1 (`present_conv`, FP16 `[B, C, L]`).
+    ConvState,
+    /// `VarlenCausalConvWithState` output 2 (`conv_value`, FP16 `[B, cap, C]`).
+    ConvUpdates { cap: i32 },
+}
+
+/// Metadata for a packed SSM output eligible for direct GPU writeback
+/// into the ORT output tensor (eliminating the host copy-out round-trip).
+#[derive(Clone)]
+pub struct DirectGdnOutput {
+    /// Synthetic `TranslationContext::env` key seeding the wrapped output destination buffer.
+    pub key: String,
+    /// Output shape/dtype rule and decode-width eligibility.
+    pub kind: DirectOutputKind,
+    /// ORT ctx input index of the corresponding past state input (`past_recurrent` or `past_conv`).
+    pub state_ctx_index: usize,
+    /// Optional ORT ctx input index of `cu_seqlens` (cumulative sequence lengths `[B+1] int32`).
+    pub offsets_ctx_index: Option<usize>,
+    /// External boundary output descriptor for the direct-written output.
+    pub output: OutRef,
+}
+
+/// Synthetic `TranslationContext::env` key for a direct-write `GatedDeltaNet` state destination.
+pub(crate) fn direct_gdn_dst_key(output_name: &str) -> String {
+    format!("__mlx_direct_gdn_dst_{output_name}")
+}
+
 /// Unified compiled fast-path state: ONE parameterised core (`config`) plus the trace/compile/cache
 /// machinery that every mode shares. What used to be the decode-only `CompiledDecode` and the
 /// static-shape `GeneralCompiled` structs are now just two [`CompiledConfig`]s of this type (plus the
@@ -519,6 +556,9 @@ pub struct CompiledSubgraph {
     pub closure: Option<crate::mlx::Closure>,
     /// Ordered, de-duplicated dynamic ctx inputs = closure inputs `[0..n)`.
     pub dyn_inputs: Vec<DynInput>,
+    /// Direct-write `GatedDeltaNet` recurrent state outputs appended after `dyn_inputs` on
+    /// `Slot::General` closures.
+    pub direct_gdn_outputs: Vec<DirectGdnOutput>,
     /// External boundary outputs, in closure append order.
     pub ext_outputs: Vec<OutRef>,
     /// Extra partial outputs checked for workspace size before compiled evaluation.
@@ -562,6 +602,7 @@ impl CompiledSubgraph {
             host_specializations: HashMap::new(),
             closure: None,
             dyn_inputs: Vec::new(),
+            direct_gdn_outputs: Vec::new(),
             ext_outputs: Vec::new(),
             workspace_guards: 0,
             payload: None,
@@ -606,12 +647,19 @@ pub struct Plan {
     /// unregistered caches are neither copied nor exposed to batch quarantine, while freshly
     /// evaluated attention outputs can still be published to `ShadowPipeline` after `mlx::eval`.
     pub has_paged_attention: bool,
+    /// True when any node in this plan (including nested subgraphs) is `GatedDeltaNet`.
+    /// Recurrent state buffers stay zero-copy outside async `ShadowPipeline` batches (persistent
+    /// two-slot VM wraps + direct GPU state writeback), while non-direct outputs are published to
+    /// `ShadowPipeline` after synchronous `mlx::eval`.
+    pub has_gated_delta_net: bool,
     /// Ctx indices of the GQA past K/V inputs covered by `narrow_shared_kv`.
     pub narrow_kv_inputs: Vec<usize>,
     /// Size bucket of the last valid-prefix decode transients (see `compiled::apply`).
     pub narrow_kv_bucket: usize,
-    /// Persistent whole-buffer wraps of the `narrow_kv_inputs` reused across decode tokens.
+    /// Persistent whole-buffer wraps of the `narrow_kv_inputs` and multi-slot synchronous inputs.
     pub input_wraps: crate::input_wrap::InputWraps,
+    /// Persistent two-slot wraps of direct-written `GatedDeltaNet` recurrent state output buffers.
+    pub output_wraps: crate::input_wrap::InputWraps,
     /// Compiled-decode fast-path state (shapeless + decode features; see [`CompiledConfig::decode`]).
     pub compiled: CompiledSubgraph,
     /// Compiled-prefill fast-path state (shape-keyed + decode features; see [`CompiledConfig::prefill`]).
@@ -643,6 +691,7 @@ pub(crate) struct ScatterPlanStats {
     ext_output_ctx_uses: HashMap<usize, usize>,
     ctx_input_indices: Vec<usize>,
     has_paged_attention: bool,
+    has_gated_delta_net: bool,
 }
 
 impl ScatterPlanStats {
@@ -651,6 +700,9 @@ impl ScatterPlanStats {
             for node in nodes {
                 if node.op_type == "PagedAttention" {
                     stats.has_paged_attention = true;
+                }
+                if node.op_type == "GatedDeltaNet" {
+                    stats.has_gated_delta_net = true;
                 }
                 for input in &node.inputs {
                     if input.source == Src::Absent {
@@ -694,6 +746,11 @@ impl ScatterPlanStats {
                     }
                 }
                 for sub in &node.subgraphs {
+                    for out_name in &sub.output_names {
+                        if !out_name.is_empty() {
+                            *stats.input_name_uses.entry(out_name.clone()).or_insert(0) += 1;
+                        }
+                    }
                     collect(&sub.nodes, stats, ctx_set);
                 }
             }
@@ -706,12 +763,34 @@ impl ScatterPlanStats {
         stats.ctx_input_indices = ctx_input_indices;
         stats
     }
+
+    /// True iff `out` is a unique external boundary output with no internal consumers in the
+    /// partition (including nested subgraphs), making it safe to replace its in-graph array with a
+    /// 1-byte sentinel when a direct Metal kernel writes the real tensor straight into ORT memory.
+    pub(crate) fn can_direct_write_output(&self, out: &OutRef) -> bool {
+        out.external
+            && !out.name.is_empty()
+            && self.input_name_uses.get(&out.name).copied().unwrap_or(0) == 0
+            && self
+                .ext_output_ctx_uses
+                .get(&out.ctx_index)
+                .copied()
+                .unwrap_or(0)
+                == 1
+    }
 }
 
 impl Plan {
     /// Whether ctx input `index` is a GQA past K/V cache fed as a valid-prefix view.
     pub(crate) fn narrow_kv_past(&self, index: usize) -> bool {
         self.narrow_kv_inputs.contains(&index)
+    }
+
+    /// True when this plan executes synchronously with zero-copy persistent VM wraps for large
+    /// page-aligned host buffers (KV caches and recurrent states) and publishes MLX-owned outputs
+    /// to `ShadowPipeline` only after synchronous `mlx::eval`.
+    pub(crate) fn uses_synchronous_zero_copy_inputs(&self) -> bool {
+        self.has_paged_attention || self.has_gated_delta_net
     }
 }
 
@@ -970,6 +1049,7 @@ impl Plan {
         let narrow_kv_inputs = narrow_shared_kv_inputs(&nodes);
         let scatter_stats = ScatterPlanStats::from_nodes(&nodes);
         let has_paged_attention = scatter_stats.has_paged_attention;
+        let has_gated_delta_net = scatter_stats.has_gated_delta_net;
         let mut reshaped_boundary_inputs = HashMap::new();
         for node in &nodes {
             if matches!(node.domain.as_str(), "" | "ai.onnx")
@@ -999,9 +1079,11 @@ impl Plan {
             stable_cross_ctx_indices,
             narrow_shared_kv: !narrow_kv_inputs.is_empty(),
             has_paged_attention,
+            has_gated_delta_net,
             narrow_kv_inputs,
             narrow_kv_bucket: 0,
             input_wraps: Default::default(),
+            output_wraps: Default::default(),
             compiled: CompiledSubgraph::new(CompiledConfig::decode()),
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
@@ -1205,6 +1287,12 @@ pub struct TranslationContext<'a> {
     /// Lazy attention outputs that own an in-place GPU KV scatter; rooted at `finish_boundary`
     /// so the scatter still executes even if no external output depends on the attention node.
     gpu_scatter_roots: Vec<mlxsys::mlx_array>,
+    /// External `GatedDeltaNet` recurrent state outputs written directly into ORT output memory
+    /// on GPU (`output_name -> (dst_ptr, byte_len)`). Their MLX boundary outputs are `[1] uint8`
+    /// completion sentinels skipped during copy-out and `ShadowPipeline::emit_outputs`.
+    direct_written_outputs: HashMap<String, (usize, usize)>,
+    /// Destination pointers already claimed by `direct_written_outputs` in this translation.
+    direct_written_dst_ptrs: HashSet<usize>,
     borrowed_runtime_inputs: bool,
     /// Unowned host byte ranges wrapped via `Array::from_data_managed` during synchronous
     /// translation, used to verify post-eval outputs do not alias caller memory before
@@ -1249,6 +1337,13 @@ pub struct TranslationContext<'a> {
     validated_rotary_bounds: HashSet<(usize, i64, i64)>,
     /// Nesting depth inside `run_subgraph` (top-level plan execution is 0).
     subgraph_depth: usize,
+    /// Cached `(ctx_index, base_addr, byte_len)` of every non-null ctx input in this call for
+    /// zero-copy direct-write and GPU KV scatter overlap checks (`None` = uncomputed, `Some(None)` =
+    /// unsafe/unknown input).
+    ctx_input_addr_ranges: Option<Option<Vec<(usize, usize, usize)>>>,
+    /// Host-known int64 tensor values propagated across `Shape`/`Size`/`Gather`/`Range` so
+    /// `read_ints_eval` avoids synchronous mid-graph MLX evals for shape scalars.
+    host_i64: HashMap<String, Vec<i64>>,
     /// Cached `(stream_ctx_addr, is_gpu)` result for `is_gpu_stream`.
     is_gpu_stream_cache: std::cell::Cell<Option<(usize, bool)>>,
 }
@@ -1287,6 +1382,8 @@ impl<'a> TranslationContext<'a> {
             patched_alias_outputs: HashSet::new(),
             gpu_scattered_outputs: HashSet::new(),
             gpu_scatter_roots: Vec::new(),
+            direct_written_outputs: HashMap::new(),
+            direct_written_dst_ptrs: HashSet::new(),
             borrowed_runtime_inputs: false,
             unowned_borrowed_ranges: Vec::new(),
             unowned_borrow_unknown_len: false,
@@ -1304,6 +1401,8 @@ impl<'a> TranslationContext<'a> {
             consumed_shadow_ctx_indices: HashSet::new(),
             validated_rotary_bounds: HashSet::new(),
             subgraph_depth: 0,
+            ctx_input_addr_ranges: None,
+            host_i64: HashMap::new(),
             is_gpu_stream_cache: std::cell::Cell::new(None),
         }
     }
@@ -1330,6 +1429,51 @@ impl<'a> TranslationContext<'a> {
         let is_gpu = kind == mlxsys::mlx_device_type__MLX_GPU;
         self.is_gpu_stream_cache.set(Some((key, is_gpu)));
         Ok(is_gpu)
+    }
+
+    fn ensure_ctx_input_addr_ranges(&mut self) -> Option<&[(usize, usize, usize)]> {
+        if self.ctx_input_addr_ranges.is_none() {
+            let api = unsafe { &*self.ort_api };
+            let mut out = Vec::with_capacity(self.plan.scatter_stats.ctx_input_indices.len());
+            let mut ok = true;
+            for &in_idx in &self.plan.scatter_stats.ctx_input_indices {
+                let Ok(val) = read_ctx_input_value(self.ort_api, self.kctx, in_idx) else {
+                    ok = false;
+                    break;
+                };
+                if val.is_null() {
+                    continue;
+                }
+                let mut is_tensor: std::ffi::c_int = 0;
+                if ort_status(
+                    api,
+                    unsafe { (api.IsTensor.unwrap())(val, &mut is_tensor) },
+                    "IsTensor for ctx input ranges",
+                )
+                .is_err()
+                    || is_tensor == 0
+                {
+                    ok = false;
+                    break;
+                }
+                let Ok((in_ptr, in_shape, in_dtype)) = read_ort_tensor_raw(api, val) else {
+                    ok = false;
+                    break;
+                };
+                if in_ptr.is_null() {
+                    continue;
+                }
+                let Some(in_bytes) = checked_tensor_storage_bytes(&in_shape, in_dtype) else {
+                    ok = false;
+                    break;
+                };
+                out.push((in_idx, in_ptr as usize, in_bytes));
+            }
+            self.ctx_input_addr_ranges = Some(if ok { Some(out) } else { None });
+        }
+        self.ctx_input_addr_ranges
+            .as_ref()
+            .and_then(|o| o.as_deref())
     }
 
     pub(crate) fn rotary_bounds_validated(&self, ctx_index: usize, rows: i64, span: i64) -> bool {
@@ -1534,14 +1678,152 @@ impl<'a> TranslationContext<'a> {
     fn must_own_unregistered_inputs(&self) -> bool {
         self.shadow
             .is_some_and(crate::shadow::ShadowPipeline::is_run_active)
-            && !self.plan.has_paged_attention
+            && !self.plan.uses_synchronous_zero_copy_inputs()
     }
 
     fn can_shadow_emit_inputs(&self) -> bool {
         self.must_own_unregistered_inputs()
             && !self.plan.narrow_shared_kv
-            && !self.plan.has_paged_attention
+            && !self.plan.uses_synchronous_zero_copy_inputs()
             && !self.plan.requires_cpu_stream
+    }
+
+    /// Prepare a zero-copy GPU destination array for a packed SSM output (state or capture).
+    /// In a general compiled trace, reads the synthetic destination closure input supplied by
+    /// `compiled::apply`. In eager execution, wraps ORT's page-aligned output tensor (reusing a
+    /// persistent 2-slot VM wrap once warm) into `unowned_input_arena`.
+    pub(crate) fn try_prepare_direct_output(
+        &mut self,
+        output: &OutRef,
+        shape: &[i32],
+        expected_otype: ort::ONNXTensorElementDataType,
+        expected_mlx_dt: mlxsys::mlx_dtype,
+    ) -> Result<Option<mlxsys::mlx_array>, MlxError> {
+        if self.subgraph_depth != 0 || !self.plan.scatter_stats.can_direct_write_output(output) {
+            return Ok(None);
+        }
+        if self.in_general_trace {
+            let key = direct_gdn_dst_key(&output.name);
+            let Some(dst) = self.env_get(&key) else {
+                return Ok(None);
+            };
+            if self.dtype_of(dst) == expected_mlx_dt && self.shape_of(dst) == shape {
+                self.direct_written_outputs
+                    .insert(output.name.clone(), (0, 0));
+                return Ok(Some(dst));
+            }
+            return Ok(None);
+        }
+        let shadow_active = self
+            .shadow
+            .is_some_and(crate::shadow::ShadowPipeline::may_shadow);
+        if self.in_compiled_trace
+            || self.ort_api.is_null()
+            || self.kctx.is_null()
+            || crate::device::enabled()
+            || output.otype != expected_otype
+            || (shadow_active
+                && (!self
+                    .plan
+                    .graph_output_ctx_indices
+                    .contains(&output.ctx_index)
+                    || self
+                        .plan
+                        .output_consumer_counts
+                        .get(&output.ctx_index)
+                        .copied()
+                        .unwrap_or(0)
+                        != 0))
+            || self.direct_written_outputs.contains_key(&output.name)
+        {
+            return Ok(None);
+        }
+        let Some(byte_len) = checked_i32_tensor_storage_bytes(shape, output.otype) else {
+            return Ok(None);
+        };
+        if byte_len == 0 {
+            return Ok(None);
+        }
+        let api = unsafe { &*self.ort_api };
+        let shape64: Vec<i64> = shape.iter().map(|&d| i64::from(d)).collect();
+        let mut out_val: *mut ort::OrtValue = std::ptr::null_mut();
+        let st = unsafe {
+            api.KernelContext_GetOutput.unwrap()(
+                self.kctx,
+                output.ctx_index,
+                shape64.as_ptr(),
+                shape64.len(),
+                &mut out_val,
+            )
+        };
+        if !st.is_null() {
+            unsafe { api.ReleaseStatus.unwrap()(st) };
+            return Ok(None);
+        }
+        let mut dst_ptr: *mut c_void = std::ptr::null_mut();
+        let st = unsafe { api.GetTensorMutableData.unwrap()(out_val, &mut dst_ptr) };
+        if !st.is_null() {
+            unsafe { api.ReleaseStatus.unwrap()(st) };
+            return Ok(None);
+        }
+        let dst_addr = dst_ptr as usize;
+        let overlaps_direct =
+            self.direct_written_outputs
+                .values()
+                .any(|&(other_addr, other_len)| {
+                    other_len > 0
+                        && crate::shadow::ranges_overlap(dst_addr, byte_len, other_addr, other_len)
+                });
+        if dst_ptr.is_null()
+            || !dst_addr.is_multiple_of(16384)
+            || self.direct_written_dst_ptrs.contains(&dst_addr)
+            || overlaps_direct
+        {
+            return Ok(None);
+        }
+        // Never write directly into a buffer that overlaps any input of this subgraph.
+        // Cache input address ranges once per Compute call to avoid O(layers * inputs) ORT FFI calls.
+        let Some(ranges) = self.ensure_ctx_input_addr_ranges() else {
+            return Ok(None);
+        };
+        if ranges.iter().any(|&(_, in_addr, in_bytes)| {
+            crate::shadow::ranges_overlap(dst_addr, byte_len, in_addr, in_bytes.max(1))
+        }) {
+            return Ok(None);
+        }
+        // Invalidate/materialize any overlapping shadow entries BEFORE exposing the destination
+        // buffer to the lazy primitive: an eager mid-graph consumer such as `NonZero` on output 0
+        // can trigger evaluation during translation, before `finish_boundary` runs. Doing this only
+        // at `finish_boundary` would allow a partial-overlap shadow materialization to clobber the
+        // already-evaluated direct write.
+        if let Some(shadow) = self.shadow {
+            shadow.invalidate_overlap(dst_addr, byte_len)?;
+        }
+        let retained = if let Some((array, _)) = self.plan.output_wraps.unmanaged_slots(
+            output.ctx_index,
+            dst_ptr as *const c_void,
+            shape,
+            expected_mlx_dt,
+            2,
+        ) {
+            array.retained()?
+        } else {
+            let arr = Array::from_data_managed(dst_ptr as *const c_void, shape, expected_mlx_dt);
+            if !std::ptr::eq(arr.data_bytes().cast(), dst_ptr as *const c_void) {
+                return Ok(None);
+            }
+            arr
+        };
+        let raw = self.retain_registered_input_wrap(
+            dst_ptr as *const c_void,
+            shape,
+            output.otype,
+            retained,
+        );
+        self.direct_written_outputs
+            .insert(output.name.clone(), (dst_addr, byte_len));
+        self.direct_written_dst_ptrs.insert(dst_addr);
+        Ok(Some(raw))
     }
 
     fn retain_initializers_for_shadow(&self) -> bool {
@@ -1680,6 +1962,26 @@ impl<'a> TranslationContext<'a> {
             self.float8_formats.remove(&o.name);
         }
         self.frozen_views.remove(&o.name);
+        self.host_i64.remove(&o.name);
+    }
+
+    /// Bind a node output name to a host-known int64 array and retain its host values so
+    /// downstream shape ops (`Gather`, `Range`, etc.) avoid synchronous mid-graph MLX evals.
+    pub fn bind_host_i64(&mut self, o: &OutRef, values: Vec<i64>, shape: &[i32]) {
+        let out = self.from_host_i64(&values, shape);
+        self.bind(o, out);
+        if !o.name.is_empty() {
+            self.host_i64.insert(o.name.clone(), values);
+        }
+    }
+
+    /// Return cached host-known int64 values for an intermediate produced by `bind_host_i64`.
+    pub fn host_i64(&self, r: &TensorRef) -> Option<&[i64]> {
+        if matches!(r.source, Src::Intermediate) {
+            self.host_i64.get(&r.name).map(Vec::as_slice)
+        } else {
+            None
+        }
     }
 
     fn boundary_array(
@@ -1950,6 +2252,9 @@ impl<'a> TranslationContext<'a> {
         Ok(updated)
     }
 
+    /// Return true when a `PagedAttention` KV cache input is exclusively consumed by this node
+    /// and its sole output aliases the host input buffer, so `write_back_input_patches` will
+    /// patch the host buffer directly and never read or copy out a full-cache `mlx_scatter_single`.
     pub fn can_skip_scattered_cache(
         &self,
         input: &TensorRef,
@@ -2024,7 +2329,7 @@ impl<'a> TranslationContext<'a> {
     /// ORT host buffer and the corresponding output aliases that exact buffer, making an in-place
     /// GPU scatter (`ort_mlx_int8_scatter_kv`) sound without a host writeback.
     pub fn can_gpu_scatter_kv_inplace(
-        &self,
+        &mut self,
         input: &TensorRef,
         array: mlxsys::mlx_array,
         rows: &[usize],
@@ -2111,39 +2416,25 @@ impl<'a> TranslationContext<'a> {
             return Ok(false);
         };
         // Ensure no other ctx input in this partition aliases or overlaps the cache host buffer.
-        for &other_ctx_idx in &stats.ctx_input_indices {
-            if other_ctx_idx == input.ctx_index {
-                continue;
-            }
-            let other_val = read_ctx_input_value(self.ort_api, self.kctx, other_ctx_idx)?;
-            if other_val.is_null() {
-                continue;
-            }
-            let mut is_tensor: std::ffi::c_int = 0;
-            ort_status(
-                api,
-                unsafe { (api.IsTensor.unwrap())(other_val, &mut is_tensor) },
-                "IsTensor for GPU KV scatter",
-            )?;
-            if is_tensor == 0 {
-                return Ok(false);
-            }
-            let (other_data, other_shape, other_dtype) = read_ort_tensor_raw(api, other_val)?;
-            if other_data.is_null() || other_shape.contains(&0) {
-                continue;
-            }
-            let Some(other_bytes) = checked_tensor_storage_bytes(&other_shape, other_dtype) else {
-                return Ok(false);
-            };
-            if crate::shadow::ranges_overlap(
-                data as usize,
-                input_bytes,
-                other_data as usize,
-                other_bytes,
-            ) {
-                return Ok(false);
-            }
+        let Some(ranges) = self.ensure_ctx_input_addr_ranges() else {
+            return Ok(false);
+        };
+        if ranges
+            .iter()
+            .any(|&(other_ctx_idx, other_addr, other_bytes)| {
+                other_ctx_idx != input.ctx_index
+                    && other_bytes > 0
+                    && crate::shadow::ranges_overlap(
+                        data as usize,
+                        input_bytes,
+                        other_addr,
+                        other_bytes,
+                    )
+            })
+        {
+            return Ok(false);
         }
+        let api = unsafe { &*self.ort_api };
         let mut value = std::ptr::null_mut();
         ort_status(
             api,
@@ -2400,7 +2691,7 @@ impl<'a> TranslationContext<'a> {
                         // pipelining is active so async batches and failed-sync quarantine never
                         // read caller memory after `Session::Run` returns.
                         None
-                    } else {
+                    } else if self.resources.has_input_backing_api() {
                         self.plan.input_wraps.registered(
                             r.ctx_index,
                             data,
@@ -2408,6 +2699,21 @@ impl<'a> TranslationContext<'a> {
                             mlx_dtype_from_onnx(dtype),
                             self.resources,
                         )?
+                    } else if self.plan.uses_synchronous_zero_copy_inputs()
+                        && checked_i32_tensor_storage_bytes(&ishape, dtype)
+                            .is_some_and(|b| b >= 16384)
+                        && !data.is_null()
+                        && (data as usize).is_multiple_of(16384)
+                    {
+                        self.plan.input_wraps.unmanaged_slots(
+                            r.ctx_index,
+                            data,
+                            &ishape,
+                            mlx_dtype_from_onnx(dtype),
+                            2,
+                        )
+                    } else {
+                        None
                     };
                     if self.resources.has_input_backing_api() {
                         crate::trace::tracer().record_input_wrap(
@@ -3460,6 +3766,9 @@ impl<'a> TranslationContext<'a> {
                 "MLX: data-dependent runtime shape cannot be read in a general trace".to_string(),
             );
         }
+        if let Some(values) = self.host_i64.get(&r.name) {
+            return Ok(values.clone());
+        }
         let a = self.resolve(r)?;
         if r.shape_const && self.host_shape_ops_enabled() && self.size_of(a) <= 64 {
             return self.with_shape_stream(|ctx| ctx.read_ints_array(a));
@@ -3574,11 +3883,15 @@ impl<'a> TranslationContext<'a> {
                 saved.insert(nm.clone(), a);
             }
         }
-        // Formal inputs shadow outer bindings and must not inherit frozen provenance.
+        // Formal inputs shadow outer bindings and must not inherit frozen or host-int64 provenance.
         let mut saved_frozen = HashMap::new();
+        let mut saved_host_i64 = HashMap::new();
         for name in &body_names {
             if let Some(key) = self.frozen_views.remove(name) {
                 saved_frozen.insert(name.clone(), key);
+            }
+            if let Some(values) = self.host_i64.remove(name) {
+                saved_host_i64.insert(name.clone(), values);
             }
         }
         // Bind formal inputs, then translate the body in topological order.
@@ -3612,8 +3925,10 @@ impl<'a> TranslationContext<'a> {
         for nm in &body_names {
             self.env.remove(nm);
             self.frozen_views.remove(nm);
+            self.host_i64.remove(nm);
         }
         self.frozen_views.extend(saved_frozen);
+        self.host_i64.extend(saved_host_i64);
         for (k, v) in saved {
             self.env.insert(k, v);
         }
@@ -3774,6 +4089,7 @@ impl<'a> TranslationContext<'a> {
     /// rows). `raw` is a borrowed handle owned by the trace arena.
     pub(crate) fn seed(&mut self, name: String, raw: mlxsys::mlx_array) {
         self.frozen_views.remove(&name);
+        self.host_i64.remove(&name);
         self.env.insert(name, raw);
     }
 
@@ -3802,11 +4118,15 @@ impl<'a> TranslationContext<'a> {
             let a = self
                 .env_get(&o.name)
                 .ok_or_else(|| format!("MLX: compiled trace missing output {}", o.name))?;
-            let casted = self.boundary_array(o, a)?;
-            let casted = if contiguous {
-                self.contiguous(casted)?
+            let casted = if self.direct_written_outputs.contains_key(&o.name) {
+                a
             } else {
-                casted
+                let casted = self.boundary_array(o, a)?;
+                if contiguous {
+                    self.contiguous(casted)?
+                } else {
+                    casted
+                }
             };
             res.append(casted);
         }
@@ -3995,12 +4315,16 @@ impl<'a> TranslationContext<'a> {
                     && !self.patched_alias_outputs.contains(&o.name)
                     && let Some(&a) = self.env.get(&o.name)
                 {
-                    let casted = self.boundary_array(o, a)?;
-                    // Materialise to row-major contiguous HERE (once, at the boundary) so the
-                    // flat copy_out memcpy is valid. Intermediate view ops (transpose/slice/
-                    // expand/split) therefore stay zero-copy strided views that MLX folds into
-                    // consuming kernels; only actual subgraph outputs pay a contiguous copy.
-                    let casted = self.contiguous(casted)?;
+                    let casted = if self.direct_written_outputs.contains_key(&o.name) {
+                        a
+                    } else {
+                        let casted = self.boundary_array(o, a)?;
+                        // Materialise to row-major contiguous HERE (once, at the boundary) so the
+                        // flat copy_out memcpy is valid. Intermediate view ops (transpose/slice/
+                        // expand/split) therefore stay zero-copy strided views that MLX folds into
+                        // consuming kernels; only actual subgraph outputs pay a contiguous copy.
+                        self.contiguous(casted)?
+                    };
                     outs.append(casted);
                     ext.push(o.clone());
                 }
@@ -4028,6 +4352,7 @@ impl<'a> TranslationContext<'a> {
         let mut device_outputs = !ext.is_empty()
             && writebacks.is_empty()
             && scatter_outs.size() == 0
+            && self.direct_written_outputs.is_empty()
             && !self.borrowed_runtime_inputs;
         if device_outputs {
             for (index, output) in ext.iter().enumerate() {
@@ -4089,6 +4414,7 @@ impl<'a> TranslationContext<'a> {
             && capture.is_none()
             && writebacks.is_empty()
             && self.patched_alias_outputs.is_empty()
+            && self.direct_written_outputs.is_empty()
             && scatter_outs.size() == 0
             && !ext.is_empty()
             && !has_kv_prefix_delta
@@ -4123,6 +4449,16 @@ impl<'a> TranslationContext<'a> {
         }
         for i in 0..scatter_outs.size() {
             eval_outs.append(scatter_outs.get(i).as_raw());
+        }
+        // Invalidate/materialize any overlapping shadow entries BEFORE launching GPU kernels that
+        // write directly into ORT output buffers; doing so after `mlx::eval` would allow a
+        // partial-overlap materialization or pending async batch to overwrite fresh GPU bytes.
+        if let Some(shadow) = self.shadow {
+            for &(dst_ptr, dst_bytes) in self.direct_written_outputs.values() {
+                if dst_ptr != 0 && dst_bytes > 0 {
+                    shadow.invalidate_overlap(dst_ptr, dst_bytes)?;
+                }
+            }
         }
         // The single synchronous `mlx_eval` boundary: with tracing on this is wrapped
         // in the `mlx.eval` (cat "gpu") span, whose CPU wall time is the GPU-inclusive
@@ -4164,7 +4500,7 @@ impl<'a> TranslationContext<'a> {
         );
         if let Some(shadow) = self.shadow
             && shadow.is_run_active()
-            && self.plan.has_paged_attention
+            && self.plan.uses_synchronous_zero_copy_inputs()
             && !self.plan.requires_cpu_stream
             && !self.plan.narrow_shared_kv
             && capture.is_none()
@@ -4178,31 +4514,64 @@ impl<'a> TranslationContext<'a> {
             // input wrappers before emitting outputs to `ShadowPipeline`.
             self.unowned_input_arena.clear();
             self.input_arena.clear();
-            let ext_outputs: Vec<OutRef> = ext.iter().map(|o| (*o).clone()).collect();
-            let deltas: Vec<Option<DeltaWrite>> = ext
-                .iter()
-                .map(|o| self.kv_deltas.get(&o.name).copied())
-                .collect();
-            let consumed = std::mem::take(&mut self.consumed_shadow_tokens);
-            shadow.emit_outputs(
-                self.ort_api,
-                self.kctx,
-                self.plan,
-                self.stream,
-                &ext_outputs,
-                &outs,
-                &deltas,
-                Vec::new(),
-                Vec::new(),
-                consumed,
-                &self.consumed_shadow_ctx_indices,
-            )?;
+            let mut filtered_ext: Vec<OutRef> = Vec::with_capacity(ext.len());
+            let mut filtered_outs = VectorArray::new();
+            let mut filtered_deltas: Vec<Option<DeltaWrite>> = Vec::with_capacity(ext.len());
+            for (index, o) in ext.iter().enumerate() {
+                if self.direct_written_outputs.contains_key(&o.name) {
+                    continue;
+                }
+                filtered_ext.push(o.clone());
+                filtered_outs.append(outs.get(index).as_raw());
+                filtered_deltas.push(self.kv_deltas.get(&o.name).copied());
+            }
+            let mut consumed = std::mem::take(&mut self.consumed_shadow_tokens);
+            if !filtered_ext.is_empty() {
+                shadow.emit_outputs(
+                    self.ort_api,
+                    self.kctx,
+                    self.plan,
+                    self.stream,
+                    &filtered_ext,
+                    &filtered_outs,
+                    &filtered_deltas,
+                    Vec::new(),
+                    Vec::new(),
+                    consumed,
+                    &self.consumed_shadow_ctx_indices,
+                )?;
+            } else {
+                shadow.release_all_consumed_inputs(
+                    self.ort_api,
+                    self.kctx,
+                    self.plan,
+                    &self.consumed_shadow_ctx_indices,
+                    &mut consumed,
+                );
+            }
             return Ok(());
         }
+        let mut copy_batch = PendingCopyBatch::new();
         for (index, o) in ext.iter().enumerate() {
+            if self.direct_written_outputs.contains_key(&o.name) {
+                continue;
+            }
             let a = outs.get(index);
-            self.copy_out(o, a.as_raw())?;
+            let delta = self.kv_deltas.get(&o.name).copied();
+            let retain_src =
+                self.must_own_unregistered_inputs() && self.unowned_input_arena.is_empty();
+            copy_batch.push_or_copy(
+                self.ort_api,
+                self.kctx,
+                o,
+                a.as_raw(),
+                delta,
+                self.stream,
+                self.shadow,
+                retain_src,
+            )?;
         }
+        copy_batch.finish();
         for (dst, index, copies) in writebacks {
             let raw_arr = outs.get(index);
             let contig = crate::shadow::ensure_row_contiguous_array(
@@ -4244,23 +4613,6 @@ impl<'a> TranslationContext<'a> {
         }
         Ok(())
     }
-
-    /// Create the ORT output tensor with the MLX result shape and memcpy on unified memory. For a
-    /// shared-buffer KV `present` output only the newly written rows are copied (delta write).
-    fn copy_out(&self, o: &OutRef, a: mlxsys::mlx_array) -> Result<(), MlxError> {
-        let delta = self.kv_deltas.get(&o.name).copied();
-        let retain_src = self.must_own_unregistered_inputs() && self.unowned_input_arena.is_empty();
-        copy_out_raw_delta(
-            self.ort_api,
-            self.kctx,
-            o,
-            a,
-            delta,
-            self.stream,
-            self.shadow,
-            retain_src,
-        )
-    }
 }
 
 fn checked_tensor_storage_bytes(
@@ -4273,7 +4625,7 @@ fn checked_tensor_storage_bytes(
     onnx_runtime_ir::DataType::from_onnx(dtype as i32)?.checked_storage_bytes(count)
 }
 
-fn checked_i32_tensor_storage_bytes(shape: &[i32], dtype: u32) -> Option<usize> {
+pub(crate) fn checked_i32_tensor_storage_bytes(shape: &[i32], dtype: u32) -> Option<usize> {
     let count = shape.iter().try_fold(1usize, |acc, &d| {
         usize::try_from(d).ok().and_then(|dim| acc.checked_mul(dim))
     })?;
@@ -4494,66 +4846,112 @@ pub(crate) fn prepare_ort_output_buffer(
     }
 }
 
-/// Create the ORT output tensor with the MLX result shape and memcpy on unified memory; when
-/// `delta` is `Some` only the `count` rows at `offset` along `axis` are memcpy'd back (shared-buffer
-/// `axis` are memcpy'd back (shared-buffer KV `present`: the rest of the buffer already holds the
-/// correct `past` rows because `present` aliases `past` in ORT memory). The ORT output tensor is
-/// still created at the MLX array's FULL shape so ORT sees the whole `[B,kv,cap,hd]` present.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn copy_out_raw_delta(
-    ort_api: *const ort::OrtApi,
-    kctx: *mut ort::OrtKernelContext,
-    o: &OutRef,
-    a: mlxsys::mlx_array,
-    delta: Option<DeltaWrite>,
-    stream: mlxsys::mlx_stream,
-    shadow: Option<&crate::shadow::ShadowPipeline>,
-    retain_src: bool,
-) -> Result<(), MlxError> {
-    let raw_arr = std::mem::ManuallyDrop::new(Array::from_raw(a)); // borrow, do not free
-    let shape = raw_arr.shape();
-    let count: usize = shape.iter().map(|&d| d as usize).product();
-    let itemsize = raw_arr.itemsize();
-    // A valid-prefix KV result is shorter than its fixed-capacity ORT output along `axis`.
-    let prefix = delta.filter(|d| d.axis < shape.len() && d.full_len > shape[d.axis]);
-    if let Some(d) = prefix {
+#[derive(Clone, Copy)]
+struct CopyJob {
+    src: usize,
+    dst: usize,
+    len: usize,
+}
+
+fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    a_len > 0
+        && b_len > 0
+        && a_start < b_start.saturating_add(b_len)
+        && b_start < a_start.saturating_add(a_len)
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
+    fn dispatch_apply_f(
+        iterations: usize,
+        queue: *mut c_void,
+        context: *mut c_void,
+        work: unsafe extern "C" fn(*mut c_void, usize),
+    );
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn copy_job_worker(ctx: *mut c_void, idx: usize) {
+    let job = unsafe { *(ctx as *const CopyJob).add(idx) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(job.src as *const u8, job.dst as *mut u8, job.len);
+    }
+}
+
+/// Parallelizes disjoint contiguous output copies on unified memory when total volume is large
+/// enough to saturate multiple performance cores (e.g. 48x FP32 SSM states = ~151 MiB per step).
+pub(crate) struct PendingCopyBatch {
+    jobs: Vec<CopyJob>,
+    kept_contigs: Vec<Array>,
+    total_bytes: usize,
+}
+
+impl PendingCopyBatch {
+    pub(crate) fn new() -> Self {
+        Self {
+            jobs: Vec::new(),
+            kept_contigs: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_or_copy(
+        &mut self,
+        ort_api: *const ort::OrtApi,
+        kctx: *mut ort::OrtKernelContext,
+        o: &OutRef,
+        a: mlxsys::mlx_array,
+        delta: Option<DeltaWrite>,
+        stream: mlxsys::mlx_stream,
+        shadow: Option<&crate::shadow::ShadowPipeline>,
+        retain_src: bool,
+    ) -> Result<(), MlxError> {
+        let raw_arr = std::mem::ManuallyDrop::new(Array::from_raw(a));
+        let shape = raw_arr.shape();
+        let count: usize = shape.iter().map(|&d| d as usize).product();
+        let itemsize = raw_arr.itemsize();
+        let prefix = delta.filter(|d| d.axis < shape.len() && d.full_len > shape[d.axis]);
+        if let Some(d) = prefix {
+            self.finish();
+            let contig = crate::shadow::ensure_row_contiguous_array(
+                &raw_arr,
+                Some(stream),
+                shadow,
+                retain_src,
+            )?;
+            let arr: &Array = contig.as_ref().unwrap_or(&raw_arr);
+            return copy_out_kv_prefix(ort_api, kctx, o, arr, &shape, d, shadow);
+        }
+        if publish_device_output(ort_api, kctx, o, &raw_arr)? {
+            return Ok(());
+        }
         let contig =
             crate::shadow::ensure_row_contiguous_array(&raw_arr, Some(stream), shadow, retain_src)?;
         let arr: &Array = contig.as_ref().unwrap_or(&raw_arr);
-        return copy_out_kv_prefix(ort_api, kctx, o, arr, &shape, d, shadow);
-    }
-    if publish_device_output(ort_api, kctx, o, &raw_arr)? {
-        return Ok(());
-    }
-    let contig =
-        crate::shadow::ensure_row_contiguous_array(&raw_arr, Some(stream), shadow, retain_src)?;
-    let arr: &Array = contig.as_ref().unwrap_or(&raw_arr);
-    unsafe {
-        let api = &*ort_api;
-        let mut out: *mut ort::OrtValue = std::ptr::null_mut();
-        let st = (api.KernelContext_GetOutput.unwrap())(
-            kctx,
-            o.ctx_index,
-            shape.as_ptr(),
-            shape.len(),
-            &mut out,
-        );
-        if !st.is_null() || out.is_null() {
-            return Err(format!(
-                "MLX: KernelContext_GetOutput({}) failed",
-                o.ctx_index
-            ));
-        }
-        let mut dst: *mut c_void = std::ptr::null_mut();
-        (api.GetTensorMutableData.unwrap())(out, &mut dst);
-        let src = arr.data_bytes();
-        if src.is_null() || dst.is_null() {
-            return Ok(());
-        }
-        if let Some(shadow) = shadow
-            && count > 0
-            && itemsize > 0
-        {
+        unsafe {
+            let api = &*ort_api;
+            let mut out: *mut ort::OrtValue = std::ptr::null_mut();
+            let st = (api.KernelContext_GetOutput.unwrap())(
+                kctx,
+                o.ctx_index,
+                shape.as_ptr(),
+                shape.len(),
+                &mut out,
+            );
+            if !st.is_null() || out.is_null() {
+                return Err(format!(
+                    "MLX: KernelContext_GetOutput({}) failed",
+                    o.ctx_index
+                ));
+            }
+            let mut dst: *mut c_void = std::ptr::null_mut();
+            (api.GetTensorMutableData.unwrap())(out, &mut dst);
+            let src = arr.data_bytes();
+            if src.is_null() || dst.is_null() {
+                return Ok(());
+            }
             let total_bytes = count.saturating_mul(itemsize);
             let is_in_place_delta = delta.is_some_and(|d| {
                 d.count > 0
@@ -4561,39 +4959,27 @@ pub(crate) fn copy_out_raw_delta(
                     && d.alias_ptr != 0
                     && d.alias_ptr == dst as usize
             });
-            if is_in_place_delta {
-                shadow.materialize_if_present(dst as usize, total_bytes)?;
-            } else {
-                shadow.invalidate_overlap(dst as usize, total_bytes)?;
-            }
-        }
-        // Memory + timing view: record whether this copy-out took the delta (new-rows-only) or full
-        // path, the bytes moved, and the wall time. Gated so a traced-off run pays one atomic load.
-        let tr = crate::trace::tracer();
-        let t0 = if tr.active() {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
-        let mut was_delta = false;
-        let mut moved_bytes: u64 = (count * itemsize) as u64;
-        match delta {
-            // A read-only cache can retain the managed input storage through to its aliased output.
-            // copy_nonoverlapping forbids even identical pointers.
-            _ if src == dst as *const u8 => {
-                moved_bytes = 0;
-            }
-            // Partial copy: only the newly written rows along `axis`, and ONLY when `present` really
-            // aliases `past` in ORT memory (dst pointer matches the recorded `past` address). `past`
-            // supplies every other row, so they are already correct. For a row-major [outer.., axis,
-            // inner..] layout each of the `outer` slabs contributes one contiguous run of
-            // `count*inner` elements at `(outer_idx*axis_len + offset)*inner`.
-            Some(d)
-                if d.count > 0
-                    && d.axis < shape.len()
-                    && d.alias_ptr != 0
-                    && d.alias_ptr == dst as usize =>
+            if let Some(shadow) = shadow
+                && total_bytes > 0
             {
+                if is_in_place_delta {
+                    shadow.materialize_if_present(dst as usize, total_bytes)?;
+                } else {
+                    shadow.invalidate_overlap(dst as usize, total_bytes)?;
+                }
+            }
+            if src == dst as *const u8 {
+                let tr = crate::trace::tracer();
+                if tr.active() {
+                    tr.record_copyout(false, 0, std::time::Duration::ZERO);
+                }
+                return Ok(());
+            }
+            if is_in_place_delta {
+                self.finish();
+                let d = delta.unwrap();
+                let tr = crate::trace::tracer();
+                let t0 = tr.active().then(std::time::Instant::now);
                 let axis_len = shape[d.axis].max(0) as usize;
                 let offset = d.offset.max(0) as usize;
                 let n_rows = (d.count as usize).min(axis_len.saturating_sub(offset));
@@ -4610,9 +4996,9 @@ pub(crate) fn copy_out_raw_delta(
                     .map(|&x| x as usize)
                     .product::<usize>()
                     .max(1);
-                let run = n_rows * inner * itemsize; // bytes per outer slab
-                let stride = axis_len * inner * itemsize; // bytes between slabs
-                let start = offset * inner * itemsize; // byte offset of first row within a slab
+                let run = n_rows * inner * itemsize;
+                let stride = axis_len * inner * itemsize;
+                let start = offset * inner * itemsize;
                 for o_idx in 0..outer {
                     let byte_off = o_idx * stride + start;
                     std::ptr::copy_nonoverlapping(
@@ -4621,21 +5007,113 @@ pub(crate) fn copy_out_raw_delta(
                         run,
                     );
                 }
-                was_delta = true;
-                moved_bytes = (outer * run) as u64;
+                if let Some(t0) = t0 {
+                    tr.record_copyout(true, (outer * run) as u64, t0.elapsed());
+                }
+                return Ok(());
             }
-            // No delta, or `present` did NOT alias `past`: full contiguous copy (growing path is
-            // bit-for-bit unchanged). IOBinding can place read-only cache outputs in overlapping
-            // input storage, so the full-copy fallback must permit overlap.
-            _ => {
-                std::ptr::copy(src, dst as *mut u8, count * itemsize);
+            if total_bytes == 0 {
+                return Ok(());
+            }
+            let src_addr = src as usize;
+            let dst_addr = dst as usize;
+            let disjoint = !ranges_overlap(src_addr, total_bytes, dst_addr, total_bytes)
+                && self.jobs.iter().all(|prev| {
+                    !ranges_overlap(dst_addr, total_bytes, prev.dst, prev.len)
+                        && !ranges_overlap(dst_addr, total_bytes, prev.src, prev.len)
+                        && !ranges_overlap(src_addr, total_bytes, prev.dst, prev.len)
+                });
+            if disjoint {
+                if let Some(c) = contig {
+                    self.kept_contigs.push(c);
+                }
+                self.jobs.push(CopyJob {
+                    src: src_addr,
+                    dst: dst_addr,
+                    len: total_bytes,
+                });
+                self.total_bytes = self.total_bytes.saturating_add(total_bytes);
+            } else {
+                self.finish();
+                let tr = crate::trace::tracer();
+                let t0 = tr.active().then(std::time::Instant::now);
+                std::ptr::copy(src, dst as *mut u8, total_bytes);
+                if let Some(t0) = t0 {
+                    tr.record_copyout(false, total_bytes as u64, t0.elapsed());
+                }
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self) {
+        if self.jobs.is_empty() {
+            self.kept_contigs.clear();
+            self.total_bytes = 0;
+            return;
+        }
+        let tr = crate::trace::tracer();
+        let t0 = tr.active().then(std::time::Instant::now);
+        execute_copy_jobs(&self.jobs, self.total_bytes);
         if let Some(t0) = t0 {
-            tr.record_copyout(was_delta, moved_bytes, t0.elapsed());
+            tr.record_copyout(false, self.total_bytes as u64, t0.elapsed());
+        }
+        self.jobs.clear();
+        self.kept_contigs.clear();
+        self.total_bytes = 0;
+    }
+}
+
+impl Drop for PendingCopyBatch {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn execute_copy_jobs(jobs: &[CopyJob], total_bytes: usize) {
+    const PARALLEL_THRESHOLD: usize = 2 * 1024 * 1024;
+    const CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+    #[cfg(target_os = "macos")]
+    if total_bytes >= PARALLEL_THRESHOLD {
+        let mut chunks: Vec<CopyJob> = Vec::with_capacity(jobs.len());
+        for &job in jobs {
+            if job.len <= CHUNK_BYTES {
+                chunks.push(job);
+            } else {
+                let mut off = 0usize;
+                while off < job.len {
+                    let take = CHUNK_BYTES.min(job.len - off);
+                    chunks.push(CopyJob {
+                        src: job.src + off,
+                        dst: job.dst + off,
+                        len: take,
+                    });
+                    off += take;
+                }
+            }
+        }
+        if chunks.len() >= 2 {
+            // QOS_CLASS_USER_INTERACTIVE (0x21) targets performance cores for low-latency copy-out.
+            unsafe {
+                let queue = dispatch_get_global_queue(0x21, 0);
+                dispatch_apply_f(
+                    chunks.len(),
+                    queue,
+                    chunks.as_ptr() as *mut c_void,
+                    copy_job_worker,
+                );
+            }
+            return;
         }
     }
-    Ok(())
+
+    let _ = (PARALLEL_THRESHOLD, CHUNK_BYTES, total_bytes);
+    for &job in jobs {
+        unsafe {
+            std::ptr::copy_nonoverlapping(job.src as *const u8, job.dst as *mut u8, job.len);
+        }
+    }
 }
 
 /// Copy out a shared-buffer K/V `present` whose MLX result holds only the valid prefix
@@ -4785,7 +5263,7 @@ fn input_writeback_ranges(
     Ok(ranges)
 }
 
-fn outputs_disjoint_from_unowned(
+pub(crate) fn outputs_disjoint_from_unowned(
     outs: &VectorArray,
     ext_len: usize,
     unowned_borrowed_ranges: &[(usize, usize)],
@@ -5963,7 +6441,7 @@ mod frozen_view_tests {
         };
         let mut plan = Plan::new(vec![make_attn_node()]);
         {
-            let ctx = TranslationContext::new(
+            let mut ctx = TranslationContext::new(
                 &mut plan,
                 &api,
                 (&mut mock_kctx as *mut ScatterMockKctx).cast(),
@@ -5984,7 +6462,7 @@ mod frozen_view_tests {
         mock_kctx.inputs[1].data = unsafe { k_buf.as_mut_ptr().add(16384) }.cast();
         mock_kctx.inputs[1].shape = vec![1, 128, 4, 256];
         {
-            let ctx = TranslationContext::new(
+            let mut ctx = TranslationContext::new(
                 &mut plan,
                 &api,
                 (&mut mock_kctx as *mut ScatterMockKctx).cast(),
@@ -6002,7 +6480,7 @@ mod frozen_view_tests {
         mock_kctx.inputs[1].shape = shape.clone();
         mock_kctx.outputs[0].data = distinct_out_buf.as_mut_ptr().cast();
         {
-            let ctx = TranslationContext::new(
+            let mut ctx = TranslationContext::new(
                 &mut plan,
                 &api,
                 (&mut mock_kctx as *mut ScatterMockKctx).cast(),
@@ -6032,7 +6510,7 @@ mod frozen_view_tests {
         }];
         let mut multi_reader_plan = Plan::new(vec![make_attn_node(), extra_reader]);
         {
-            let ctx = TranslationContext::new(
+            let mut ctx = TranslationContext::new(
                 &mut multi_reader_plan,
                 &api,
                 (&mut mock_kctx as *mut ScatterMockKctx).cast(),
@@ -6067,7 +6545,7 @@ mod frozen_view_tests {
         }];
         let mut output_consumer_plan = Plan::new(vec![make_attn_node(), output_consumer]);
         {
-            let ctx = TranslationContext::new(
+            let mut ctx = TranslationContext::new(
                 &mut output_consumer_plan,
                 &api,
                 (&mut mock_kctx as *mut ScatterMockKctx).cast(),
@@ -6251,5 +6729,1164 @@ mod frozen_view_tests {
 
         drop(ctx);
         plan.nodes = nodes;
+    }
+
+    #[test]
+    fn pending_copy_batch_handles_large_parallel_and_overlapping_copies() {
+        assert!(!ranges_overlap(100, 10, 110, 10));
+        assert!(!ranges_overlap(100, 0, 100, 10));
+        assert!(ranges_overlap(100, 11, 110, 10));
+        assert!(ranges_overlap(105, 5, 100, 10));
+
+        // Large non-overlapping buffers (> 2 MiB chunk size) trigger multi-chunk GCD dispatch.
+        let len = 5 * 1024 * 1024 + 137;
+        let src: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let mut dst = vec![0u8; len];
+        let mut dst2 = vec![0u8; len];
+        let jobs = [
+            CopyJob {
+                src: src.as_ptr() as usize,
+                dst: dst.as_mut_ptr() as usize,
+                len,
+            },
+            CopyJob {
+                src: src.as_ptr() as usize,
+                dst: dst2.as_mut_ptr() as usize,
+                len,
+            },
+        ];
+        execute_copy_jobs(&jobs, len * 2);
+        assert_eq!(dst, src);
+        assert_eq!(dst2, src);
+    }
+
+    struct TestOrtTensor {
+        data: *mut c_void,
+        shape: Vec<i64>,
+        dtype: ort::ONNXTensorElementDataType,
+        byte_len: usize,
+    }
+
+    struct TestOrtKctx {
+        inputs: Vec<TestOrtTensor>,
+        outputs: Vec<TestOrtTensor>,
+    }
+
+    fn make_test_ort_api() -> ort::OrtApi {
+        unsafe extern "C" fn get_input(
+            ctx: *const ort::OrtKernelContext,
+            index: usize,
+            out: *mut *const ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let k = &*(ctx as *const TestOrtKctx);
+                *out = (&k.inputs[index] as *const TestOrtTensor).cast();
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_output(
+            ctx: *mut ort::OrtKernelContext,
+            index: usize,
+            dim_values: *const i64,
+            dim_count: usize,
+            out: *mut *mut ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let k = &mut *(ctx as *mut TestOrtKctx);
+                let tensor = &mut k.outputs[index];
+                tensor.shape = if dim_count == 0 || dim_values.is_null() {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(dim_values, dim_count).to_vec()
+                };
+                *out = (tensor as *mut TestOrtTensor).cast();
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn is_tensor(
+            _value: *const ort::OrtValue,
+            out: *mut std::ffi::c_int,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *out = 1;
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_type_and_shape(
+            value: *const ort::OrtValue,
+            out: *mut *mut ort::OrtTensorTypeAndShapeInfo,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *out = value as *mut ort::OrtTensorTypeAndShapeInfo;
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_dims_count(
+            info: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let t = &*(info as *const TestOrtTensor);
+                *out = t.shape.len();
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_dims(
+            info: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut i64,
+            len: usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let t = &*(info as *const TestOrtTensor);
+                for (i, &d) in t.shape.iter().take(len).enumerate() {
+                    *out.add(i) = d;
+                }
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_elem_type(
+            info: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut ort::ONNXTensorElementDataType,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let t = &*(info as *const TestOrtTensor);
+                *out = t.dtype;
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn release_type_and_shape(_: *mut ort::OrtTensorTypeAndShapeInfo) {}
+        unsafe extern "C" fn get_tensor_data(
+            value: *const ort::OrtValue,
+            out: *mut *const c_void,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let t = &*(value as *const TestOrtTensor);
+                *out = t.data as *const c_void;
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_tensor_mutable_data(
+            value: *mut ort::OrtValue,
+            out: *mut *mut c_void,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let t = &*(value as *const TestOrtTensor);
+                *out = t.data;
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_tensor_size_in_bytes(
+            value: *const ort::OrtValue,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let t = &*(value as *const TestOrtTensor);
+                *out = t.byte_len;
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn get_tensor_memory_info(
+            _value: *const ort::OrtValue,
+            out: *mut *const ort::OrtMemoryInfo,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *out = std::ptr::dangling();
+            }
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn memory_info_get_device_type(
+            _info: *const ort::OrtMemoryInfo,
+            out: *mut ort::OrtMemoryInfoDeviceType,
+        ) {
+            unsafe {
+                *out = ort::OrtMemoryInfoDeviceType_OrtMemoryInfoDeviceType_CPU;
+            }
+        }
+
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.KernelContext_GetInput = Some(get_input);
+        api.KernelContext_GetOutput = Some(get_output);
+        api.IsTensor = Some(is_tensor);
+        api.GetTensorTypeAndShape = Some(get_type_and_shape);
+        api.GetDimensionsCount = Some(get_dims_count);
+        api.GetDimensions = Some(get_dims);
+        api.GetTensorElementType = Some(get_elem_type);
+        api.ReleaseTensorTypeAndShapeInfo = Some(release_type_and_shape);
+        api.GetTensorData = Some(get_tensor_data);
+        api.GetTensorMutableData = Some(get_tensor_mutable_data);
+        api.GetTensorSizeInBytes = Some(get_tensor_size_in_bytes);
+        api.GetTensorMemoryInfo = Some(get_tensor_memory_info);
+        api.MemoryInfoGetDeviceType = Some(memory_info_get_device_type);
+        api
+    }
+
+    fn make_varlen_causal_conv_node(extra_state_consumer: bool) -> Vec<NodeDesc> {
+        let mut conv = NodeDesc::new(
+            "VarlenCausalConvWithState".into(),
+            "com.microsoft".into(),
+            1,
+            CompileShapeSafety::ShapeKeyedOnly {
+                reason: "test causal conv",
+            },
+        );
+        conv.inputs = vec![
+            TensorRef {
+                name: "x".into(),
+                source: Src::CtxInput,
+                ctx_index: 0,
+                constant: false,
+                shape_const: false,
+                init: None,
+            },
+            TensorRef {
+                name: "w".into(),
+                source: Src::CtxInput,
+                ctx_index: 1,
+                constant: false,
+                shape_const: false,
+                init: None,
+            },
+            TensorRef {
+                name: "offsets".into(),
+                source: Src::CtxInput,
+                ctx_index: 2,
+                constant: false,
+                shape_const: false,
+                init: None,
+            },
+            TensorRef::absent(),
+            TensorRef {
+                name: "state".into(),
+                source: Src::CtxInput,
+                ctx_index: 3,
+                constant: false,
+                shape_const: false,
+                init: None,
+            },
+        ];
+        conv.outputs = vec![
+            OutRef {
+                name: "y".into(),
+                external: true,
+                ctx_index: 0,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            },
+            OutRef {
+                name: "final_state".into(),
+                external: true,
+                ctx_index: 1,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            },
+        ];
+        let mut nodes = vec![conv];
+        if extra_state_consumer {
+            let mut id = NodeDesc::new(
+                "Identity".into(),
+                String::new(),
+                14,
+                CompileShapeSafety::Shapeless,
+            );
+            id.inputs = vec![TensorRef {
+                name: "final_state".into(),
+                source: Src::Intermediate,
+                ctx_index: 0,
+                constant: false,
+                shape_const: false,
+                init: None,
+            }];
+            id.outputs = vec![OutRef {
+                name: "final_state_copy".into(),
+                external: true,
+                ctx_index: 2,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            }];
+            nodes.push(id);
+        }
+        nodes
+    }
+
+    #[test]
+    fn direct_write_invalidates_partially_overlapping_shadow_before_eval_on_gpu() {
+        const FP16_ONE: u16 = 0x3C00; // 1.0f16
+        const FP16_TWO: u16 = 0x4000; // 2.0f16
+        const FP16_SEVEN: u16 = 0x4700; // 7.0f16 (stale shadow sentinel)
+        const CHANNELS: usize = 4096;
+        const STATE_ELEMS: usize = CHANNELS * 2; // 8,192 fp16 = 16,384 bytes (1 page)
+        const SHADOW_ELEMS: usize = STATE_ELEMS * 2; // 16,384 fp16 = 32,768 bytes (2 pages)
+
+        let api = make_test_ort_api();
+        let stream = Stream::new_default_gpu();
+        let mut x_buf = vec![FP16_TWO; CHANNELS];
+        let mut w_buf = vec![FP16_ONE; CHANNELS * 3];
+        let mut offsets_buf = [0i32, 1i32];
+        let mut state_buf = vec![FP16_ONE; STATE_ELEMS];
+        let mut y_buf = vec![0u16; CHANNELS];
+
+        let layout = std::alloc::Layout::from_size_align(SHADOW_ELEMS * 2, 16384).unwrap();
+        let aligned_ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!aligned_ptr.is_null());
+        struct AlignedGuard(*mut u8, std::alloc::Layout);
+        impl Drop for AlignedGuard {
+            fn drop(&mut self) {
+                unsafe { std::alloc::dealloc(self.0, self.1) };
+            }
+        }
+        let _guard = AlignedGuard(aligned_ptr, layout);
+
+        for use_compiled in [false, true] {
+            unsafe {
+                std::ptr::write_bytes(aligned_ptr, 0, SHADOW_ELEMS * 2);
+            }
+            let shadow = crate::shadow::ShadowPipeline::new();
+            shadow.record_root_graph(crate::shadow::RootGraphProposal {
+                all_claimed: true,
+                cluster_count: 2,
+                total_nodes: 2,
+                has_subgraphs: false,
+                root_outputs: HashSet::from(["y".into(), "final_state".into()]),
+                consumer_cluster_counts: HashMap::from([("x".into(), 1)]),
+            });
+            let c0_in = HashMap::new();
+            let c0_out = HashMap::from([("x".into(), 0)]);
+            let c1_in = HashMap::from([
+                ("x".into(), 0),
+                ("w".into(), 1),
+                ("offsets".into(), 2),
+                ("state".into(), 3),
+            ]);
+            let c1_out = HashMap::from([("y".into(), 0), ("final_state".into(), 1)]);
+            let _ = shadow.confirm_compiled(
+                &[
+                    crate::shadow::CompiledClusterBoundary {
+                        ctx_input_names: &c0_in,
+                        ctx_output_names: &c0_out,
+                        raw_node_count: 1,
+                    },
+                    crate::shadow::CompiledClusterBoundary {
+                        ctx_input_names: &c1_in,
+                        ctx_output_names: &c1_out,
+                        raw_node_count: 1,
+                    },
+                ],
+                false,
+            );
+            shadow.start_shadow_run_for_test().unwrap();
+            assert!(
+                shadow.is_run_active(),
+                "test shadow pipeline must be active"
+            );
+
+            // Install a 32 KiB shadow entry covering [aligned_ptr, aligned_ptr + 32768) with stale
+            // 7.0f16 values. Our direct-written `final_state` covers only the first 16 KiB
+            // [aligned_ptr, aligned_ptr + 16384), creating a partial overlap. If `invalidate_overlap`
+            // ran AFTER `mlx::eval`, materializing the partial shadow would clobber the freshly
+            // direct-written first 16 KiB with 7.0f16.
+            let stale_vals = vec![FP16_SEVEN; SHADOW_ELEMS];
+            let stale_arr = Array::from_data(
+                stale_vals.as_ptr().cast(),
+                &[SHADOW_ELEMS as i32],
+                mlxsys::mlx_dtype__MLX_FLOAT16,
+            );
+            shadow
+                .put_shadow(
+                    aligned_ptr as usize,
+                    SHADOW_ELEMS * 2,
+                    stale_arr,
+                    vec![SHADOW_ELEMS as i32],
+                    mlxsys::mlx_dtype__MLX_FLOAT16,
+                    1,
+                )
+                .unwrap();
+
+            let mut kctx = TestOrtKctx {
+                inputs: vec![
+                    TestOrtTensor {
+                        data: x_buf.as_mut_ptr().cast(),
+                        shape: vec![1, CHANNELS as i64],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: x_buf.len() * 2,
+                    },
+                    TestOrtTensor {
+                        data: w_buf.as_mut_ptr().cast(),
+                        shape: vec![CHANNELS as i64, 1, 3],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: w_buf.len() * 2,
+                    },
+                    TestOrtTensor {
+                        data: offsets_buf.as_mut_ptr().cast(),
+                        shape: vec![2],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                        byte_len: offsets_buf.len() * 4,
+                    },
+                    TestOrtTensor {
+                        data: state_buf.as_mut_ptr().cast(),
+                        shape: vec![1, CHANNELS as i64, 2],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: state_buf.len() * 2,
+                    },
+                ],
+                outputs: vec![
+                    TestOrtTensor {
+                        data: y_buf.as_mut_ptr().cast(),
+                        shape: Vec::new(),
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: y_buf.len() * 2,
+                    },
+                    TestOrtTensor {
+                        data: aligned_ptr.cast(),
+                        shape: Vec::new(),
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: STATE_ELEMS * 2,
+                    },
+                ],
+            };
+
+            let mut plan = Plan::new(make_varlen_causal_conv_node(false));
+            plan.graph_output_ctx_indices = HashSet::from([0, 1]);
+            if use_compiled {
+                plan.general.enabled = crate::compiled::general_enabled(false, &plan.nodes);
+                plan.general.boundary_shape_inputs =
+                    crate::compiled::boundary_shape_inputs(&plan.nodes);
+                let handled = crate::compiled::try_compiled(
+                    &mut plan as *mut Plan,
+                    Slot::General,
+                    &api,
+                    (&mut kctx as *mut TestOrtKctx).cast(),
+                    stream.as_raw(),
+                    &crate::resources::OperationResources::UNMANAGED,
+                    Some(&shadow),
+                )
+                .expect("compiled direct-write execution succeeds");
+                assert!(handled, "expected compiled general route to handle conv");
+                assert!(
+                    !plan.general.direct_gdn_outputs.is_empty(),
+                    "expected compiled direct-write plan for final_state"
+                );
+            } else {
+                let mut ctx = TranslationContext::new(
+                    &mut plan,
+                    &api,
+                    (&mut kctx as *mut TestOrtKctx).cast(),
+                    stream.as_raw(),
+                    &crate::resources::OperationResources::UNMANAGED,
+                )
+                .with_shadow_opt(Some(&shadow));
+                ctx.execute()
+                    .expect("eager direct-write execution succeeds");
+                assert!(
+                    ctx.direct_written_outputs.contains_key("final_state"),
+                    "expected eager direct-write path for final_state"
+                );
+            }
+
+            let view =
+                unsafe { std::slice::from_raw_parts(aligned_ptr as *const u16, SHADOW_ELEMS) };
+            // First 16 KiB MUST contain freshly direct-written state [1.0, 2.0, 1.0, 2.0, ...],
+            // NOT stale shadow sentinel 7.0f16.
+            for c in 0..CHANNELS {
+                assert_eq!(
+                    view[c * 2],
+                    FP16_ONE,
+                    "use_compiled={use_compiled} channel {c} slot 0 was overwritten by stale shadow"
+                );
+                assert_eq!(
+                    view[c * 2 + 1],
+                    FP16_TWO,
+                    "use_compiled={use_compiled} channel {c} slot 1 was overwritten by stale shadow"
+                );
+            }
+            // Tail 16 KiB MUST still have been materialized from the partially-overlapping shadow
+            // before the direct write ran.
+            assert!(
+                view[STATE_ELEMS..].iter().all(|&v| v == FP16_SEVEN),
+                "use_compiled={use_compiled}: non-overlapping tail of partial shadow was not materialized"
+            );
+            assert!(
+                shadow
+                    .lookup(
+                        aligned_ptr as usize,
+                        SHADOW_ELEMS * 2,
+                        &[SHADOW_ELEMS as i32],
+                        mlxsys::mlx_dtype__MLX_FLOAT16,
+                    )
+                    .unwrap()
+                    .is_none(),
+                "use_compiled={use_compiled}: overlapping shadow entry must be evicted"
+            );
+            shadow.on_run_end().unwrap();
+        }
+    }
+
+    #[test]
+    fn direct_write_invalidates_partially_overlapping_shadow_before_mid_graph_nonzero_eval_on_gpu()
+    {
+        const FP16_ONE: u16 = 0x3C00; // 1.0f16
+        const FP16_TWO: u16 = 0x4000; // 2.0f16
+        const FP16_SEVEN: u16 = 0x4700; // 7.0f16 (stale shadow sentinel)
+        const CHANNELS: usize = 4096;
+        const STATE_ELEMS: usize = CHANNELS * 2; // 8,192 fp16 = 16,384 bytes (1 page)
+        const SHADOW_ELEMS: usize = STATE_ELEMS * 2; // 16,384 fp16 = 32,768 bytes (2 pages)
+
+        let api = make_test_ort_api();
+        let stream = Stream::new_default_gpu();
+        let mut x_buf = vec![FP16_TWO; CHANNELS];
+        let mut w_buf = vec![FP16_ONE; CHANNELS * 3];
+        let mut offsets_buf = [0i32, 1i32];
+        let mut state_buf = vec![FP16_ONE; STATE_ELEMS];
+        let mut y_buf = vec![0u16; CHANNELS];
+        let mut nz_buf = vec![0i64; 2 * CHANNELS];
+
+        let layout = std::alloc::Layout::from_size_align(SHADOW_ELEMS * 2, 16384).unwrap();
+        let aligned_ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!aligned_ptr.is_null());
+        struct AlignedGuard(*mut u8, std::alloc::Layout);
+        impl Drop for AlignedGuard {
+            fn drop(&mut self) {
+                unsafe { std::alloc::dealloc(self.0, self.1) };
+            }
+        }
+        let _guard = AlignedGuard(aligned_ptr, layout);
+
+        let shadow = crate::shadow::ShadowPipeline::new();
+        shadow.record_root_graph(crate::shadow::RootGraphProposal {
+            all_claimed: true,
+            cluster_count: 2,
+            total_nodes: 3,
+            has_subgraphs: false,
+            root_outputs: HashSet::from(["y".into(), "final_state".into(), "nz".into()]),
+            consumer_cluster_counts: HashMap::from([("x".into(), 1)]),
+        });
+        let c0_in = HashMap::new();
+        let c0_out = HashMap::from([("x".into(), 0)]);
+        let c1_in = HashMap::from([
+            ("x".into(), 0),
+            ("w".into(), 1),
+            ("offsets".into(), 2),
+            ("state".into(), 3),
+        ]);
+        let c1_out = HashMap::from([("y".into(), 0), ("final_state".into(), 1), ("nz".into(), 2)]);
+        let _ = shadow.confirm_compiled(
+            &[
+                crate::shadow::CompiledClusterBoundary {
+                    ctx_input_names: &c0_in,
+                    ctx_output_names: &c0_out,
+                    raw_node_count: 1,
+                },
+                crate::shadow::CompiledClusterBoundary {
+                    ctx_input_names: &c1_in,
+                    ctx_output_names: &c1_out,
+                    raw_node_count: 2,
+                },
+            ],
+            false,
+        );
+        shadow.start_shadow_run_for_test().unwrap();
+        assert!(
+            shadow.is_run_active(),
+            "test shadow pipeline must be active"
+        );
+
+        let stale_vals = vec![FP16_SEVEN; SHADOW_ELEMS];
+        let stale_arr = Array::from_data(
+            stale_vals.as_ptr().cast(),
+            &[SHADOW_ELEMS as i32],
+            mlxsys::mlx_dtype__MLX_FLOAT16,
+        );
+        shadow
+            .put_shadow(
+                aligned_ptr as usize,
+                SHADOW_ELEMS * 2,
+                stale_arr,
+                vec![SHADOW_ELEMS as i32],
+                mlxsys::mlx_dtype__MLX_FLOAT16,
+                1,
+            )
+            .unwrap();
+
+        let mut kctx = TestOrtKctx {
+            inputs: vec![
+                TestOrtTensor {
+                    data: x_buf.as_mut_ptr().cast(),
+                    shape: vec![1, CHANNELS as i64],
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    byte_len: x_buf.len() * 2,
+                },
+                TestOrtTensor {
+                    data: w_buf.as_mut_ptr().cast(),
+                    shape: vec![CHANNELS as i64, 1, 3],
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    byte_len: w_buf.len() * 2,
+                },
+                TestOrtTensor {
+                    data: offsets_buf.as_mut_ptr().cast(),
+                    shape: vec![2],
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                    byte_len: offsets_buf.len() * 4,
+                },
+                TestOrtTensor {
+                    data: state_buf.as_mut_ptr().cast(),
+                    shape: vec![1, CHANNELS as i64, 2],
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    byte_len: state_buf.len() * 2,
+                },
+            ],
+            outputs: vec![
+                TestOrtTensor {
+                    data: y_buf.as_mut_ptr().cast(),
+                    shape: Vec::new(),
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    byte_len: y_buf.len() * 2,
+                },
+                TestOrtTensor {
+                    data: aligned_ptr.cast(),
+                    shape: Vec::new(),
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    byte_len: STATE_ELEMS * 2,
+                },
+                TestOrtTensor {
+                    data: nz_buf.as_mut_ptr().cast(),
+                    shape: Vec::new(),
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                    byte_len: nz_buf.len() * 8,
+                },
+            ],
+        };
+
+        // Append a `NonZero` consumer of `y` (output 0 of `VarlenCausalConvWithState`). During
+        // eager translation, `NonZero` synchronously evaluates `y`, which executes the direct-write
+        // conv primitive into `aligned_ptr` BEFORE `finish_boundary` runs.
+        let mut nodes = make_varlen_causal_conv_node(false);
+        let mut nz = NodeDesc::new(
+            "NonZero".into(),
+            String::new(),
+            13,
+            CompileShapeSafety::EagerOnly {
+                reason: "test mid-graph eval",
+            },
+        );
+        nz.inputs = vec![TensorRef {
+            name: "y".into(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        }];
+        nz.outputs = vec![OutRef {
+            name: "nz".into(),
+            external: true,
+            ctx_index: 2,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        }];
+        nodes.push(nz);
+
+        let mut plan = Plan::new(nodes);
+        plan.graph_output_ctx_indices = HashSet::from([0, 1, 2]);
+        {
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                &api,
+                (&mut kctx as *mut TestOrtKctx).cast(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            )
+            .with_shadow_opt(Some(&shadow));
+            ctx.execute()
+                .expect("eager direct-write with mid-graph NonZero succeeds");
+            assert!(
+                ctx.direct_written_outputs.contains_key("final_state"),
+                "expected eager direct-write path for final_state"
+            );
+        }
+
+        // Verify `NonZero` actually evaluated `y` (all CHANNELS elements are nonzero 4.0f16).
+        assert_eq!(kctx.outputs[2].shape, vec![2, CHANNELS as i64]);
+        assert!(nz_buf[..CHANNELS].iter().all(|&row| row == 0));
+        assert_eq!(nz_buf[CHANNELS], 0);
+        assert_eq!(nz_buf[2 * CHANNELS - 1], (CHANNELS - 1) as i64);
+
+        // First 16 KiB MUST retain the freshly direct-written state [1.0, 2.0, ...], NOT the
+        // stale 7.0f16 shadow materialized later at `finish_boundary`.
+        let view = unsafe { std::slice::from_raw_parts(aligned_ptr as *const u16, SHADOW_ELEMS) };
+        for c in 0..CHANNELS {
+            assert_eq!(
+                view[c * 2],
+                FP16_ONE,
+                "channel {c} slot 0 was overwritten by stale shadow after mid-graph NonZero eval"
+            );
+            assert_eq!(
+                view[c * 2 + 1],
+                FP16_TWO,
+                "channel {c} slot 1 was overwritten by stale shadow after mid-graph NonZero eval"
+            );
+        }
+        assert!(
+            view[STATE_ELEMS..].iter().all(|&v| v == FP16_SEVEN),
+            "non-overlapping tail of partial shadow was not materialized"
+        );
+        assert!(
+            shadow
+                .lookup(
+                    aligned_ptr as usize,
+                    SHADOW_ELEMS * 2,
+                    &[SHADOW_ELEMS as i32],
+                    mlxsys::mlx_dtype__MLX_FLOAT16,
+                )
+                .unwrap()
+                .is_none(),
+            "overlapping shadow entry must be evicted"
+        );
+        shadow.on_run_end().unwrap();
+    }
+
+    #[test]
+    fn direct_write_declined_when_output_consumed_internally_or_duplicated_on_gpu() {
+        const FP16_ONE: u16 = 0x3C00;
+        const FP16_TWO: u16 = 0x4000;
+        const CHANNELS: usize = 4096;
+        const STATE_ELEMS: usize = CHANNELS * 2;
+
+        // 1. Unit-check ScatterPlanStats::can_direct_write_output across all hazard shapes.
+        let clean_nodes = make_varlen_causal_conv_node(false);
+        let clean_stats = ScatterPlanStats::from_nodes(&clean_nodes);
+        assert!(clean_stats.can_direct_write_output(&clean_nodes[0].outputs[1]));
+        let non_ext = OutRef {
+            name: "final_state".into(),
+            external: false,
+            ctx_index: 1,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+        };
+        assert!(!clean_stats.can_direct_write_output(&non_ext));
+
+        // Duplicate external ctx_index.
+        let mut dup_nodes = make_varlen_causal_conv_node(false);
+        dup_nodes[0].outputs[0].ctx_index = 1;
+        let dup_stats = ScatterPlanStats::from_nodes(&dup_nodes);
+        assert!(!dup_stats.can_direct_write_output(&dup_nodes[0].outputs[1]));
+
+        // Subgraph output_names pass-through consumer of outer value.
+        let mut sg_nodes = make_varlen_causal_conv_node(false);
+        let mut if_node = NodeDesc::new(
+            "If".into(),
+            String::new(),
+            13,
+            CompileShapeSafety::ShapeKeyedOnly { reason: "test" },
+        );
+        if_node.subgraphs.push(SubgraphDesc {
+            attr_name: "then_branch".into(),
+            input_names: Vec::new(),
+            output_names: vec!["final_state".into()],
+            local_initializer_names: Vec::new(),
+            nodes: Vec::new(),
+        });
+        sg_nodes.push(if_node);
+        let sg_stats = ScatterPlanStats::from_nodes(&sg_nodes);
+        assert!(!sg_stats.can_direct_write_output(&sg_nodes[0].outputs[1]));
+
+        // 2. End-to-end GPU check: internal Identity consumer of `final_state` must force
+        //    direct-write off in both eager and compiled routes so the consumer receives the real
+        //    FP16 state tensor instead of a 1-byte UINT8 sentinel.
+        let api = make_test_ort_api();
+        let stream = Stream::new_default_gpu();
+        let mut x_buf = vec![FP16_TWO; CHANNELS];
+        let mut w_buf = vec![FP16_ONE; CHANNELS * 3];
+        let mut offsets_buf = [0i32, 1i32];
+        let mut state_buf = vec![FP16_ONE; STATE_ELEMS];
+        let mut y_buf = vec![0u16; CHANNELS];
+        let mut copy_buf = vec![0u16; STATE_ELEMS];
+
+        let layout = std::alloc::Layout::from_size_align(STATE_ELEMS * 2, 16384).unwrap();
+        let aligned_ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!aligned_ptr.is_null());
+        struct AlignedGuard(*mut u8, std::alloc::Layout);
+        impl Drop for AlignedGuard {
+            fn drop(&mut self) {
+                unsafe { std::alloc::dealloc(self.0, self.1) };
+            }
+        }
+        let _guard = AlignedGuard(aligned_ptr, layout);
+
+        for use_compiled in [false, true] {
+            unsafe { std::ptr::write_bytes(aligned_ptr, 0, STATE_ELEMS * 2) };
+            copy_buf.fill(0);
+            let mut kctx = TestOrtKctx {
+                inputs: vec![
+                    TestOrtTensor {
+                        data: x_buf.as_mut_ptr().cast(),
+                        shape: vec![1, CHANNELS as i64],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: x_buf.len() * 2,
+                    },
+                    TestOrtTensor {
+                        data: w_buf.as_mut_ptr().cast(),
+                        shape: vec![CHANNELS as i64, 1, 3],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: w_buf.len() * 2,
+                    },
+                    TestOrtTensor {
+                        data: offsets_buf.as_mut_ptr().cast(),
+                        shape: vec![2],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+                        byte_len: offsets_buf.len() * 4,
+                    },
+                    TestOrtTensor {
+                        data: state_buf.as_mut_ptr().cast(),
+                        shape: vec![1, CHANNELS as i64, 2],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: state_buf.len() * 2,
+                    },
+                ],
+                outputs: vec![
+                    TestOrtTensor {
+                        data: y_buf.as_mut_ptr().cast(),
+                        shape: Vec::new(),
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: y_buf.len() * 2,
+                    },
+                    TestOrtTensor {
+                        data: aligned_ptr.cast(),
+                        shape: Vec::new(),
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: STATE_ELEMS * 2,
+                    },
+                    TestOrtTensor {
+                        data: copy_buf.as_mut_ptr().cast(),
+                        shape: Vec::new(),
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        byte_len: copy_buf.len() * 2,
+                    },
+                ],
+            };
+
+            let mut plan = Plan::new(make_varlen_causal_conv_node(true));
+            assert!(
+                !plan
+                    .scatter_stats
+                    .can_direct_write_output(&plan.nodes[0].outputs[1])
+            );
+            if use_compiled {
+                plan.general.enabled = crate::compiled::general_enabled(false, &plan.nodes);
+                plan.general.boundary_shape_inputs =
+                    crate::compiled::boundary_shape_inputs(&plan.nodes);
+                let handled = crate::compiled::try_compiled(
+                    &mut plan as *mut Plan,
+                    Slot::General,
+                    &api,
+                    (&mut kctx as *mut TestOrtKctx).cast(),
+                    stream.as_raw(),
+                    &crate::resources::OperationResources::UNMANAGED,
+                    None,
+                )
+                .expect("compiled execution succeeds");
+                assert!(handled);
+                assert!(plan.general.direct_gdn_outputs.is_empty());
+            } else {
+                let mut ctx = TranslationContext::new(
+                    &mut plan,
+                    &api,
+                    (&mut kctx as *mut TestOrtKctx).cast(),
+                    stream.as_raw(),
+                    &crate::resources::OperationResources::UNMANAGED,
+                );
+                ctx.execute().expect("eager execution succeeds");
+                assert!(ctx.direct_written_outputs.is_empty());
+            }
+
+            assert_eq!(kctx.outputs[1].shape, vec![1, CHANNELS as i64, 2]);
+            assert_eq!(kctx.outputs[2].shape, vec![1, CHANNELS as i64, 2]);
+            let direct_view =
+                unsafe { std::slice::from_raw_parts(aligned_ptr as *const u16, STATE_ELEMS) };
+            for c in 0..CHANNELS {
+                assert_eq!(direct_view[c * 2], FP16_ONE);
+                assert_eq!(direct_view[c * 2 + 1], FP16_TWO);
+                assert_eq!(copy_buf[c * 2], FP16_ONE);
+                assert_eq!(copy_buf[c * 2 + 1], FP16_TWO);
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_gather_of_shape_with_dynamic_ctx_index_does_not_freeze_first_value_on_gpu() {
+        let mut shape_node = NodeDesc::new(
+            "Shape".into(),
+            String::new(),
+            15,
+            CompileShapeSafety::ShapeKeyedOnly {
+                reason: "test shape",
+            },
+        );
+        shape_node.inputs = vec![TensorRef {
+            name: "x".into(),
+            source: Src::CtxInput,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        }];
+        shape_node.outputs = vec![OutRef {
+            name: "s".into(),
+            external: false,
+            ctx_index: 0,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        }];
+
+        let mut gather_node = NodeDesc::new(
+            "Gather".into(),
+            String::new(),
+            13,
+            CompileShapeSafety::Shapeless,
+        );
+        gather_node.inputs = vec![
+            TensorRef {
+                name: "s".into(),
+                source: Src::Intermediate,
+                ctx_index: 0,
+                constant: false,
+                shape_const: true,
+                init: None,
+            },
+            TensorRef {
+                name: "idx".into(),
+                source: Src::CtxInput,
+                ctx_index: 1,
+                constant: false,
+                shape_const: false,
+                init: None,
+            },
+        ];
+        gather_node.outputs = vec![OutRef {
+            name: "y".into(),
+            external: true,
+            ctx_index: 0,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        }];
+
+        let mut plan = Plan::new(vec![shape_node, gather_node]);
+        plan.general.enabled = crate::compiled::general_enabled(false, &plan.nodes);
+        plan.general.boundary_shape_inputs = crate::compiled::boundary_shape_inputs(&plan.nodes);
+        assert!(plan.general.enabled);
+
+        let api = make_test_ort_api();
+        let stream = Stream::new_default_gpu();
+        let mut x_buf = vec![0.0f32; 2 * 5 * 7];
+        let mut idx_buf = [0i64];
+        let mut y_buf = [-1i64];
+
+        for (idx_val, expected) in [(0i64, 2i64), (2i64, 7i64), (-1i64, 7i64), (1i64, 5i64)] {
+            idx_buf[0] = idx_val;
+            y_buf[0] = -1;
+            let mut kctx = TestOrtKctx {
+                inputs: vec![
+                    TestOrtTensor {
+                        data: x_buf.as_mut_ptr().cast(),
+                        shape: vec![2, 5, 7],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                        byte_len: x_buf.len() * 4,
+                    },
+                    TestOrtTensor {
+                        data: idx_buf.as_mut_ptr().cast(),
+                        shape: vec![1],
+                        dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                        byte_len: 8,
+                    },
+                ],
+                outputs: vec![TestOrtTensor {
+                    data: y_buf.as_mut_ptr().cast(),
+                    shape: Vec::new(),
+                    dtype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+                    byte_len: 8,
+                }],
+            };
+            let handled = crate::compiled::try_compiled(
+                &mut plan as *mut Plan,
+                Slot::General,
+                &api,
+                (&mut kctx as *mut TestOrtKctx).cast(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+                None,
+            )
+            .expect("compiled general execution succeeds");
+            assert!(handled, "expected compiled general hit for idx={idx_val}");
+            assert!(plan.general.valid);
+            assert_eq!(
+                y_buf[0], expected,
+                "Gather(Shape([2,5,7]), [{idx_val}]) returned stale/wrong dim"
+            );
+        }
+    }
+
+    #[test]
+    fn run_subgraph_scopes_host_i64_on_success_and_error() {
+        let stream = Stream::new_default_cpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+
+        let outer_shared_ref = TensorRef {
+            name: "shared".into(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let outer_only_ref = TensorRef {
+            name: "outer_only".into(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let inner_shape_ref = TensorRef {
+            name: "inner_shape".into(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+
+        let outer_shared_out = OutRef {
+            name: "shared".into(),
+            external: false,
+            ctx_index: 0,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        };
+        let outer_only_out = OutRef {
+            name: "outer_only".into(),
+            external: false,
+            ctx_index: 0,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        };
+        let other_out = OutRef {
+            name: "other".into(),
+            external: false,
+            ctx_index: 0,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        };
+        let outer_shared_vals = [10i64, 20i64];
+        let outer_shared_arr = ctx.keep(Array::from_data(
+            outer_shared_vals.as_ptr().cast(),
+            &[2],
+            mlxsys::mlx_dtype__MLX_INT64,
+        ));
+        ctx.bind(&outer_shared_out, outer_shared_arr);
+        ctx.bind_host_i64(&outer_shared_out, vec![10, 20], &[2]);
+        ctx.bind_host_i64(&outer_only_out, vec![99], &[1]);
+
+        let other_vals = [0.0f32; 3 * 7];
+        let other_arr = ctx.keep(Array::from_data(
+            other_vals.as_ptr().cast(),
+            &[3, 7],
+            mlxsys::mlx_dtype__MLX_FLOAT32,
+        ));
+        ctx.bind(&other_out, other_arr);
+
+        let inner_idx_val = [1i64];
+        let inner_idx_arr = ctx.keep(Array::from_data(
+            inner_idx_val.as_ptr().cast(),
+            &[1],
+            mlxsys::mlx_dtype__MLX_INT64,
+        ));
+
+        let mut shape_node = NodeDesc::new(
+            "Shape".into(),
+            String::new(),
+            15,
+            CompileShapeSafety::ShapeKeyedOnly { reason: "test" },
+        );
+        shape_node.inputs = vec![TensorRef {
+            name: "other".into(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        }];
+        shape_node.outputs = vec![OutRef {
+            name: "inner_shape".into(),
+            external: false,
+            ctx_index: 0,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        }];
+
+        let mut gather_node = NodeDesc::new(
+            "Gather".into(),
+            String::new(),
+            13,
+            CompileShapeSafety::Shapeless,
+        );
+        gather_node.inputs = vec![
+            TensorRef {
+                name: "inner_shape".into(),
+                source: Src::Intermediate,
+                ctx_index: 0,
+                constant: false,
+                shape_const: true,
+                init: None,
+            },
+            TensorRef {
+                name: "shared".into(),
+                source: Src::Intermediate,
+                ctx_index: 0,
+                constant: false,
+                shape_const: false,
+                init: None,
+            },
+        ];
+        gather_node.outputs = vec![OutRef {
+            name: "picked".into(),
+            external: false,
+            ctx_index: 0,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        }];
+
+        // Success path: formal input "shared" = [1] shadows outer host_i64("shared") = [10, 20].
+        // If outer host_i64 leaked into the body, Gather would index with [10, 20] and fail.
+        let ok_body = SubgraphDesc {
+            attr_name: "body".into(),
+            input_names: vec!["shared".into()],
+            output_names: vec!["picked".into()],
+            local_initializer_names: Vec::new(),
+            nodes: vec![shape_node.clone(), gather_node],
+        };
+        let outs = ctx
+            .run_subgraph(&ok_body, &[inner_idx_arr])
+            .expect("subgraph succeeds without seeing shadowed outer host_i64");
+        assert_eq!(outs.len(), 1);
+        let mut h = VectorArray::new();
+        h.append(outs[0]);
+        mlx::eval(&h).unwrap();
+        let picked = unsafe { *(mlxsys::mlx_array_data_int64(outs[0])) };
+        assert_eq!(picked, 7);
+        assert_eq!(ctx.host_i64(&outer_shared_ref), Some(&[10i64, 20i64][..]));
+        assert_eq!(ctx.host_i64(&outer_only_ref), Some(&[99i64][..]));
+        assert_eq!(ctx.host_i64(&inner_shape_ref), None);
+
+        // Error path: body binds "inner_shape" into host_i64, shadows "shared", then fails.
+        let fail_node = NodeDesc::new(
+            "UnsupportedTestFailOp".into(),
+            String::new(),
+            1,
+            CompileShapeSafety::Shapeless,
+        );
+        let err_body = SubgraphDesc {
+            attr_name: "body".into(),
+            input_names: vec!["shared".into()],
+            output_names: vec!["inner_shape".into()],
+            local_initializer_names: Vec::new(),
+            nodes: vec![shape_node, fail_node],
+        };
+        assert!(ctx.run_subgraph(&err_body, &[inner_idx_arr]).is_err());
+        assert_eq!(ctx.host_i64(&outer_shared_ref), Some(&[10i64, 20i64][..]));
+        assert_eq!(ctx.host_i64(&outer_only_ref), Some(&[99i64][..]));
+        assert_eq!(ctx.host_i64(&inner_shape_ref), None);
     }
 }

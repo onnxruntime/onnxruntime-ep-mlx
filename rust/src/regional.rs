@@ -469,10 +469,27 @@ impl Schedule {
                 }
             }
         }
+        let mut producer_of: HashMap<&str, usize> = HashMap::new();
+        for (index, node) in nodes.iter().enumerate() {
+            for output in &node.outputs {
+                if !output.name.is_empty() {
+                    producer_of.insert(output.name.as_str(), index);
+                }
+            }
+        }
+        let is_host_shape_producer = |node: &NodeDesc| {
+            node.subgraphs.is_empty()
+                && (matches!(node.op_type.as_str(), "Shape" | "Size")
+                    || node.inputs.iter().all(|input| {
+                        input.shape_const
+                            || input.constant
+                            || matches!(input.source, Src::Absent | Src::Initializer)
+                    }))
+        };
         let mut lazy = crate::ops::packed::LazyPackedProducers::certify(nodes);
         let (safe, gpu_lazy) = loop {
             let gpu_lazy = lazy.mask(nodes.len());
-            let safe: Vec<_> = nodes
+            let mut safe: Vec<_> = nodes
                 .iter()
                 .enumerate()
                 .map(|(index, node)| {
@@ -486,6 +503,38 @@ impl Schedule {
                     eligible(&template[0])
                 })
                 .collect();
+            // Keep host-shape arithmetic chains (e.g. Shape -> Gather -> eager Range) off GPU
+            // regions so an eager host-parameter consumer reads them on the CPU shape stream
+            // instead of forcing a mid-translation GPU eval of the preceding compiled region.
+            let mut shape_worklist = Vec::new();
+            for (index, node) in nodes.iter().enumerate() {
+                if safe[index] {
+                    continue;
+                }
+                for &slot in crate::compiled::host_parameter_indices(node) {
+                    if let Some(input) = node.inputs.get(slot)
+                        && input.shape_const
+                        && let Some(&producer) = producer_of.get(input.name.as_str())
+                        && safe[producer]
+                        && is_host_shape_producer(&nodes[producer])
+                    {
+                        safe[producer] = false;
+                        shape_worklist.push(producer);
+                    }
+                }
+            }
+            while let Some(index) = shape_worklist.pop() {
+                for input in &nodes[index].inputs {
+                    if input.shape_const
+                        && let Some(&producer) = producer_of.get(input.name.as_str())
+                        && safe[producer]
+                        && is_host_shape_producer(&nodes[producer])
+                    {
+                        safe[producer] = false;
+                        shape_worklist.push(producer);
+                    }
+                }
+            }
             let mut span = 0;
             let mut previous = false;
             let spans: Vec<_> = safe

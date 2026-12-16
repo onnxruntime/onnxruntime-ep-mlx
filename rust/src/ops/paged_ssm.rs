@@ -2,17 +2,61 @@
 //! Contracts follow ORT CUDA's `gated_delta_net_impl.cu` and
 //! `varlen_causal_conv_with_state_impl.cu`, including compact transition capture.
 
-use std::ffi::CString;
+use std::ffi::{CStr, c_char};
 
 use crate::engine::{MlxError, NodeDesc, Src, TranslationContext};
+use crate::mlx::Array;
 use crate::registry::{
     ClaimResult, K_ANY_OPSET, NodeView, OpRegistration, OpRegistry, is_mlx_float,
 };
 use crate::sys::{mlx, ort};
 use crate::{deny, require};
 
+unsafe extern "C" {
+    fn ort_mlx_gated_delta_direct(
+        out_output: *mut mlx::mlx_array,
+        out_state: *mut mlx::mlx_array,
+        out_updates: *mut mlx::mlx_array,
+        inputs: *const mlx::mlx_array,
+        hq: i32,
+        cap: i32,
+        has_active: i32,
+        decay: i32,
+        beta: i32,
+        retrieve: i32,
+        softplus: i32,
+        sigmoid: i32,
+        norm: i32,
+        paired: i32,
+        direct_state: i32,
+        direct_updates: i32,
+        scale: f32,
+        stream: mlx::mlx_stream,
+        error: *mut c_char,
+        error_cap: usize,
+    ) -> i32;
+
+    fn ort_mlx_causal_conv_direct(
+        out_output: *mut mlx::mlx_array,
+        out_final: *mut mlx::mlx_array,
+        out_updates: *mut mlx::mlx_array,
+        inputs: *const mlx::mlx_array,
+        dilation: i32,
+        has_bias: i32,
+        cap: i32,
+        silu: i32,
+        direct_final: i32,
+        direct_updates: i32,
+        stream: mlx::mlx_stream,
+        error: *mut c_char,
+        error_cap: usize,
+    ) -> i32;
+}
+
 const FLOAT: ort::ONNXTensorElementDataType =
     ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+const FLOAT16: ort::ONNXTensorElementDataType =
+    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
 const INT32: ort::ONNXTensorElementDataType =
     ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
 
@@ -262,41 +306,30 @@ fn present(n: &NodeDesc, index: usize) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn kernel(
     ctx: &mut TranslationContext,
-    name: &str,
+    name: &CStr,
     source: &str,
     names: &[&str],
     arguments: &[mlx::mlx_array],
-    ints: &[(&str, i32)],
+    ints: &[(&CStr, i32)],
     scale: Option<f32>,
     shapes: &[Vec<i32>],
     dtypes: &[mlx::mlx_dtype],
     threads: i32,
 ) -> Result<Vec<mlx::mlx_array>, MlxError> {
-    let names = super::selective_scan::VecString::new(names)?;
-    let outputs =
-        super::selective_scan::VecString::new(&["output", "final", "updates"][..shapes.len()])?;
-    let name = CString::new(name).unwrap();
-    let source = CString::new(source).unwrap();
-    let k = unsafe {
-        mlx::mlx_fast_metal_kernel_new(
-            name.as_ptr(),
-            names.as_raw(),
-            outputs.as_raw(),
-            source.as_ptr(),
-            c"#include <metal_simdgroup_matrix>\n".as_ptr(),
-            true,
-            false,
-        )
-    };
-    if k.ctx.is_null() {
-        return Err("Packed SSM: cannot construct Metal kernel; check MLX Metal support".into());
-    }
+    let k = crate::mlx::metal::cached_fast_metal_kernel(
+        name,
+        names,
+        &["output", "final", "updates"][..shapes.len()],
+        source,
+        "#include <metal_simdgroup_matrix>\n",
+        true,
+        false,
+    )?;
     let config = unsafe { mlx::mlx_fast_metal_kernel_config_new() };
     let mut rc = unsafe {
         mlx::mlx_fast_metal_kernel_config_add_template_arg_dtype(config, c"T".as_ptr(), dtypes[0])
     };
     for &(key, value) in ints {
-        let key = CString::new(key).unwrap();
         rc |= unsafe {
             mlx::mlx_fast_metal_kernel_config_add_template_arg_int(config, key.as_ptr(), value)
         };
@@ -342,7 +375,6 @@ fn kernel(
     }
     unsafe {
         mlx::mlx_fast_metal_kernel_config_free(config);
-        mlx::mlx_fast_metal_kernel_free(k);
     }
     if rc != 0 || results.size() != shapes.len() {
         return Err(
@@ -392,40 +424,121 @@ fn conv(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         .ok_or("VarlenCausalConvWithState: empty or oversized dispatch")?;
     let dtype = ctx.dtype_of(x);
     let capacity = n.ints.get("state_update_capacity").copied().unwrap_or(0) as i32;
+    let silu = activation == "silu" || activation == "swish";
+    let counts_raw = if capacity > 0 {
+        let counts = ctx.resolve(&n.inputs[5])?;
+        if ctx.shape_of(counts) != [ss[0]] {
+            return Err("VarlenCausalConvWithState: capture_count must have shape [batch]".into());
+        }
+        counts
+    } else {
+        offsets
+    };
+    if !ctx.shapeless_compile()
+        && xs[0] <= 16
+        && dtype == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(w) == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(state) == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(bias) == mlx::mlx_dtype__MLX_FLOAT16
+        && super::paged_attention::gpu_stream(ctx)?
+    {
+        let dst_final = if n.outputs.len() > 1 && !n.outputs[1].name.is_empty() {
+            ctx.try_prepare_direct_output(&n.outputs[1], &ss, FLOAT16, mlx::mlx_dtype__MLX_FLOAT16)?
+        } else {
+            None
+        };
+        let dst_updates = if capacity > 0 && n.outputs.len() > 2 && !n.outputs[2].name.is_empty() {
+            ctx.try_prepare_direct_output(
+                &n.outputs[2],
+                &[ss[0], capacity, xs[1]],
+                FLOAT16,
+                mlx::mlx_dtype__MLX_FLOAT16,
+            )?
+        } else {
+            None
+        };
+        let raw_inputs = [
+            x,
+            w,
+            offsets,
+            state,
+            bias,
+            counts_raw,
+            dst_final.unwrap_or(state),
+            dst_updates.unwrap_or(state),
+        ];
+        let mut out_output = unsafe { mlx::mlx_array_new() };
+        let mut out_final = unsafe { mlx::mlx_array_new() };
+        let mut out_updates = unsafe { mlx::mlx_array_new() };
+        let mut err = [0 as c_char; 512];
+        let rc = unsafe {
+            ort_mlx_causal_conv_direct(
+                &mut out_output,
+                &mut out_final,
+                &mut out_updates,
+                raw_inputs.as_ptr(),
+                dilation,
+                i32::from(present(n, 3)),
+                capacity,
+                i32::from(silu),
+                i32::from(dst_final.is_some()),
+                i32::from(dst_updates.is_some()),
+                ctx.stream(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        let out_output = Array::from_raw(out_output);
+        let out_final = Array::from_raw(out_final);
+        let out_updates = Array::from_raw(out_updates);
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            return Err(format!("VarlenCausalConvWithState direct failed: {msg}"));
+        }
+        let o0 = ctx.keep(out_output);
+        let o1 = ctx.keep(out_final);
+        ctx.bind(&n.outputs[0], o0);
+        ctx.bind(&n.outputs[1], o1);
+        if capacity > 0 {
+            let o2 = ctx.keep(out_updates);
+            ctx.bind(&n.outputs[2], o2);
+        }
+        ctx.mark_fast("mlx_varlen_causal_conv_direct");
+        return Ok(());
+    }
     let mut inputs = vec![x, w, offsets, state, bias];
     let mut names = vec!["input", "weight", "offsets", "initial", "bias"];
     let mut shapes = vec![xs.clone(), ss.clone()];
     let mut dtypes = vec![dtype, dtype];
     if capacity > 0 {
-        let counts = ctx.resolve(&n.inputs[5])?;
-        if ctx.shape_of(counts) != [ss[0]] {
-            return Err("VarlenCausalConvWithState: capture_count must have shape [batch]".into());
-        }
-        inputs.push(counts);
+        inputs.push(counts_raw);
         names.push("counts");
         shapes.push(vec![ss[0], capacity, xs[1]]);
         dtypes.push(dtype);
     }
-    let source = capture_source(CONV, CONV_CAPTURE_INIT, CONV_CAPTURE_STEP, capacity);
+    static CONV_SRC_CAP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static CONV_SRC_NOCAP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let source = if capacity > 0 {
+        CONV_SRC_CAP.get_or_init(|| capture_source(CONV, CONV_CAPTURE_INIT, CONV_CAPTURE_STEP, 1))
+    } else {
+        CONV_SRC_NOCAP.get_or_init(|| capture_source(CONV, CONV_CAPTURE_INIT, CONV_CAPTURE_STEP, 0))
+    };
     let out = kernel(
         ctx,
-        "onnxrt_mlx_varlen_causal_conv",
-        &source,
+        c"onnxrt_mlx_varlen_causal_conv",
+        source,
         &names,
         &inputs,
         &[
-            ("B", ss[0]),
-            ("N", xs[0]),
-            ("C", xs[1]),
-            ("K", ws[2]),
-            ("L", length),
-            ("D", dilation),
-            ("BIAS", present(n, 3) as i32),
-            ("CAP", capacity),
-            (
-                "SILU",
-                (activation == "silu" || activation == "swish") as i32,
-            ),
+            (c"B", ss[0]),
+            (c"N", xs[0]),
+            (c"C", xs[1]),
+            (c"K", ws[2]),
+            (c"L", length),
+            (c"D", dilation),
+            (c"BIAS", present(n, 3) as i32),
+            (c"CAP", capacity),
+            (c"SILU", silu as i32),
         ],
         None,
         &shapes,
@@ -507,12 +620,7 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         .ok_or("GatedDeltaNet: dispatch size exceeds int32")?;
     let dtype = ctx.dtype_of(qkv);
     let capacity = n.ints.get("state_update_capacity").copied().unwrap_or(0) as i32;
-    let mut names = vec![
-        "qkv", "offsets", "initial", "decay", "beta", "a_log", "dt_bias",
-    ];
-    let mut shapes = vec![vec![qs[0], h, v], ss];
-    let mut dtypes = vec![dtype, mlx::mlx_dtype__MLX_FLOAT32];
-    if capacity > 0 {
+    let (counts_raw, active_raw) = if capacity > 0 {
         let counts = ctx.resolve(&n.inputs[9])?;
         if ctx.shape_of(counts) != [b] {
             return Err("GatedDeltaNet: capture_count must have shape [batch]".into());
@@ -526,7 +634,133 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         } else {
             offsets
         };
-        inputs.extend([counts, active]);
+        (counts, active)
+    } else {
+        (offsets, offsets)
+    };
+    let prepared = qs[0] > 8
+        && v >= 32
+        && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_GDN_PREPARE").is_some_and(|value| value != "0");
+    let sigmoid_flag = attr("beta_activation", "none") == "sigmoid";
+    let norm_flag = n.ints.get("qk_l2_norm").copied().unwrap_or(0) as i32;
+    let state_shape = [b, h, v, k];
+    if !prepared
+        && !ctx.shapeless_compile()
+        && (1..=8).contains(&qs[0])
+        && k == 128
+        && dtype == mlx::mlx_dtype__MLX_FLOAT16
+        && super::paged_attention::gpu_stream(ctx)?
+    {
+        let dst_state = if n.outputs.len() > 1 && !n.outputs[1].name.is_empty() {
+            ctx.try_prepare_direct_output(
+                &n.outputs[1],
+                &state_shape,
+                FLOAT,
+                mlx::mlx_dtype__MLX_FLOAT32,
+            )?
+        } else {
+            None
+        };
+        let updates_width = if capacity > 0 {
+            Some(
+                capacity
+                    .checked_mul(h + hq * k + h * v)
+                    .ok_or("GatedDeltaNet: compact capsule width exceeds int32")?,
+            )
+        } else {
+            None
+        };
+        let dst_updates = if let Some(width) = updates_width
+            && n.outputs.len() > 2
+            && !n.outputs[2].name.is_empty()
+        {
+            ctx.try_prepare_direct_output(
+                &n.outputs[2],
+                &[b, width],
+                FLOAT,
+                mlx::mlx_dtype__MLX_FLOAT32,
+            )?
+        } else {
+            None
+        };
+        let use_tg = v % 16 == 0 && capacity <= 8;
+        if dst_state.is_some() || dst_updates.is_some() || use_tg {
+            let paired = v % 2 == 0;
+            let raw_inputs = [
+                inputs[0],
+                inputs[1],
+                inputs[2],
+                inputs[3],
+                inputs[4],
+                inputs[5],
+                inputs[6],
+                counts_raw,
+                active_raw,
+                dst_state.unwrap_or(state),
+                dst_updates.unwrap_or(state),
+            ];
+            let mut out_output = unsafe { mlx::mlx_array_new() };
+            let mut out_state = unsafe { mlx::mlx_array_new() };
+            let mut out_updates = unsafe { mlx::mlx_array_new() };
+            let mut err = [0 as c_char; 512];
+            let rc = unsafe {
+                ort_mlx_gated_delta_direct(
+                    &mut out_output,
+                    &mut out_state,
+                    &mut out_updates,
+                    raw_inputs.as_ptr(),
+                    hq,
+                    capacity,
+                    i32::from(present(n, 10)),
+                    i32::from(decay),
+                    i32::from(beta),
+                    i32::from(retrieve),
+                    i32::from(softplus),
+                    i32::from(sigmoid_flag),
+                    norm_flag,
+                    i32::from(paired),
+                    i32::from(dst_state.is_some()),
+                    i32::from(dst_updates.is_some()),
+                    scale,
+                    ctx.stream(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            let out_output = Array::from_raw(out_output);
+            let out_state = Array::from_raw(out_state);
+            let out_updates = Array::from_raw(out_updates);
+            if rc != 0 {
+                let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+                return Err(format!("GatedDeltaNet direct failed: {msg}"));
+            }
+            let o0 = ctx.keep(out_output);
+            let o1 = ctx.keep(out_state);
+            ctx.bind(&n.outputs[0], o0);
+            if n.outputs.len() > 1 && !n.outputs[1].name.is_empty() {
+                ctx.bind(&n.outputs[1], o1);
+            }
+            if capacity > 0 {
+                let o2 = ctx.keep(out_updates);
+                ctx.bind(&n.outputs[2], o2);
+            }
+            ctx.mark_fast(if use_tg {
+                "mlx_packed_gated_delta_direct_tg"
+            } else if paired {
+                "mlx_packed_gated_delta_direct_paired"
+            } else {
+                "mlx_packed_gated_delta_direct"
+            });
+            return Ok(());
+        }
+    }
+    let mut names = vec![
+        "qkv", "offsets", "initial", "decay", "beta", "a_log", "dt_bias",
+    ];
+    let mut shapes = vec![vec![qs[0], h, v], ss];
+    let mut dtypes = vec![dtype, mlx::mlx_dtype__MLX_FLOAT32];
+    if capacity > 0 {
+        inputs.extend([counts_raw, active_raw]);
         names.extend(["counts", "active"]);
         let width = capacity
             .checked_mul(h + hq * k + h * v)
@@ -534,32 +768,23 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         shapes.push(vec![b, width]);
         dtypes.push(mlx::mlx_dtype__MLX_FLOAT32);
     }
-    let prepared = qs[0] > 8
-        && v >= 32
-        && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_GDN_PREPARE").is_some_and(|value| value != "0");
     let ints = [
-        ("B", b),
-        ("N", qs[0]),
-        ("H", h),
-        ("HQ", hq),
-        ("K", k),
-        ("V", v),
-        ("WIDTH", qs[1]),
-        ("CAP", capacity),
-        ("PREPARED", prepared as i32),
-        ("ACTIVE", present(n, 10) as i32),
-        ("DECAY", decay as i32),
-        ("BETA", beta as i32),
-        ("RETRIEVE", retrieve as i32),
-        ("SOFTPLUS", softplus as i32),
-        (
-            "SIGMOID",
-            (attr("beta_activation", "none") == "sigmoid") as i32,
-        ),
-        (
-            "NORM",
-            n.ints.get("qk_l2_norm").copied().unwrap_or(0) as i32,
-        ),
+        (c"B", b),
+        (c"N", qs[0]),
+        (c"H", h),
+        (c"HQ", hq),
+        (c"K", k),
+        (c"V", v),
+        (c"WIDTH", qs[1]),
+        (c"CAP", capacity),
+        (c"PREPARED", prepared as i32),
+        (c"ACTIVE", present(n, 10) as i32),
+        (c"DECAY", decay as i32),
+        (c"BETA", beta as i32),
+        (c"RETRIEVE", retrieve as i32),
+        (c"SOFTPLUS", softplus as i32),
+        (c"SIGMOID", sigmoid_flag as i32),
+        (c"NORM", norm_flag),
     ];
     let coefficients = if prepared {
         let prepare_threads = qs[0]
@@ -568,7 +793,7 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
             .ok_or("GatedDeltaNet: coefficient dispatch size exceeds int32")?;
         kernel(
             ctx,
-            "onnxrt_mlx_gated_delta_coefficients",
+            c"onnxrt_mlx_gated_delta_coefficients",
             DELTA_PREPARE,
             &names[..7],
             &inputs[..7],
@@ -591,8 +816,8 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         && retrieve
         && beta
         && softplus
-        && attr("beta_activation", "none") == "sigmoid"
-        && n.ints.get("qk_l2_norm").copied().unwrap_or(0) == 1
+        && sigmoid_flag
+        && norm_flag == 1
         && std::env::var_os("ONNXRUNTIME_EP_MLX_CHUNKED_PREFILL").is_none_or(|value| value == "1");
     let (body, init, step) = if chunked {
         (
@@ -607,9 +832,9 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let out = kernel(
         ctx,
         if chunked {
-            "onnxrt_mlx_chunked_gated_delta"
+            c"onnxrt_mlx_chunked_gated_delta"
         } else {
-            "onnxrt_mlx_packed_gated_delta"
+            c"onnxrt_mlx_packed_gated_delta"
         },
         &source,
         &names,
@@ -898,5 +1123,677 @@ pub fn register(registry: &mut OpRegistry) {
             },
             "emits Metal CustomKernel without Primitive::output_shapes",
         );
+    }
+}
+
+#[cfg(test)]
+mod gdn_direct_tests {
+    use super::*;
+    use crate::engine::{NodeDesc, OutRef, Plan, Src, TensorRef, TranslationContext};
+    use crate::mlx::{Array, Stream, VectorArray};
+    use crate::sys::ort;
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
+
+    struct AlignedF32Buf {
+        ptr: *mut f32,
+        len: usize,
+        layout: Layout,
+    }
+
+    impl AlignedF32Buf {
+        fn new_zeroed(len: usize) -> Self {
+            let bytes = (len * std::mem::size_of::<f32>()).max(16384);
+            let padded = bytes.div_ceil(16384) * 16384;
+            let layout = Layout::from_size_align(padded, 16384).unwrap();
+            let ptr = unsafe { alloc_zeroed(layout) as *mut f32 };
+            assert!(!ptr.is_null());
+            Self { ptr, len, layout }
+        }
+
+        fn as_slice(&self) -> &[f32] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for AlignedF32Buf {
+        fn drop(&mut self) {
+            unsafe { dealloc(self.ptr as *mut u8, self.layout) };
+        }
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let mant = bits & 0x7f_ffff;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+        }
+    }
+
+    fn f16_bits_to_f32(h: u16) -> f32 {
+        let sign = ((h as u32) & 0x8000) << 16;
+        let exp = ((h >> 10) & 0x1f) as i32;
+        let mant = (h & 0x03ff) as u32;
+        if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign)
+            } else {
+                let val = (mant as f32) * 2.0f32.powi(-24);
+                if sign != 0 { -val } else { val }
+            }
+        } else if exp == 31 {
+            f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+        } else {
+            f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+        }
+    }
+
+    fn make_gdn_node(capacity: i64) -> NodeDesc {
+        let tref = |name: &str| TensorRef {
+            name: name.to_string(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let empty = || TensorRef {
+            name: String::new(),
+            source: Src::Absent,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let mut inputs = vec![
+            tref("qkv"),
+            empty(),
+            empty(),
+            tref("cu_seqlens"),
+            tref("g"),
+            tref("beta"),
+            tref("state"),
+            tref("a_log"),
+            tref("dt_bias"),
+        ];
+        if capacity > 0 {
+            inputs.push(tref("capture_count"));
+            inputs.push(tref("capture_active"));
+        }
+        let mut outputs = vec![
+            OutRef {
+                name: "out".to_string(),
+                external: true,
+                ctx_index: 0,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            },
+            OutRef {
+                name: "present_state".to_string(),
+                external: true,
+                ctx_index: 1,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            },
+        ];
+        if capacity > 0 {
+            outputs.push(OutRef {
+                name: "updates".to_string(),
+                external: true,
+                ctx_index: 2,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            });
+        }
+        let mut n = NodeDesc::new(
+            "GatedDeltaNet".to_string(),
+            "com.microsoft".to_string(),
+            1,
+            crate::registry::CompileShapeSafety::ShapeKeyedOnly { reason: "test" },
+        );
+        n.inputs = inputs;
+        n.outputs = outputs;
+        n.strings
+            .insert("update_rule".to_string(), "gated_delta".to_string());
+        n.strings
+            .insert("gate_activation".to_string(), "qwen".to_string());
+        n.strings
+            .insert("beta_activation".to_string(), "sigmoid".to_string());
+        n.ints.insert("qk_l2_norm".to_string(), 1);
+        n.ints.insert("state_update_capacity".to_string(), capacity);
+        n
+    }
+
+    fn run_gdn_direct_parity(
+        n_tokens: i32,
+        h: i32,
+        hq: i32,
+        v: i32,
+        capacity: i32,
+        capture_active: i32,
+    ) {
+        crate::mlx::install_error_handler();
+        let k = 128i32;
+        let b = 1i32;
+        let width = 2 * hq * k + h * v;
+        let qkv_u16: Vec<u16> = (0..(n_tokens * width) as usize)
+            .map(|i| {
+                let val = (((i * 37 + 11) % 97) as f32 - 48.0) * 0.015;
+                f32_to_f16_bits(val)
+            })
+            .collect();
+        let g_u16: Vec<u16> = (0..(n_tokens * h) as usize)
+            .map(|i| f32_to_f16_bits((((i * 19 + 3) % 41) as f32 - 20.0) * 0.05))
+            .collect();
+        let beta_u16: Vec<u16> = (0..(n_tokens * h) as usize)
+            .map(|i| f32_to_f16_bits((((i * 23 + 7) % 31) as f32 - 15.0) * 0.08))
+            .collect();
+        let state_f32: Vec<f32> = (0..(b * h * v * k) as usize)
+            .map(|i| (((i * 13 + 5) % 89) as f32 - 44.0) * 0.005)
+            .collect();
+        let a_log_f32: Vec<f32> = (0..h as usize).map(|i| -0.5 - 0.1 * i as f32).collect();
+        let dt_bias_f32: Vec<f32> = (0..h as usize).map(|i| 0.2 * i as f32 - 0.3).collect();
+        let cu_seqlens = [0i32, n_tokens];
+        let capture_count = [capacity.min(n_tokens)];
+        let active_arr = [capture_active];
+
+        let stream = Stream::new_default_gpu();
+        let node = make_gdn_node(i64::from(capacity));
+
+        let seed_common = |ctx: &mut TranslationContext| {
+            let qkv = ctx.keep(Array::from_data(
+                qkv_u16.as_ptr().cast(),
+                &[n_tokens, width],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let cu = ctx.keep(Array::from_data(
+                cu_seqlens.as_ptr().cast(),
+                &[2],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let g = ctx.keep(Array::from_data(
+                g_u16.as_ptr().cast(),
+                &[n_tokens, h],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let beta = ctx.keep(Array::from_data(
+                beta_u16.as_ptr().cast(),
+                &[n_tokens, h],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let state = ctx.keep(Array::from_data(
+                state_f32.as_ptr().cast(),
+                &[b, h, v, k],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let a_log = ctx.keep(Array::from_data(
+                a_log_f32.as_ptr().cast(),
+                &[h],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let dt_bias = ctx.keep(Array::from_data(
+                dt_bias_f32.as_ptr().cast(),
+                &[h],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            ctx.seed("qkv".into(), qkv);
+            ctx.seed("cu_seqlens".into(), cu);
+            ctx.seed("g".into(), g);
+            ctx.seed("beta".into(), beta);
+            ctx.seed("state".into(), state);
+            ctx.seed("a_log".into(), a_log);
+            ctx.seed("dt_bias".into(), dt_bias);
+            if capacity > 0 {
+                let cc = ctx.keep(Array::from_data(
+                    capture_count.as_ptr().cast(),
+                    &[1],
+                    mlx::mlx_dtype__MLX_INT32,
+                ));
+                let ca = ctx.keep(Array::from_data(
+                    active_arr.as_ptr().cast(),
+                    &[1],
+                    mlx::mlx_dtype__MLX_INT32,
+                ));
+                ctx.seed("capture_count".into(), cc);
+                ctx.seed("capture_active".into(), ca);
+            }
+        };
+
+        // 1) Reference run via standard `onnxrt_mlx_packed_gated_delta` (shapeless_compile forces
+        //    the reference kernel even when `use_tg` would otherwise take the direct path).
+        let mut plan_ref = Plan::new(Vec::new());
+        let mut ctx_ref = TranslationContext::new(
+            &mut plan_ref,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        ctx_ref.set_shape_keyed_compile(false);
+        seed_common(&mut ctx_ref);
+        delta(&mut ctx_ref, &node).expect("reference delta");
+        let ref_out = ctx_ref.env_get("out").unwrap();
+        let ref_state = ctx_ref.env_get("present_state").unwrap();
+        let ref_upd = (capacity > 0).then(|| ctx_ref.env_get("updates").unwrap());
+        let mut outs_ref = VectorArray::new();
+        outs_ref.append(ref_out);
+        outs_ref.append(ref_state);
+        if let Some(u) = ref_upd {
+            outs_ref.append(u);
+        }
+        crate::mlx::eval(&outs_ref).unwrap();
+
+        // 2) Direct-write run via `ort_mlx_gated_delta_direct` into page-aligned host buffers
+        //    for both `dst_state` and (when capacity > 0) `dst_updates`.
+        let dst_buf = AlignedF32Buf::new_zeroed((b * h * v * k) as usize);
+        for x in unsafe { std::slice::from_raw_parts_mut(dst_buf.ptr, dst_buf.len) } {
+            *x = -999.0;
+        }
+        let cap_width = (capacity * (h + hq * k + h * v)) as usize;
+        let upd_buf = (capacity > 0).then(|| {
+            let buf = AlignedF32Buf::new_zeroed((b as usize) * cap_width);
+            for x in unsafe { std::slice::from_raw_parts_mut(buf.ptr, buf.len) } {
+                *x = -777.0;
+            }
+            buf
+        });
+        let mut plan_dir = Plan::new(vec![node.clone()]);
+        let mut ctx_dir = TranslationContext::new(
+            &mut plan_dir,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        ctx_dir.set_general_trace();
+        seed_common(&mut ctx_dir);
+        let dst_arr = ctx_dir.keep(Array::from_data_managed(
+            dst_buf.ptr.cast(),
+            &[b, h, v, k],
+            mlx::mlx_dtype__MLX_FLOAT32,
+        ));
+        ctx_dir.seed(crate::engine::direct_gdn_dst_key("present_state"), dst_arr);
+        if let Some(ref ub) = upd_buf {
+            let upd_arr = ctx_dir.keep(Array::from_data_managed(
+                ub.ptr.cast(),
+                &[b, cap_width as i32],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            ctx_dir.seed(crate::engine::direct_gdn_dst_key("updates"), upd_arr);
+        }
+        delta(&mut ctx_dir, &node).expect("direct delta");
+        let dir_out = ctx_dir.env_get("out").unwrap();
+        let dir_sentinel = ctx_dir.env_get("present_state").unwrap();
+        let dir_upd = (capacity > 0).then(|| ctx_dir.env_get("updates").unwrap());
+        assert_eq!(
+            ctx_dir.dtype_of(dir_sentinel),
+            mlx::mlx_dtype__MLX_UINT8,
+            "direct GDN must emit UINT8 sentinel"
+        );
+        assert_eq!(ctx_dir.shape_of(dir_sentinel), vec![1]);
+        if let Some(u) = dir_upd {
+            assert_eq!(
+                ctx_dir.dtype_of(u),
+                mlx::mlx_dtype__MLX_UINT8,
+                "direct GDN updates must emit UINT8 sentinel"
+            );
+            assert_eq!(ctx_dir.shape_of(u), vec![1]);
+        }
+        let mut outs_dir = VectorArray::new();
+        outs_dir.append(dir_out);
+        outs_dir.append(dir_sentinel);
+        if let Some(u) = dir_upd {
+            outs_dir.append(u);
+        }
+        crate::mlx::eval(&outs_dir).unwrap();
+        unsafe { mlx::mlx_synchronize(stream.as_raw()) };
+
+        // Verify output FP16 parity.
+        let n_out = (n_tokens * h * v) as usize;
+        let ref_out_s = unsafe {
+            std::slice::from_raw_parts(mlx::mlx_array_data_float16(ref_out) as *const u16, n_out)
+        };
+        let dir_out_s = unsafe {
+            std::slice::from_raw_parts(mlx::mlx_array_data_float16(dir_out) as *const u16, n_out)
+        };
+        let mut max_out_err = 0.0f32;
+        for i in 0..n_out {
+            let err = (f16_bits_to_f32(ref_out_s[i]) - f16_bits_to_f32(dir_out_s[i])).abs();
+            max_out_err = max_out_err.max(err);
+        }
+        assert!(
+            max_out_err <= 1e-3,
+            "output mismatch (v={v}, cap={capacity}, active={capture_active}): max_err={max_out_err}"
+        );
+
+        // Verify direct-written FP32 state parity in host dst_buf.
+        let ref_state_s = unsafe {
+            std::slice::from_raw_parts(mlx::mlx_array_data_float32(ref_state), dst_buf.len)
+        };
+        let dir_state_s = dst_buf.as_slice();
+        let mut max_state_err = 0.0f32;
+        for i in 0..dst_buf.len {
+            let err = (ref_state_s[i] - dir_state_s[i]).abs();
+            max_state_err = max_state_err.max(err);
+        }
+        assert!(
+            max_state_err <= 1e-5,
+            "direct dst_state mismatch (v={v}, cap={capacity}, active={capture_active}): max_err={max_state_err}"
+        );
+
+        // Verify direct-written updates capsule parity when capture is active.
+        if capacity > 0 && capture_active != 0 {
+            let ref_upd_s = unsafe {
+                std::slice::from_raw_parts(mlx::mlx_array_data_float32(ref_upd.unwrap()), cap_width)
+            };
+            let dir_upd_s = upd_buf.as_ref().unwrap().as_slice();
+            let mut max_upd_err = 0.0f32;
+            for i in 0..cap_width {
+                let err = (ref_upd_s[i] - dir_upd_s[i]).abs();
+                max_upd_err = max_upd_err.max(err);
+            }
+            assert!(
+                max_upd_err <= 1e-5,
+                "direct dst_updates mismatch (v={v}, cap={capacity}): max_err={max_upd_err}"
+            );
+        }
+        drop(ctx_dir);
+        drop(upd_buf);
+        drop(dst_buf);
+    }
+
+    #[test]
+    fn gdn_direct_tg_paired_and_unpaired_match_reference_on_gpu() {
+        run_gdn_direct_parity(8, 4, 2, 128, 8, 1);
+        run_gdn_direct_parity(8, 4, 2, 128, 8, 0);
+        run_gdn_direct_parity(6, 4, 2, 14, 8, 1);
+        run_gdn_direct_parity(4, 2, 1, 3, 4, 1);
+        run_gdn_direct_parity(1, 4, 2, 128, 0, 0);
+    }
+
+    struct AlignedU16Buf {
+        ptr: *mut u16,
+        len: usize,
+        layout: std::alloc::Layout,
+    }
+    impl AlignedU16Buf {
+        fn new_poisoned(len: usize, poison: u16) -> Self {
+            let bytes = (len * std::mem::size_of::<u16>()).max(16384);
+            let padded = (bytes + 16383) & !16383;
+            let layout = std::alloc::Layout::from_size_align(padded, 16384).unwrap();
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut u16 };
+            assert!(!ptr.is_null());
+            for x in unsafe { std::slice::from_raw_parts_mut(ptr, len) } {
+                *x = poison;
+            }
+            Self { ptr, len, layout }
+        }
+        fn as_slice(&self) -> &[u16] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+    impl Drop for AlignedU16Buf {
+        fn drop(&mut self) {
+            unsafe { std::alloc::dealloc(self.ptr.cast(), self.layout) };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_causal_conv_direct_parity(
+        n_tokens: i32,
+        channels: i32,
+        k: i32,
+        dilation: i32,
+        has_bias: bool,
+        silu: bool,
+        capacity: i32,
+        cap_count: i32,
+    ) {
+        crate::mlx::install_error_handler();
+        let b = 1i32;
+        let l = (k - 1) * dilation;
+        let x_u16: Vec<u16> = (0..(n_tokens * channels) as usize)
+            .map(|i| f32_to_f16_bits((((i * 29 + 7) % 83) as f32 - 41.0) * 0.03))
+            .collect();
+        let w_u16: Vec<u16> = (0..(channels * k) as usize)
+            .map(|i| f32_to_f16_bits((((i * 17 + 5) % 53) as f32 - 26.0) * 0.02))
+            .collect();
+        let state_u16: Vec<u16> = (0..(b * channels * l) as usize)
+            .map(|i| f32_to_f16_bits((((i * 11 + 3) % 61) as f32 - 30.0) * 0.025))
+            .collect();
+        let bias_u16: Vec<u16> = (0..channels as usize)
+            .map(|i| f32_to_f16_bits((((i * 7 + 1) % 37) as f32 - 18.0) * 0.01))
+            .collect();
+        let cu_seqlens = [0i32, n_tokens];
+        let capture_count = [cap_count];
+
+        let tref = |name: &str| TensorRef {
+            name: name.to_string(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let empty = || TensorRef {
+            name: String::new(),
+            source: Src::Absent,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let mut inputs = vec![
+            tref("x"),
+            tref("w"),
+            tref("cu_seqlens"),
+            if has_bias { tref("bias") } else { empty() },
+            tref("state"),
+        ];
+        let mut outputs = vec![
+            OutRef {
+                name: "out".to_string(),
+                external: true,
+                ctx_index: 0,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            },
+            OutRef {
+                name: "present_conv".to_string(),
+                external: true,
+                ctx_index: 1,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            },
+        ];
+        if capacity > 0 {
+            inputs.push(tref("capture_count"));
+            outputs.push(OutRef {
+                name: "conv_updates".to_string(),
+                external: true,
+                ctx_index: 2,
+                otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            });
+        }
+        let mut node = NodeDesc::new(
+            "VarlenCausalConvWithState".to_string(),
+            "com.microsoft".to_string(),
+            1,
+            crate::registry::CompileShapeSafety::ShapeKeyedOnly { reason: "test" },
+        );
+        node.inputs = inputs;
+        node.outputs = outputs;
+        node.ints
+            .insert("dilation".to_string(), i64::from(dilation));
+        node.ints
+            .insert("state_update_capacity".to_string(), i64::from(capacity));
+        node.strings.insert(
+            "activation".to_string(),
+            if silu { "silu" } else { "none" }.to_string(),
+        );
+
+        let seed_common = |ctx: &mut TranslationContext| {
+            let x = ctx.keep(Array::from_data(
+                x_u16.as_ptr().cast(),
+                &[n_tokens, channels],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let w = ctx.keep(Array::from_data(
+                w_u16.as_ptr().cast(),
+                &[channels, 1, k],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let cu = ctx.keep(Array::from_data(
+                cu_seqlens.as_ptr().cast(),
+                &[2],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let st = ctx.keep(Array::from_data(
+                state_u16.as_ptr().cast(),
+                &[b, channels, l],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            ctx.seed("x".into(), x);
+            ctx.seed("w".into(), w);
+            ctx.seed("cu_seqlens".into(), cu);
+            ctx.seed("state".into(), st);
+            if has_bias {
+                let bi = ctx.keep(Array::from_data(
+                    bias_u16.as_ptr().cast(),
+                    &[channels],
+                    mlx::mlx_dtype__MLX_FLOAT16,
+                ));
+                ctx.seed("bias".into(), bi);
+            }
+            if capacity > 0 {
+                let cc = ctx.keep(Array::from_data(
+                    capture_count.as_ptr().cast(),
+                    &[1],
+                    mlx::mlx_dtype__MLX_INT32,
+                ));
+                ctx.seed("capture_count".into(), cc);
+            }
+        };
+
+        let stream = Stream::new_default_gpu();
+        let mut plan_ref = Plan::new(Vec::new());
+        let mut ctx_ref = TranslationContext::new(
+            &mut plan_ref,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        ctx_ref.set_shape_keyed_compile(false);
+        seed_common(&mut ctx_ref);
+        conv(&mut ctx_ref, &node).expect("reference conv");
+        let ref_out = ctx_ref.env_get("out").unwrap();
+        let ref_st = ctx_ref.env_get("present_conv").unwrap();
+        let ref_upd = (capacity > 0).then(|| ctx_ref.env_get("conv_updates").unwrap());
+        let mut outs_ref = VectorArray::new();
+        outs_ref.append(ref_out);
+        outs_ref.append(ref_st);
+        if let Some(u) = ref_upd {
+            outs_ref.append(u);
+        }
+        crate::mlx::eval(&outs_ref).unwrap();
+
+        let dst_st_buf = AlignedU16Buf::new_poisoned((b * channels * l) as usize, 0x7bff);
+        let dst_upd_buf = (capacity > 0)
+            .then(|| AlignedU16Buf::new_poisoned((b * capacity * channels) as usize, 0x7bff));
+        let mut plan_dir = Plan::new(vec![node.clone()]);
+        let mut ctx_dir = TranslationContext::new(
+            &mut plan_dir,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        ctx_dir.set_general_trace();
+        seed_common(&mut ctx_dir);
+        let dst_st_arr = ctx_dir.keep(Array::from_data_managed(
+            dst_st_buf.ptr.cast(),
+            &[b, channels, l],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        ctx_dir.seed(
+            crate::engine::direct_gdn_dst_key("present_conv"),
+            dst_st_arr,
+        );
+        if let Some(ref ub) = dst_upd_buf {
+            let dst_upd_arr = ctx_dir.keep(Array::from_data_managed(
+                ub.ptr.cast(),
+                &[b, capacity, channels],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            ctx_dir.seed(
+                crate::engine::direct_gdn_dst_key("conv_updates"),
+                dst_upd_arr,
+            );
+        }
+        conv(&mut ctx_dir, &node).expect("direct conv");
+        let dir_out = ctx_dir.env_get("out").unwrap();
+        let dir_st = ctx_dir.env_get("present_conv").unwrap();
+        let dir_upd = (capacity > 0).then(|| ctx_dir.env_get("conv_updates").unwrap());
+        assert_eq!(ctx_dir.dtype_of(dir_st), mlx::mlx_dtype__MLX_UINT8);
+        assert_eq!(ctx_dir.shape_of(dir_st), vec![1]);
+        if let Some(u) = dir_upd {
+            assert_eq!(ctx_dir.dtype_of(u), mlx::mlx_dtype__MLX_UINT8);
+            assert_eq!(ctx_dir.shape_of(u), vec![1]);
+        }
+        let mut outs_dir = VectorArray::new();
+        outs_dir.append(dir_out);
+        outs_dir.append(dir_st);
+        if let Some(u) = dir_upd {
+            outs_dir.append(u);
+        }
+        crate::mlx::eval(&outs_dir).unwrap();
+        unsafe { mlx::mlx_synchronize(stream.as_raw()) };
+
+        let n_out = (n_tokens * channels) as usize;
+        let ref_out_s = unsafe {
+            std::slice::from_raw_parts(mlx::mlx_array_data_float16(ref_out) as *const u16, n_out)
+        };
+        let dir_out_s = unsafe {
+            std::slice::from_raw_parts(mlx::mlx_array_data_float16(dir_out) as *const u16, n_out)
+        };
+        for i in 0..n_out {
+            let err = (f16_bits_to_f32(ref_out_s[i]) - f16_bits_to_f32(dir_out_s[i])).abs();
+            assert!(
+                err <= 1e-3,
+                "conv output mismatch at {i} (k={k}, d={dilation}, silu={silu}): err={err}"
+            );
+        }
+        let ref_st_s = unsafe {
+            std::slice::from_raw_parts(
+                mlx::mlx_array_data_float16(ref_st) as *const u16,
+                dst_st_buf.len,
+            )
+        };
+        assert_eq!(
+            ref_st_s,
+            dst_st_buf.as_slice(),
+            "direct conv final state mismatch"
+        );
+        if let Some(ref ub) = dst_upd_buf {
+            let ref_upd_s = unsafe {
+                std::slice::from_raw_parts(
+                    mlx::mlx_array_data_float16(ref_upd.unwrap()) as *const u16,
+                    ub.len,
+                )
+            };
+            assert_eq!(ref_upd_s, ub.as_slice(), "direct conv updates mismatch");
+        }
+        drop(ctx_dir);
+        drop(dst_upd_buf);
+        drop(dst_st_buf);
+    }
+
+    #[test]
+    fn causal_conv_direct_matches_reference_on_gpu() {
+        run_causal_conv_direct_parity(8, 128, 4, 1, true, true, 8, 8);
+        run_causal_conv_direct_parity(8, 128, 4, 1, false, true, 8, 3);
+        run_causal_conv_direct_parity(1, 64, 4, 1, true, false, 0, 0);
+        run_causal_conv_direct_parity(5, 64, 3, 2, false, false, 8, 5);
     }
 }

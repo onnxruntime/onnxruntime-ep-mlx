@@ -27,15 +27,16 @@
 //! Ineligible plans and trace/apply failures fall back to the eager translator. Device evaluation
 //! failures abort Run: published outputs may already alias inputs, making eager replay unsafe.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::raw::c_void;
 use std::panic::AssertUnwindSafe;
 
 use crate::engine::{
-    DeltaWrite, DynInput, MlxError, NodeDesc, OutRef, Plan, ShapeMode, Slot, Src, SynthRope,
-    TracePayload, TranslationContext, attention_cross_kv, attention_past_key, copy_out_raw_delta,
-    dim_i32, is_separate_qkv_attention, mlx_dtype_from_onnx, publish_device_output,
-    read_ctx_input_metadata, read_ctx_input_raw, read_ctx_input_value, rope_row_key,
+    DeltaWrite, DirectGdnOutput, DynInput, MlxError, NodeDesc, OutRef, PendingCopyBatch, Plan,
+    ShapeMode, Slot, Src, SynthRope, TracePayload, TranslationContext, attention_cross_kv,
+    attention_past_key, dim_i32, is_separate_qkv_attention, mlx_dtype_from_onnx,
+    publish_device_output, read_ctx_input_metadata, read_ctx_input_raw, read_ctx_input_value,
+    rope_row_key,
 };
 use crate::mlx::{self, Array, Closure, VectorArray};
 use crate::registry::CompileShapeSafety;
@@ -117,7 +118,7 @@ fn is_general_compile_unsafe(n: &NodeDesc) -> bool {
             .any(|sg| sg.nodes.iter().any(is_general_compile_unsafe))
 }
 
-fn host_parameter_indices(n: &NodeDesc) -> &'static [usize] {
+pub(crate) fn host_parameter_indices(n: &NodeDesc) -> &'static [usize] {
     if n.domain == "pkg.onnax" && n.op_type == "SumToShape" {
         return &[1];
     }
@@ -1538,9 +1539,10 @@ pub fn try_compiled(
     // or a permanent ineligibility / compile failure) is terminal and marks `attempted`.
     if !slot.get(unsafe { &*plan_ptr }).attempted {
         // Timing attribution: the one-time trace + `mlx_compile` (compile) phase.
+        let shadow_active = shadow.is_some_and(crate::shadow::ShadowPipeline::may_shadow);
         let terminal = {
             let _phase = crate::trace::tracer().phase("compile");
-            build_closure(plan_ptr, slot, api, kctx, stream)
+            build_closure(plan_ptr, slot, api, kctx, stream, shadow_active)
         };
         if terminal {
             slot.get_mut(unsafe { &mut *plan_ptr }).attempted = true;
@@ -1577,11 +1579,14 @@ pub fn try_compiled(
     // generation and very large, so separate-QKV attention decoders copy them into MLX once and
     // reuse them for both contrib MHA and native ONNX Attention.
     let mut arena: Vec<Array> = Vec::new();
-    // Unowned `Array::from_data_managed` / `unmanaged_kv` / `kv_prefix_input` wrappers (only
-    // populated when `!shadow_active`): kept alive across synchronous `eval` + `synchronize` and
-    // NEVER passed into process-global quarantine.
+    // Unowned `Array::from_data_managed` / `unmanaged_kv` / `unmanaged_slots` / `kv_prefix_input`
+    // wrappers: kept alive across synchronous `eval` + `synchronize` and NEVER passed into
+    // process-global quarantine.
     let mut unowned_arena: Vec<Array> = Vec::new();
+    let mut unowned_borrowed_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut unowned_borrow_unknown_len = false;
     let mut borrowed_inputs = false;
+    let mut direct_written_map: HashMap<String, (usize, usize)> = HashMap::new();
     let mut consumed_shadow_tokens: Vec<crate::shadow::ShadowToken> = Vec::new();
     let mut consumed_shadow_ctx_indices: std::collections::HashSet<usize> =
         std::collections::HashSet::new();
@@ -1591,13 +1596,31 @@ pub fn try_compiled(
     let mut input = VectorArray::new();
     let shadow_active = shadow.is_some_and(crate::shadow::ShadowPipeline::is_run_active);
     let narrow_past = narrow_kv_valid_past(plan_ptr, slot, cfg, api, kctx)?;
+    let sync_zero_copy = unsafe { &*plan_ptr }.uses_synchronous_zero_copy_inputs();
+    let must_own_unregistered = shadow_active && !sync_zero_copy;
     let can_shadow_emit = shadow_active
         && narrow_past.is_none()
         && !unsafe { &*plan_ptr }.requires_cpu_stream
         && !unsafe { &*plan_ptr }.narrow_shared_kv
-        && !unsafe { &*plan_ptr }.has_paged_attention;
+        && !sync_zero_copy;
     {
         let dyn_inputs = slot.get(unsafe { &*plan_ptr }).dyn_inputs.clone();
+        let direct_gdn_outputs = slot.get(unsafe { &*plan_ptr }).direct_gdn_outputs.clone();
+        let mut input_ranges: Vec<(usize, usize)> = Vec::with_capacity(dyn_inputs.len());
+        let mut input_range_unknown = false;
+        let record_unowned = |ptr: *const c_void,
+                              bytes: Option<usize>,
+                              ranges: &mut Vec<(usize, usize)>,
+                              unknown: &mut bool| match bytes {
+            Some(len) if !ptr.is_null() && len > 0 => {
+                let r = (ptr as usize, len);
+                if !ranges.contains(&r) {
+                    ranges.push(r);
+                }
+            }
+            Some(_) => {}
+            None => *unknown = true,
+        };
         // Native ONNX Attention supports empty past caches without freezing output geometry.
         // GQA append/writeback and integer-matmul zero outputs require eager empty calls.
         let reject_empty = cfg.shape_mode == ShapeMode::Shapeless
@@ -1648,6 +1671,14 @@ pub fn try_compiled(
                 .map(|&d| dim_i32(d))
                 .collect::<Result<_, _>>()?;
             let byte_len = crate::shadow::tensor_byte_len_i32(&ishape, dtype);
+            let checked_byte_len = crate::engine::checked_i32_tensor_storage_bytes(&ishape, dtype);
+            if !data.is_null() {
+                match checked_byte_len {
+                    Some(len) if len > 0 => input_ranges.push((data as usize, len)),
+                    Some(_) => {}
+                    None => input_range_unknown = true,
+                }
+            }
             if stable_cross_indices.contains(&di.ctx_index)
                 && kv_sequence_length(&shape).is_some_and(|length| length > 1)
             {
@@ -1721,7 +1752,7 @@ pub fn try_compiled(
                 input.append(imported);
                 continue;
             }
-            let wrap = if shadow_active {
+            let wrap = if must_own_unregistered {
                 // Mutable caller buffers (`InputOwner` guarantees lifetime, not immutability) must
                 // be copied into MLX-owned storage while shadow pipelining is active so async
                 // batches and failed-sync quarantine never read caller memory after `Session::Run`
@@ -1743,6 +1774,18 @@ pub fn try_compiled(
                     &ishape,
                     mlx_dtype_from_onnx(dtype),
                 )
+            } else if sync_zero_copy
+                && checked_byte_len.is_some_and(|b| b >= 16384)
+                && !data.is_null()
+                && (data as usize).is_multiple_of(16384)
+            {
+                unsafe { &mut *plan_ptr }.input_wraps.unmanaged_slots(
+                    di.ctx_index,
+                    data,
+                    &ishape,
+                    mlx_dtype_from_onnx(dtype),
+                    2,
+                )
             } else {
                 None
             };
@@ -1758,6 +1801,12 @@ pub fn try_compiled(
                 }
                 // Mutable owner retention grants lifetime, not permission to return before GPU reads complete.
                 borrowed_inputs = true;
+                record_unowned(
+                    data,
+                    checked_byte_len,
+                    &mut unowned_borrowed_ranges,
+                    &mut unowned_borrow_unknown_len,
+                );
                 // A shared buffer always has capacity beyond the valid past; equality is a growing
                 // cache, whose present must not be returned as new rows only.
                 if ishape.len() != 4 || vp >= ishape[2] {
@@ -1792,10 +1841,26 @@ pub fn try_compiled(
             }
             if let Some((array, _)) = wrap {
                 borrowed_inputs = true;
+                let retained = array.retained()?;
+                let wrapped_ptr: *const c_void = retained.data_bytes().cast();
+                record_unowned(
+                    data,
+                    checked_byte_len,
+                    &mut unowned_borrowed_ranges,
+                    &mut unowned_borrow_unknown_len,
+                );
+                if !wrapped_ptr.is_null() && !std::ptr::eq(wrapped_ptr, data) {
+                    record_unowned(
+                        wrapped_ptr,
+                        checked_byte_len,
+                        &mut unowned_borrowed_ranges,
+                        &mut unowned_borrow_unknown_len,
+                    );
+                }
+                input.append(retained.as_raw());
                 // Synchronous caller-backed wraps stay in `unowned_arena` so failed eval proves
                 // stream sync before returning to the caller and never quarantines mutable buffers.
-                unowned_arena.push(array.retained()?);
-                input.append(array.as_raw());
+                unowned_arena.push(retained);
                 continue;
             }
             if ishape.len() == 4 && narrow_input {
@@ -1815,12 +1880,10 @@ pub fn try_compiled(
                     onnx_runtime_ir::DataType::from_onnx(dtype as i32)
                         .and_then(|dt| dt.checked_storage_bytes(count))
                 });
-            // While a non-PagedAttention shadowed run is active, ALWAYS copy unregistered host
-            // inputs into MLX-owned storage so async batches and failure quarantine never
-            // reference unowned caller memory.
-            if (shadow_active && !unsafe { &*plan_ptr }.has_paged_attention)
-                || exact_byte_len.is_some_and(|b| b <= 4096)
-            {
+            // While a non-zero-copy shadowed run is active, ALWAYS copy unregistered host inputs
+            // into MLX-owned storage so async batches and failure quarantine never reference
+            // unowned caller memory.
+            if must_own_unregistered || exact_byte_len.is_some_and(|b| b <= 4096) {
                 let arr = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
                 input.append(arr.as_raw());
                 arena.push(arr);
@@ -1829,8 +1892,223 @@ pub fn try_compiled(
                 input.append(arr.as_raw());
                 if !data.is_null() && std::ptr::eq(arr.data_bytes().cast(), data) {
                     borrowed_inputs = true;
+                    record_unowned(
+                        data,
+                        exact_byte_len,
+                        &mut unowned_borrowed_ranges,
+                        &mut unowned_borrow_unknown_len,
+                    );
                     unowned_arena.push(arr);
                 } else {
+                    arena.push(arr);
+                }
+            }
+        }
+        // Synthetic destination inputs for direct-write packed SSM outputs (state & capture),
+        // appended right after `dyn_inputs` so `trace_body` reads them at `[ndyn..ndyn+ndirect)`.
+        if !direct_gdn_outputs.is_empty() {
+            let mut seen_dst_ranges: Vec<(usize, usize)> = Vec::new();
+            for dg in &direct_gdn_outputs {
+                let mut prepared: Option<(Array, usize, usize)> = None;
+                let width_ok = match dg.kind {
+                    crate::engine::DirectOutputKind::GdnState
+                    | crate::engine::DirectOutputKind::GdnUpdates { .. } => {
+                        match dg.offsets_ctx_index {
+                            Some(cu_idx) => read_ctx_input_raw(api, kctx, cu_idx)
+                                .ok()
+                                .filter(|(p, sh, dt)| {
+                                    !p.is_null()
+                                        && *dt
+                                            == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+                                        && sh.len() == 1
+                                        && sh[0] >= 2
+                                })
+                                .map(|(p, sh, _)| {
+                                    let n_tok =
+                                        unsafe { *(p as *const i32).add(sh[0] as usize - 1) };
+                                    (1..=8).contains(&n_tok)
+                                })
+                                .unwrap_or(false),
+                            None => false,
+                        }
+                    }
+                    crate::engine::DirectOutputKind::ConvState
+                    | crate::engine::DirectOutputKind::ConvUpdates { .. } => true,
+                };
+                if width_ok
+                    && !crate::device::enabled()
+                    && !input_range_unknown
+                    && let Ok((_, st_shape, st_dtype)) =
+                        read_ctx_input_raw(api, kctx, dg.state_ctx_index)
+                    && st_shape.iter().all(|&d| d > 0)
+                {
+                    let target_spec: Option<(
+                        Vec<i64>,
+                        ort::ONNXTensorElementDataType,
+                        mlxsys::mlx_dtype,
+                    )> = match dg.kind {
+                        crate::engine::DirectOutputKind::GdnState => {
+                            (st_dtype
+                                == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                                && st_shape.len() == 4
+                                && st_shape[3] == 128)
+                                .then(|| {
+                                    (
+                                        st_shape.clone(),
+                                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                                        mlxsys::mlx_dtype__MLX_FLOAT32,
+                                    )
+                                })
+                        }
+                        crate::engine::DirectOutputKind::GdnUpdates { cols } => {
+                            (st_dtype
+                                == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                                && st_shape.len() == 4
+                                && st_shape[3] == 128
+                                && cols > 0)
+                                .then(|| {
+                                    (
+                                        vec![st_shape[0], cols],
+                                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                                        mlxsys::mlx_dtype__MLX_FLOAT32,
+                                    )
+                                })
+                        }
+                        crate::engine::DirectOutputKind::ConvState => {
+                            (st_dtype
+                                == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                                && st_shape.len() == 3)
+                                .then(|| {
+                                    (
+                                        st_shape.clone(),
+                                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                                        mlxsys::mlx_dtype__MLX_FLOAT16,
+                                    )
+                                })
+                        }
+                        crate::engine::DirectOutputKind::ConvUpdates { cap } => {
+                            (st_dtype
+                                == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                                && st_shape.len() == 3
+                                && cap > 0)
+                                .then(|| {
+                                    (
+                                        vec![st_shape[0], i64::from(cap), st_shape[1]],
+                                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                                        mlxsys::mlx_dtype__MLX_FLOAT16,
+                                    )
+                                })
+                        }
+                    };
+                    if let Some((out_shape, out_otype, out_mlx_dt)) = target_spec
+                        && let Ok(out_ishape) = out_shape
+                            .iter()
+                            .map(|&d| dim_i32(d))
+                            .collect::<Result<Vec<i32>, _>>()
+                        && let Some(dst_bytes) =
+                            crate::engine::checked_i32_tensor_storage_bytes(&out_ishape, out_otype)
+                        && dst_bytes > 0
+                    {
+                        let ort_api = unsafe { &*api };
+                        let mut out_val: *mut ort::OrtValue = std::ptr::null_mut();
+                        let st = unsafe {
+                            ort_api.KernelContext_GetOutput.unwrap()(
+                                kctx,
+                                dg.output.ctx_index,
+                                out_shape.as_ptr(),
+                                out_shape.len(),
+                                &mut out_val,
+                            )
+                        };
+                        if st.is_null() {
+                            let mut dst_ptr: *mut c_void = std::ptr::null_mut();
+                            let st = unsafe {
+                                ort_api.GetTensorMutableData.unwrap()(out_val, &mut dst_ptr)
+                            };
+                            if st.is_null() {
+                                let dst_addr = dst_ptr as usize;
+                                let overlaps_input =
+                                    input_ranges.iter().any(|&(in_ptr, in_len)| {
+                                        crate::shadow::ranges_overlap(
+                                            dst_addr, dst_bytes, in_ptr, in_len,
+                                        )
+                                    });
+                                let overlaps_dst =
+                                    seen_dst_ranges.iter().any(|&(other_ptr, other_len)| {
+                                        crate::shadow::ranges_overlap(
+                                            dst_addr, dst_bytes, other_ptr, other_len,
+                                        )
+                                    });
+                                if !dst_ptr.is_null()
+                                    && dst_addr.is_multiple_of(16384)
+                                    && !overlaps_input
+                                    && !overlaps_dst
+                                {
+                                    let wrapped = if let Some((array, _)) =
+                                        unsafe { &mut *plan_ptr }.output_wraps.unmanaged_slots(
+                                            dg.output.ctx_index,
+                                            dst_ptr as *const c_void,
+                                            &out_ishape,
+                                            out_mlx_dt,
+                                            2,
+                                        ) {
+                                        array.retained().ok()
+                                    } else {
+                                        let arr = Array::from_data_managed(
+                                            dst_ptr as *const c_void,
+                                            &out_ishape,
+                                            out_mlx_dt,
+                                        );
+                                        if std::ptr::eq(
+                                            arr.data_bytes().cast(),
+                                            dst_ptr as *const c_void,
+                                        ) {
+                                            Some(arr)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(arr) = wrapped {
+                                        seen_dst_ranges.push((dst_addr, dst_bytes));
+                                        prepared = Some((arr, dst_addr, dst_bytes));
+                                    }
+                                }
+                            } else {
+                                unsafe { ort_api.ReleaseStatus.unwrap()(st) };
+                            }
+                        } else {
+                            unsafe { ort_api.ReleaseStatus.unwrap()(st) };
+                        }
+                    }
+                }
+                if let Some((arr, dst_addr, dst_bytes)) = prepared {
+                    borrowed_inputs = true;
+                    let wrapped_ptr: *const c_void = arr.data_bytes().cast();
+                    record_unowned(
+                        dst_addr as *const c_void,
+                        Some(dst_bytes),
+                        &mut unowned_borrowed_ranges,
+                        &mut unowned_borrow_unknown_len,
+                    );
+                    if !wrapped_ptr.is_null() && wrapped_ptr as usize != dst_addr {
+                        record_unowned(
+                            wrapped_ptr,
+                            Some(dst_bytes),
+                            &mut unowned_borrowed_ranges,
+                            &mut unowned_borrow_unknown_len,
+                        );
+                    }
+                    input.append(arr.as_raw());
+                    unowned_arena.push(arr);
+                    direct_written_map.insert(dg.output.name.clone(), (dst_addr, dst_bytes));
+                } else {
+                    let dummy: [u8; 1] = [0u8];
+                    let arr = Array::from_data(
+                        dummy.as_ptr() as *const c_void,
+                        &[1],
+                        mlxsys::mlx_dtype__MLX_UINT8,
+                    );
+                    input.append(arr.as_raw());
                     arena.push(arr);
                 }
             }
@@ -2005,7 +2283,7 @@ pub fn try_compiled(
         drop(outs);
         values
     };
-    let mut device_outputs = !borrowed_inputs && ext_len > 0;
+    let mut device_outputs = !borrowed_inputs && ext_len > 0 && direct_written_map.is_empty();
     let mut published_device_output = false;
     if device_outputs {
         for i in 0..ext_len {
@@ -2023,6 +2301,7 @@ pub fn try_compiled(
         && unowned_arena.is_empty()
         && !device_outputs
         && capture.is_none()
+        && direct_written_map.is_empty()
         && ext_len > 0
         && kv_prefix_bytes == 0
         && !slot.get(unsafe { &*plan_ptr }).used_fast_topk
@@ -2066,6 +2345,16 @@ pub fn try_compiled(
         )?;
         drop(outs);
         return Ok(true);
+    }
+    // Invalidate/materialize any overlapping shadow entries BEFORE launching GPU kernels that
+    // write directly into ORT output buffers; doing so after `mlx::eval` would allow a
+    // partial-overlap materialization or pending async batch to overwrite fresh GPU bytes.
+    if let Some(shadow) = shadow {
+        for &(dst_ptr, dst_bytes) in direct_written_map.values() {
+            if dst_ptr != 0 && dst_bytes > 0 {
+                shadow.invalidate_overlap(dst_ptr, dst_bytes)?;
+            }
+        }
     }
     let eval_result = if device_outputs && capture.is_none() {
         let result = unsafe { mlxsys::mlx_async_eval(outs.as_raw()) };
@@ -2120,6 +2409,93 @@ pub fn try_compiled(
         return Ok(false);
     }
 
+    let is_direct_sentinel =
+        |a: &Array| a.dtype() == mlxsys::mlx_dtype__MLX_UINT8 && a.shape() == [1];
+
+    // For synchronous zero-copy plans (`PagedAttention` / `GatedDeltaNet`), KV caches and
+    // recurrent states stay zero-copy outside `ShadowPipeline` during synchronous `mlx::eval`.
+    // Once eval completes and all non-direct outputs are verified disjoint from borrowed host
+    // ranges, release synchronous input/output wraps and publish MLX-owned outputs (e.g.
+    // `hidden_states`, feature taps, `attn_out`) into `ShadowPipeline` so the next partition
+    // avoids GPU->host->GPU copies.
+    let outs_disjoint_from_unowned = crate::engine::outputs_disjoint_from_unowned(
+        &outs,
+        ext_len,
+        &unowned_borrowed_ranges,
+        unowned_borrow_unknown_len,
+    );
+    if let Some(shadow) = shadow
+        && shadow_active
+        && sync_zero_copy
+        && !unsafe { &*plan_ptr }.requires_cpu_stream
+        && !unsafe { &*plan_ptr }.narrow_shared_kv
+        && narrow_past.is_none()
+        && !device_outputs
+        && capture.is_none()
+        && ext_len > 0
+        && kv_prefix_bytes == 0
+        && outs_disjoint_from_unowned
+    {
+        drop(unowned_arena);
+        drop(arena);
+        let kv_present: Vec<(String, usize)> = if cfg.delta_copyout {
+            slot.get(unsafe { &*plan_ptr }).kv_present_names.clone()
+        } else {
+            Vec::new()
+        };
+        let ext_outputs: Vec<OutRef> = slot.get(unsafe { &*plan_ptr }).ext_outputs.clone();
+        let mut filtered_ext: Vec<OutRef> = Vec::with_capacity(ext_len);
+        let mut filtered_outs = VectorArray::new();
+        let mut filtered_deltas: Vec<Option<DeltaWrite>> = Vec::with_capacity(ext_len);
+        for (i, o) in ext_outputs.iter().enumerate() {
+            let a = outs.get(i);
+            if direct_written_map.contains_key(&o.name) && is_direct_sentinel(&a) {
+                continue;
+            }
+            filtered_ext.push(o.clone());
+            filtered_outs.append(a.as_raw());
+            let delta = match kv_present.iter().find(|(name, _)| *name == o.name) {
+                Some((_, past_ctx)) => match read_ctx_input_raw(api, kctx, *past_ctx) {
+                    Ok((p, _, _)) => Some(DeltaWrite {
+                        axis: 2,
+                        offset: past as i64,
+                        count: s_new as i64,
+                        alias_ptr: p as usize,
+                        full_len: 0,
+                    }),
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            filtered_deltas.push(delta);
+        }
+        if !filtered_ext.is_empty() {
+            shadow.emit_outputs(
+                api,
+                kctx,
+                unsafe { &*plan_ptr },
+                stream,
+                &filtered_ext,
+                &filtered_outs,
+                &filtered_deltas,
+                Vec::new(),
+                Vec::new(),
+                consumed_shadow_tokens,
+                &consumed_shadow_ctx_indices,
+            )?;
+        } else {
+            shadow.release_all_consumed_inputs(
+                api,
+                kctx,
+                unsafe { &*plan_ptr },
+                &consumed_shadow_ctx_indices,
+                &mut consumed_shadow_tokens,
+            );
+        }
+        drop(outs);
+        return Ok(true);
+    }
+
     // Shared-buffer KV `present` outputs alias `past` in ORT memory, so their per-call copy-out is a
     // delta write of only the `S` new rows at axis-2 offset `past` instead of the whole
     // [B,kv,cap,hd] buffer (the O(1) copy-out win). The write is gated on the present buffer actually
@@ -2130,10 +2506,14 @@ pub fn try_compiled(
     } else {
         Vec::new()
     };
+    let mut copy_batch = PendingCopyBatch::new();
     for i in 0..ext_len {
         let a = outs.get(i);
         // Clone the small OutRef so we don't hold a plan borrow across the copy-out FFI.
         let o: OutRef = slot.get(unsafe { &*plan_ptr }).ext_outputs[i].clone();
+        if direct_written_map.contains_key(&o.name) && is_direct_sentinel(&a) {
+            continue;
+        }
         let narrow = unsafe { &*plan_ptr }.narrow_shared_kv;
         let delta = match kv_present.iter().find(|(name, _)| *name == o.name) {
             Some((_, past_ctx)) => match read_ctx_input_raw(api, kctx, *past_ctx) {
@@ -2156,8 +2536,9 @@ pub fn try_compiled(
         };
         let retain_src = shadow.is_some_and(crate::shadow::ShadowPipeline::is_run_active)
             && unowned_arena.is_empty();
-        copy_out_raw_delta(api, kctx, &o, a.as_raw(), delta, stream, shadow, retain_src)?;
+        copy_batch.push_or_copy(api, kctx, &o, a.as_raw(), delta, stream, shadow, retain_src)?;
     }
+    copy_batch.finish();
     // Release consumed input shadow tokens AFTER copy-out so any delta/prefix materialization of a
     // single-consumer shadowed `past` buffer still finds the shadow entry live.
     if let Some(shadow) = shadow {
@@ -2205,6 +2586,7 @@ fn build_closure(
     api: *const ort::OrtApi,
     kctx: *mut ort::OrtKernelContext,
     stream: mlxsys::mlx_stream,
+    shadow_active: bool,
 ) -> bool {
     let cfg = slot.get(unsafe { &*plan_ptr }).config;
     if !compile_shape_mode_supported(
@@ -2215,6 +2597,7 @@ fn build_closure(
     }
 
     let mut dyn_inputs: Vec<DynInput> = Vec::new();
+    let mut direct_gdn_outputs: Vec<DirectGdnOutput> = Vec::new();
     let mut ext_outputs: Vec<OutRef> = Vec::new();
     let mut synth_ropes: Vec<SynthRope> = Vec::new();
     let mut rope_past: i32 = -1;
@@ -2288,6 +2671,89 @@ fn build_closure(
             for o in &node.outputs {
                 if o.external {
                     ext_outputs.push(o.clone());
+                }
+            }
+            if slot == Slot::General && !cfg.rope_as_data && !cfg.kv_alias {
+                let mut try_push_direct =
+                    |out: &OutRef,
+                     expected_otype: ort::ONNXTensorElementDataType,
+                     kind: crate::engine::DirectOutputKind,
+                     state_ctx_index: usize,
+                     offsets_ctx_index: Option<usize>| {
+                        if plan.scatter_stats.can_direct_write_output(out)
+                            && out.otype == expected_otype
+                            && (!shadow_active
+                                || (plan.graph_output_ctx_indices.contains(&out.ctx_index)
+                                    && plan
+                                        .output_consumer_counts
+                                        .get(&out.ctx_index)
+                                        .copied()
+                                        .unwrap_or(0)
+                                        == 0))
+                            && !direct_gdn_outputs.iter().any(|d| {
+                                d.output.ctx_index == out.ctx_index || d.output.name == out.name
+                            })
+                        {
+                            direct_gdn_outputs.push(DirectGdnOutput {
+                                key: crate::engine::direct_gdn_dst_key(&out.name),
+                                kind,
+                                state_ctx_index,
+                                offsets_ctx_index,
+                                output: out.clone(),
+                            });
+                        }
+                    };
+                if node.op_type == "GatedDeltaNet"
+                    && node.inputs.len() > 6
+                    && node.outputs.len() > 1
+                    && node.inputs[6].source == Src::CtxInput
+                {
+                    let state_idx = node.inputs[6].ctx_index;
+                    let off_idx = (node.inputs[3].source == Src::CtxInput)
+                        .then_some(node.inputs[3].ctx_index);
+                    try_push_direct(
+                        &node.outputs[1],
+                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                        crate::engine::DirectOutputKind::GdnState,
+                        state_idx,
+                        off_idx,
+                    );
+                    let cap = node.ints.get("state_update_capacity").copied().unwrap_or(0);
+                    if cap > 0
+                        && node.outputs.len() > 2
+                        && let Some(cols) = node.gdn_updates_cols
+                    {
+                        try_push_direct(
+                            &node.outputs[2],
+                            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                            crate::engine::DirectOutputKind::GdnUpdates { cols },
+                            state_idx,
+                            off_idx,
+                        );
+                    }
+                } else if node.op_type == "VarlenCausalConvWithState"
+                    && node.inputs.len() > 4
+                    && node.outputs.len() > 1
+                    && node.inputs[4].source == Src::CtxInput
+                {
+                    let state_idx = node.inputs[4].ctx_index;
+                    try_push_direct(
+                        &node.outputs[1],
+                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                        crate::engine::DirectOutputKind::ConvState,
+                        state_idx,
+                        None,
+                    );
+                    let cap = node.ints.get("state_update_capacity").copied().unwrap_or(0);
+                    if cap > 0 && node.outputs.len() > 2 {
+                        try_push_direct(
+                            &node.outputs[2],
+                            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                            crate::engine::DirectOutputKind::ConvUpdates { cap: cap as i32 },
+                            state_idx,
+                            None,
+                        );
+                    }
                 }
             }
         }
@@ -2392,6 +2858,7 @@ fn build_closure(
         c.mask_ctx_index = mask_ctx_index;
         c.total_seq_ctx_index = total_seq_ctx_index;
         c.dyn_inputs = dyn_inputs;
+        c.direct_gdn_outputs = direct_gdn_outputs;
         c.ext_outputs = ext_outputs;
         c.synth_ropes = synth_ropes;
         c.rope_past_ctx_index = rope_past;
@@ -2488,11 +2955,12 @@ fn trace_body(
     let slot = pl.slot;
 
     // Snapshot the closure schema (clone the small metadata) so no plan borrow overlaps translation.
-    let (cfg, dyn_inputs, synth_ropes, ext_outputs, shared_kv) = {
+    let (cfg, dyn_inputs, direct_gdn_outputs, synth_ropes, ext_outputs, shared_kv) = {
         let c = slot.get(unsafe { &*plan_ptr });
         (
             c.config,
             c.dyn_inputs.clone(),
+            c.direct_gdn_outputs.clone(),
             c.synth_ropes.clone(),
             c.ext_outputs.clone(),
             c.shared_kv,
@@ -2544,11 +3012,19 @@ fn trace_body(
             let raw = tc.keep(Array::from_raw(a));
             tc.seed(di.name.clone(), raw);
         }
+        // Seed direct-write `GatedDeltaNet` destination placeholders (`[ndyn..ndyn+ndirect)`).
+        for (j, dg) in direct_gdn_outputs.iter().enumerate() {
+            let mut a = unsafe { mlxsys::mlx_array_new() };
+            unsafe { mlxsys::mlx_vector_array_get(&mut a, input, ndyn + j) };
+            let raw = tc.keep(Array::from_raw(a));
+            tc.seed(dg.key.clone(), raw);
+        }
+        let synth_base = ndyn + direct_gdn_outputs.len();
         if cfg.rope_as_data {
-            // Seed the pre-sliced RoPE cos/sin row placeholders (closure inputs [ndyn..ndyn+nsynth)).
+            // Seed the pre-sliced RoPE cos/sin row placeholders.
             for (j, sr) in synth_ropes.iter().enumerate() {
                 let mut a = unsafe { mlxsys::mlx_array_new() };
-                unsafe { mlxsys::mlx_vector_array_get(&mut a, input, ndyn + j) };
+                unsafe { mlxsys::mlx_vector_array_get(&mut a, input, synth_base + j) };
                 let raw = tc.keep(Array::from_raw(a));
                 tc.seed(sr.key.clone(), raw);
             }
@@ -2556,7 +3032,7 @@ fn trace_body(
         // Shared-buffer: seed the live `valid_past` scalar after any synthetic RoPE rows.
         if shared_kv {
             let mut a = unsafe { mlxsys::mlx_array_new() };
-            unsafe { mlxsys::mlx_vector_array_get(&mut a, input, ndyn + synth_ropes.len()) };
+            unsafe { mlxsys::mlx_vector_array_get(&mut a, input, synth_base + synth_ropes.len()) };
             let raw = tc.keep(Array::from_raw(a));
             tc.seed(crate::engine::GQA_VALID_PAST_KEY.to_string(), raw);
         }
