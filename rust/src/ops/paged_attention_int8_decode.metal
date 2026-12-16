@@ -96,10 +96,10 @@ if (!safe_prescale && active_row) {
         }
     }
 }
-constexpr int stride = CONTIGUOUS ? 1 : PARTITIONS;
+constexpr int stride = PARTITIONS;
 int max_row_in_tg = min(int(threadgroup_position_in_grid.y) * TG_ROWS + TG_ROWS - 1, NQ - 1);
-int begin = CONTIGUOUS ? int(partition) * BLOCK : int(partition);
-int end = CONTIGUOUS ? min(begin + BLOCK, past + max_row_in_tg + 1) : past + max_row_in_tg + 1;
+int begin = int(partition);
+int end = past + max_row_in_tg + 1;
 for (int start = begin; start < end; start += TILE * stride) {
     int count = min(int(TILE), (end - 1 - start) / stride + 1);
     for (int t = int(local_row); t < count; t += TG_ROWS) {

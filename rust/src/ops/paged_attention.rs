@@ -2981,16 +2981,11 @@ pub(super) fn int8_attention(
         }
     }
 
-    let contiguous = queries <= 8
-        && std::env::var_os("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE")
-            .is_some_and(|v| v != "0" && !v.is_empty());
     let parts = if queries > 8 {
         let bytes_per_part =
             3usize * (INT8_HEADS as usize) * (queries as usize) * (INT8_HEAD as usize) * 4;
         let max_parts = ((32 * 1024 * 1024) / bytes_per_part.max(1)).clamp(1, 64) as i32;
         max_parts.min(((length + INT8_BLOCK - 1) / INT8_BLOCK).max(1))
-    } else if contiguous {
-        ((length - 1) / (INT8_BLOCK * 32) + 1) * 32
     } else if length <= 16384 {
         128
     } else if length <= 65536 {
@@ -3004,7 +2999,6 @@ pub(super) fn int8_attention(
         (c"NQ", queries),
         (c"TG_ROWS", tg_rows),
         (c"PARTITIONS", parts),
-        (c"CONTIGUOUS", i32::from(contiguous)),
         (c"SCALE_BITS", scale.to_bits() as i32),
     ];
     let partials = dispatch_with_header(
@@ -3931,16 +3925,8 @@ mod tests {
         let Some(stream) = require_gpu_stream_or_skip() else {
             return;
         };
-        for (contiguous, nq, past, seed) in
-            [("0", 1, 260, 201), ("0", 7, 252, 202), ("1", 7, 252, 203)]
-        {
-            let _guard = EnvGuard::set(&[
-                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
-                (
-                    "ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE",
-                    Some(contiguous),
-                ),
-            ]);
+        for (nq, past, seed) in [(1, 260, 201), (7, 252, 202)] {
+            let _guard = EnvGuard::set(&[("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0"))]);
             let mut plan = Plan::new(Vec::new());
             let mut ctx = make_gpu_ctx(&mut plan, &stream);
             let case = Int8Case::new(nq, past, seed);
@@ -3957,12 +3943,7 @@ mod tests {
             assert!(!scattered, "Metal 3.x decode must not claim GPU scatter");
             let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
             let expected = case.reference_fp32();
-            assert_matches_oracle(
-                &actual,
-                &expected,
-                2e-2,
-                &format!("metal3_decode_c{contiguous}_nq{nq}"),
-            );
+            assert_matches_oracle(&actual, &expected, 2e-2, &format!("metal3_decode_nq{nq}"));
         }
     }
 
@@ -4570,29 +4551,17 @@ mod tests {
                 case
             };
 
-        // 1. Portable Metal 3.x decode (interleaved + contiguous multi-partition).
-        for (label, nq, past, sink, t0, t1, dec_nax, contig) in [
-            ("portable_interleaved", 4, 260, 0, 1, 101, Some("0"), None),
-            (
-                "portable_contiguous",
-                4,
-                520,
-                0,
-                260,
-                360,
-                Some("0"),
-                Some("1"),
-            ),
-        ] {
+        // 1. Portable Metal 3.x decode (multi-partition).
+        {
+            let label = "portable_interleaved";
             let _guard = EnvGuard::set(&[
-                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
             ]);
             let mut plan = Plan::new(Vec::new());
             let mut ctx = make_gpu_ctx(&mut plan, &stream);
-            let case = build_case(nq, past, sink, t0, t1);
+            let case = build_case(4, 260, 0, 1, 101);
             let arrays = case.build_arrays(&mut ctx);
             let (out, scattered) = int8_attention(
                 &mut ctx,
@@ -4697,33 +4666,15 @@ mod tests {
             case
         };
 
-        for (label, nq, past, dec_nax, contig, pref_nax, parts) in [
-            (
-                "portable_interleaved_cancel",
-                4,
-                256,
-                Some("0"),
-                None,
-                None,
-                None,
-            ),
-            (
-                "portable_contiguous_cancel",
-                4,
-                512,
-                Some("0"),
-                Some("1"),
-                None,
-                None,
-            ),
-            ("nax_decode_cancel", 4, 512, None, None, None, Some("4")),
-            ("nax_prefill_cancel", 16, 2048, None, None, None, None),
+        for (label, nq, past, dec_nax, pref_nax, parts) in [
+            ("portable_interleaved_cancel", 4, 256, Some("0"), None, None),
+            ("nax_decode_cancel", 4, 512, None, None, Some("4")),
+            ("nax_prefill_cancel", 16, 2048, None, None, None),
             (
                 "gather_prefill_cancel",
                 16,
                 256,
                 Some("0"),
-                None,
                 Some("gather"),
                 None,
             ),
@@ -4733,7 +4684,6 @@ mod tests {
             }
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", parts),
             ]);
@@ -5162,33 +5112,15 @@ mod tests {
             case
         };
 
-        for (label, nq, past, dec_nax, contig, pref_nax, parts) in [
-            (
-                "portable_interleaved_ovf",
-                4,
-                260,
-                Some("0"),
-                None,
-                None,
-                None,
-            ),
-            (
-                "portable_contiguous_ovf",
-                4,
-                520,
-                Some("0"),
-                Some("1"),
-                None,
-                None,
-            ),
-            ("nax_decode_ovf", 4, 520, None, None, None, Some("4")),
-            ("nax_prefill_ovf", 16, 2040, None, None, None, None),
+        for (label, nq, past, dec_nax, pref_nax, parts) in [
+            ("portable_interleaved_ovf", 4, 260, Some("0"), None, None),
+            ("nax_decode_ovf", 4, 520, None, None, Some("4")),
+            ("nax_prefill_ovf", 16, 2040, None, None, None),
             (
                 "gather_prefill_ovf",
                 16,
                 250,
                 Some("0"),
-                None,
                 Some("gather"),
                 None,
             ),
@@ -5198,7 +5130,6 @@ mod tests {
             }
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", parts),
             ]);
@@ -5243,25 +5174,16 @@ mod tests {
         // Score = 2.0 * 1 * 1e20 * 1.2e18 = 2.4e38 (finite FP32), whereas 2.4e38 * LOG2E = 3.46e38
         // overflows FP32 to +inf and makes (+inf) - (+inf) = NaN unless scores stay in natural log.
         for mixed_signs in [false, true] {
-            for (label, nq, past, dec_nax, contig, parts) in [
-                ("portable_interleaved_nat", 4, 256, Some("0"), None, None),
-                (
-                    "portable_contiguous_nat",
-                    4,
-                    512,
-                    Some("0"),
-                    Some("1"),
-                    None,
-                ),
-                ("nax_decode_nat", 4, 512, None, None, Some("4")),
-                ("nax_prefill_nat", 16, 2048, None, None, None),
+            for (label, nq, past, dec_nax, parts) in [
+                ("portable_interleaved_nat", 4, 256, Some("0"), None),
+                ("nax_decode_nat", 4, 512, None, Some("4")),
+                ("nax_prefill_nat", 16, 2048, None, None),
             ] {
                 if dec_nax.is_none() && !has_nax {
                     continue;
                 }
                 let _guard = EnvGuard::set(&[
                     ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                     ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
                     ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", parts),
                 ]);
@@ -5345,43 +5267,17 @@ mod tests {
         };
 
         // 1. NaN in query propagates across portable decode, NAX decode, NAX prefill, and gather.
-        for (label, nq, past, dec_nax, contig, pref_nax, parts) in [
-            (
-                "nan_q_portable_interleaved",
-                4,
-                260,
-                Some("0"),
-                None,
-                None,
-                None,
-            ),
-            (
-                "nan_q_portable_contiguous",
-                4,
-                520,
-                Some("0"),
-                Some("1"),
-                None,
-                None,
-            ),
-            ("nan_q_nax_decode", 4, 520, None, None, None, Some("4")),
-            ("nan_q_nax_prefill", 16, 2040, None, None, None, None),
-            (
-                "nan_q_gather",
-                16,
-                250,
-                Some("0"),
-                None,
-                Some("gather"),
-                None,
-            ),
+        for (label, nq, past, dec_nax, pref_nax, parts) in [
+            ("nan_q_portable_interleaved", 4, 260, Some("0"), None, None),
+            ("nan_q_nax_decode", 4, 520, None, None, Some("4")),
+            ("nan_q_nax_prefill", 16, 2040, None, None, None),
+            ("nan_q_gather", 16, 250, Some("0"), Some("gather"), None),
         ] {
             if dec_nax.is_none() && !has_nax {
                 continue;
             }
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", parts),
             ]);
@@ -5409,14 +5305,12 @@ mod tests {
 
         // 2. NaN in key_scales or value_scales propagates across portable decode and gather.
         for nan_on_key in [true, false] {
-            for (label, nq, past, contig, pref_nax) in [
-                ("nan_scale_portable_interleaved", 4, 260, None, None),
-                ("nan_scale_portable_contiguous", 4, 520, Some("1"), None),
-                ("nan_scale_gather", 16, 250, None, Some("gather")),
+            for (label, nq, past, pref_nax) in [
+                ("nan_scale_portable_interleaved", 4, 260, None),
+                ("nan_scale_gather", 16, 250, Some("gather")),
             ] {
                 let _guard = EnvGuard::set(&[
                     ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
-                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                     ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
                 ]);
                 let mut plan = Plan::new(Vec::new());
@@ -5455,31 +5349,15 @@ mod tests {
         let d = INT8_HEAD as usize;
         let kv = INT8_KV_HEADS as usize;
         let blk = INT8_BLOCK as usize;
-        for (label, nq, past, dec_nax, pref_nax, contig) in [
-            ("qk_cancel_portable_dec", 2, 300, Some("0"), None, None),
-            (
-                "qk_cancel_portable_contig",
-                2,
-                300,
-                Some("0"),
-                None,
-                Some("1"),
-            ),
-            ("qk_cancel_nax_dec", 2, 300, None, None, None),
-            ("qk_cancel_nax_pref", 12, 2048, None, None, None),
-            (
-                "qk_cancel_gather_guard",
-                12,
-                300,
-                Some("0"),
-                Some("gather"),
-                None,
-            ),
+        for (label, nq, past, dec_nax, pref_nax) in [
+            ("qk_cancel_portable_dec", 2, 300, Some("0"), None),
+            ("qk_cancel_nax_dec", 2, 300, None, None),
+            ("qk_cancel_nax_pref", 12, 2048, None, None),
+            ("qk_cancel_gather_guard", 12, 300, Some("0"), Some("gather")),
         ] {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
             ]);
             let mut plan = Plan::new(Vec::new());
             let mut ctx = make_gpu_ctx(&mut plan, &stream);
@@ -5545,31 +5423,15 @@ mod tests {
         let d = INT8_HEAD as usize;
         let kv = INT8_KV_HEADS as usize;
         let blk = INT8_BLOCK as usize;
-        for (label, nq, past, dec_nax, pref_nax, contig) in [
-            ("pv_cancel_portable_dec", 2, 512, Some("0"), None, None),
-            (
-                "pv_cancel_portable_contig",
-                2,
-                512,
-                Some("0"),
-                None,
-                Some("1"),
-            ),
-            ("pv_cancel_nax_dec", 2, 512, None, None, None),
-            ("pv_cancel_nax_pref", 12, 2048, None, None, None),
-            (
-                "pv_cancel_gather_guard",
-                12,
-                512,
-                Some("0"),
-                Some("gather"),
-                None,
-            ),
+        for (label, nq, past, dec_nax, pref_nax) in [
+            ("pv_cancel_portable_dec", 2, 512, Some("0"), None),
+            ("pv_cancel_nax_dec", 2, 512, None, None),
+            ("pv_cancel_nax_pref", 12, 2048, None, None),
+            ("pv_cancel_gather_guard", 12, 512, Some("0"), Some("gather")),
         ] {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
             ]);
             let mut plan = Plan::new(Vec::new());
             let mut ctx = make_gpu_ctx(&mut plan, &stream);
@@ -5630,24 +5492,15 @@ mod tests {
         let d = INT8_HEAD as usize;
         let kv = INT8_KV_HEADS as usize;
         let blk = INT8_BLOCK as usize;
-        for (label, nq, past, dec_nax, pref_nax, contig) in [
-            ("inf_vs_portable_dec", 2, 300, Some("0"), None, None),
-            ("inf_vs_portable_contig", 2, 300, Some("0"), None, Some("1")),
-            ("inf_vs_nax_dec", 2, 300, None, None, None),
-            ("inf_vs_nax_pref", 12, 2048, None, None, None),
-            (
-                "inf_vs_gather_guard",
-                12,
-                300,
-                Some("0"),
-                Some("gather"),
-                None,
-            ),
+        for (label, nq, past, dec_nax, pref_nax) in [
+            ("inf_vs_portable_dec", 2, 300, Some("0"), None),
+            ("inf_vs_nax_dec", 2, 300, None, None),
+            ("inf_vs_nax_pref", 12, 2048, None, None),
+            ("inf_vs_gather_guard", 12, 300, Some("0"), Some("gather")),
         ] {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
             ]);
             let mut plan = Plan::new(Vec::new());
             let mut ctx = make_gpu_ctx(&mut plan, &stream);
@@ -5958,37 +5811,14 @@ mod tests {
         let kv = INT8_KV_HEADS as usize;
         let blk = INT8_BLOCK as usize;
         let configs = [
-            (
-                "portable_strided",
-                Some("0"),
-                Some("0"),
-                Some("gather"),
-                4,
-                512,
-            ),
-            (
-                "portable_contig",
-                Some("0"),
-                Some("1"),
-                Some("gather"),
-                4,
-                512,
-            ),
-            (
-                "gather_post_lazy",
-                Some("0"),
-                Some("0"),
-                Some("gather"),
-                12,
-                512,
-            ),
-            ("nax_decode", None, Some("0"), None, 4, 512),
-            ("nax_prefill", None, Some("0"), None, 16, 2040),
+            ("portable_strided", Some("0"), Some("gather"), 4, 512),
+            ("gather_post_lazy", Some("0"), Some("gather"), 12, 512),
+            ("nax_decode", None, None, 4, 512),
+            ("nax_prefill", None, None, 16, 2040),
         ];
-        for (label, dec_nax, contig, pref_nax, nq, past) in configs {
+        for (label, dec_nax, pref_nax, nq, past) in configs {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("2")),
             ]);
@@ -6059,21 +5889,13 @@ mod tests {
         let kv = INT8_KV_HEADS as usize;
         let blk = INT8_BLOCK as usize;
         let configs = [
-            (
-                "portable_contig",
-                Some("0"),
-                Some("1"),
-                Some("gather"),
-                1,
-                256,
-            ),
-            ("nax_decode_exact", None, Some("0"), None, 1, 1026),
-            ("nax_prefill_exact", None, Some("0"), None, 16, 2040),
+            ("portable_decode", Some("0"), Some("gather"), 1, 256),
+            ("nax_decode_exact", None, None, 1, 1026),
+            ("nax_prefill_exact", None, None, 16, 2040),
         ];
-        for (label, dec_nax, contig, pref_nax, nq, past) in configs {
+        for (label, dec_nax, pref_nax, nq, past) in configs {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("1")),
             ]);
@@ -6166,44 +5988,14 @@ mod tests {
         let kv = INT8_KV_HEADS as usize;
         let blk = INT8_BLOCK as usize;
         let configs = [
-            (
-                "portable_strided",
-                Some("0"),
-                Some("0"),
-                Some("gather"),
-                4,
-                512,
-            ),
-            (
-                "portable_contig",
-                Some("0"),
-                Some("1"),
-                Some("gather"),
-                4,
-                512,
-            ),
-            (
-                "portable_single_part",
-                Some("0"),
-                Some("1"),
-                Some("gather"),
-                1,
-                10,
-            ),
-            (
-                "gather_fallback",
-                Some("0"),
-                Some("0"),
-                Some("gather"),
-                12,
-                512,
-            ),
-            ("default_nax_fallback", None, Some("0"), None, 4, 512),
+            ("portable_strided", Some("0"), Some("gather"), 4, 512),
+            ("portable_short", Some("0"), Some("gather"), 1, 10),
+            ("gather_fallback", Some("0"), Some("gather"), 12, 512),
+            ("default_nax_fallback", None, None, 4, 512),
         ];
-        for (label, dec_nax, contig, pref_nax, nq, past) in configs {
+        for (label, dec_nax, pref_nax, nq, past) in configs {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
             ]);
             let mut plan = Plan::new(Vec::new());
@@ -6276,60 +6068,21 @@ mod tests {
             (
                 "portable_strided_fast",
                 Some("0"),
-                Some("0"),
                 Some("gather"),
                 4,
                 512,
                 0.05f32,
                 false,
             ),
-            (
-                "portable_contig_fast",
-                Some("0"),
-                Some("1"),
-                Some("gather"),
-                4,
-                512,
-                0.05f32,
-                false,
-            ),
-            ("nax_dec_fast", None, Some("0"), None, 4, 512, 0.05f32, true),
-            (
-                "nax_dec_exact_pv",
-                None,
-                Some("0"),
-                None,
-                4,
-                512,
-                4.0f32,
-                true,
-            ),
-            (
-                "nax_pref_fast",
-                None,
-                Some("0"),
-                None,
-                12,
-                2048,
-                0.05f32,
-                true,
-            ),
-            (
-                "nax_pref_exact_pv",
-                None,
-                Some("0"),
-                None,
-                12,
-                2048,
-                4.0f32,
-                true,
-            ),
+            ("nax_dec_fast", None, None, 4, 512, 0.05f32, true),
+            ("nax_dec_exact_pv", None, None, 4, 512, 4.0f32, true),
+            ("nax_pref_fast", None, None, 12, 2048, 0.05f32, true),
+            ("nax_pref_exact_pv", None, None, 12, 2048, 4.0f32, true),
         ];
-        for (label, dec_nax, contig, pref_nax, nq, past, vs_val, need_nax) in configs {
+        for (label, dec_nax, pref_nax, nq, past, vs_val, need_nax) in configs {
             for sign_neg in [false, true] {
                 let _guard = EnvGuard::set(&[
                     ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                     ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
                 ]);
                 let mut plan = Plan::new(Vec::new());
@@ -6600,16 +6353,14 @@ mod tests {
         let kv = INT8_KV_HEADS as usize;
         let blk = INT8_BLOCK as usize;
         let configs = [
-            ("portable_strided", Some("0"), Some("0"), false),
-            ("portable_contig", Some("0"), Some("1"), false),
-            ("nax_exact_pv", None, Some("0"), true),
-            ("nax_lazy_overlay", None, Some("0"), true),
+            ("portable_strided", Some("0"), false),
+            ("nax_exact_pv", None, true),
+            ("nax_lazy_overlay", None, true),
         ];
         // Case A: empty partitions (past=0, nq=1, parts=4) with vs[d=0]=+inf and positive V -> +inf, not NaN.
-        for (label, dec_nax, contig, need_nax) in configs {
+        for (label, dec_nax, need_nax) in configs {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("4")),
             ]);
             let mut plan = Plan::new(Vec::new());
@@ -6657,10 +6408,9 @@ mod tests {
 
         // Case B: whole second partition underflows relative to partition 0 (score -2000 vs 0)
         // with vs[d=0]=+inf -> IEEE 0 * inf = NaN on d=0, ~1.0 on d=1.
-        for (label, dec_nax, contig, need_nax) in configs {
+        for (label, dec_nax, need_nax) in configs {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("2")),
             ]);
             let mut plan = Plan::new(Vec::new());
@@ -6729,41 +6479,22 @@ mod tests {
         let d = INT8_HEAD as usize;
         let kv = INT8_KV_HEADS as usize;
         let blk = INT8_BLOCK as usize;
-        for (label, nq, past, dec_nax, pref_nax, contig, route_kind) in [
-            (
-                "kulisch_portable_dec",
-                2,
-                300,
-                Some("0"),
-                None,
-                None,
-                "portable",
-            ),
-            (
-                "kulisch_portable_contig",
-                2,
-                300,
-                Some("0"),
-                None,
-                Some("1"),
-                "portable",
-            ),
-            ("kulisch_nax_dec", 2, 300, None, None, None, "nax"),
-            ("kulisch_nax_pref", 12, 2048, None, None, None, "nax"),
+        for (label, nq, past, dec_nax, pref_nax, route_kind) in [
+            ("kulisch_portable_dec", 2, 300, Some("0"), None, "portable"),
+            ("kulisch_nax_dec", 2, 300, None, None, "nax"),
+            ("kulisch_nax_pref", 12, 2048, None, None, "nax"),
             (
                 "kulisch_gather_guard",
                 12,
                 300,
                 Some("0"),
                 Some("gather"),
-                None,
                 "gather_post",
             ),
         ] {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
             ]);
             let mut plan = Plan::new(Vec::new());
             let mut ctx = make_gpu_ctx(&mut plan, &stream);
@@ -6904,7 +6635,7 @@ mod tests {
         // Test both single-partition (tok 0 vs tok 1) and cross-partition (tok 0 vs tok 300).
         for logit_exp in [50i32, 100i32] {
             let big = 2.0f32.powi(logit_exp);
-            for (label, nq, past, tok_a, tok_b, dec_nax, pref_nax, contig, route_kind) in [
+            for (label, nq, past, tok_a, tok_b, dec_nax, pref_nax, route_kind) in [
                 (
                     "portable_dec_single",
                     1,
@@ -6912,7 +6643,6 @@ mod tests {
                     0usize,
                     1usize,
                     Some("0"),
-                    None,
                     None,
                     "portable",
                 ),
@@ -6924,60 +6654,16 @@ mod tests {
                     300usize,
                     Some("0"),
                     None,
-                    None,
                     "portable",
                 ),
-                (
-                    "portable_contig_single",
-                    1,
-                    2,
-                    0usize,
-                    1usize,
-                    Some("0"),
-                    None,
-                    Some("1"),
-                    "portable",
-                ),
-                (
-                    "portable_contig_multi",
-                    2,
-                    512,
-                    0usize,
-                    300usize,
-                    Some("0"),
-                    None,
-                    Some("1"),
-                    "portable",
-                ),
-                (
-                    "nax_dec_single",
-                    1,
-                    2,
-                    0usize,
-                    1usize,
-                    None,
-                    None,
-                    None,
-                    "nax",
-                ),
-                (
-                    "nax_dec_multi",
-                    2,
-                    512,
-                    0usize,
-                    300usize,
-                    None,
-                    None,
-                    None,
-                    "nax",
-                ),
+                ("nax_dec_single", 1, 2, 0usize, 1usize, None, None, "nax"),
+                ("nax_dec_multi", 2, 512, 0usize, 300usize, None, None, "nax"),
                 (
                     "nax_pref_multi",
                     12,
                     2048,
                     0usize,
                     300usize,
-                    None,
                     None,
                     None,
                     "nax",
@@ -6990,7 +6676,6 @@ mod tests {
                     1usize,
                     Some("0"),
                     Some("gather"),
-                    None,
                     "gather_post",
                 ),
                 (
@@ -7001,14 +6686,12 @@ mod tests {
                     300usize,
                     Some("0"),
                     Some("gather"),
-                    None,
                     "gather_post",
                 ),
             ] {
                 let _guard = EnvGuard::set(&[
                     ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
                     ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
-                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                 ]);
                 let mut plan = Plan::new(Vec::new());
                 let mut ctx = make_gpu_ctx(&mut plan, &stream);
@@ -7125,21 +6808,19 @@ mod tests {
         assert!(sub_2m127.is_subnormal());
 
         // 1. Subnormal scale * huge key_scales = 1.0 and subnormal key_scales * huge scale = 1.0
-        //    across portable paged, portable contiguous, NAX decode, and NAX prefill.
+        //    across portable paged, NAX decode, and NAX prefill.
         for (sub_label, scale_val, ks_val) in [
             ("subnormal_scale", sub_2m127, huge_2p127),
             ("subnormal_ks", huge_2p127, sub_2m127),
         ] {
-            for (route_label, nq, past, dec_nax, pref_nax, contig, is_nax) in [
-                ("portable_dec", 2, 300, Some("0"), None, None, false),
-                ("portable_contig", 2, 300, Some("0"), None, Some("1"), false),
-                ("nax_dec", 2, 300, None, None, None, true),
-                ("nax_pref", 12, 2048, None, None, None, true),
+            for (route_label, nq, past, dec_nax, pref_nax, is_nax) in [
+                ("portable_dec", 2, 300, Some("0"), None, false),
+                ("nax_dec", 2, 300, None, None, true),
+                ("nax_pref", 12, 2048, None, None, true),
             ] {
                 let _guard = EnvGuard::set(&[
                     ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
                     ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
-                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
                 ]);
                 let mut plan = Plan::new(Vec::new());
                 let mut ctx = make_gpu_ctx(&mut plan, &stream);
@@ -7222,15 +6903,13 @@ mod tests {
         }
 
         // 2. Subnormal FP32 value_scales output preservation (must NOT flush to 0.0 under Metal FTZ).
-        for (route_label, nq, past, contig, route_kind) in [
-            ("portable_dec_sub_out", 2, 300, None, "portable"),
-            ("portable_contig_sub_out", 2, 300, Some("1"), "portable"),
-            ("gather_post_sub_out", 12, 2, None, "gather_post"),
+        for (route_label, nq, past, route_kind) in [
+            ("portable_dec_sub_out", 2, 300, "portable"),
+            ("gather_post_sub_out", 12, 2, "gather_post"),
         ] {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("gather")),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
             ]);
             let mut plan = Plan::new(Vec::new());
             let mut ctx = make_gpu_ctx(&mut plan, &stream);
@@ -7443,27 +7122,17 @@ mod tests {
         let kv = INT8_KV_HEADS as usize;
         let blk = INT8_BLOCK as usize;
 
-        // 1. Metal 3.x decode (interleaved & contiguous), NAX decode, and NAX prefill:
+        // 1. Metal 3.x decode, NAX decode, and NAX prefill:
         //    scores (2^-30, 0), v = (+1, -1), value_scales = 2^30 -> expected ~0.5.
         //    FP32 exp2(-2^-30 * LOG2E) rounds to 1.0f and cancels to 0.0.
-        for (label, nq, past, dec_nax, pref_nax, contig, route) in [
-            ("portable_dec", 2, 300, Some("0"), None, None, "portable"),
-            (
-                "portable_contig",
-                2,
-                300,
-                Some("0"),
-                None,
-                Some("1"),
-                "portable",
-            ),
-            ("nax_dec", 4, 260, Some("1"), None, None, "nax_dec"),
-            ("nax_pref", 16, 2040, None, Some("1"), None, "nax_pref"),
+        for (label, nq, past, dec_nax, pref_nax, route) in [
+            ("portable_dec", 2, 300, Some("0"), None, "portable"),
+            ("nax_dec", 4, 260, Some("1"), None, "nax_dec"),
+            ("nax_pref", 16, 2040, None, Some("1"), "nax_pref"),
         ] {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", dec_nax),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", pref_nax),
-                ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
             ]);
             let mut plan = Plan::new(Vec::new());
             let mut ctx = make_gpu_ctx(&mut plan, &stream);
@@ -7651,7 +7320,7 @@ mod tests {
         let kv = INT8_KV_HEADS as usize;
         let blk = INT8_BLOCK as usize;
 
-        // 1. Metal 3.x decode (interleaved & contiguous):
+        // 1. Metal 3.x decode:
         //    (a) single-partition deep-sink diff = -208*ln(2) (below old bias-80 FTZ -206),
         //        vs = 2^125 -> normal FP32 ~1.313e-23;
         //    (b) cross-partition deep-sink diff = -261*ln(2) (below old -260 cutoff),
@@ -7660,74 +7329,69 @@ mod tests {
             ("single_part_ftz", 300, 128usize, 208.0f32, 125, false),
             ("cross_part_261", 600, 257usize, 261.0f32, 127, true),
         ] {
-            for (contig_label, contig) in [("interleaved", None), ("contiguous", Some("1"))] {
-                let _guard = EnvGuard::set(&[
-                    ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0")),
-                    ("ONNXRUNTIME_EP_MLX_CONTIGUOUS_INT8_DECODE", contig),
-                ]);
-                let mut plan = Plan::new(Vec::new());
-                let mut ctx = make_gpu_ctx(&mut plan, &stream);
-                let mut case = Int8Case::new(1, past, 1543);
-                case.scale = 1.0;
-                case.key_scales.fill(1.0);
-                case.value_scales.fill(2.0f32.powi(vs_exp));
-                case.query_f32.fill(0.0);
-                case.keys.fill(0);
-                case.values.fill(0);
-                case.new_key.fill(0);
-                case.new_value.fill(0);
-                for hi in 0..INT8_HEADS as usize {
-                    case.query_f32[hi * d] = shift_bits * std::f32::consts::LN_2;
-                }
-                for t in 0..past as usize {
-                    let page = case.table[t / blk] as usize;
-                    let off_tok = t % blk;
-                    for kh in 0..kv {
-                        let off = ((page * blk + off_tok) * kv + kh) * d;
-                        if t == 0 {
-                            case.keys[off] = 1;
-                        } else if t == live_tok {
-                            case.values[off] = 127;
-                        } else {
-                            case.keys[off] = -1;
-                        }
+            let _guard = EnvGuard::set(&[("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("0"))]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(1, past, 1543);
+            case.scale = 1.0;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(2.0f32.powi(vs_exp));
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for hi in 0..INT8_HEADS as usize {
+                case.query_f32[hi * d] = shift_bits * std::f32::consts::LN_2;
+            }
+            for t in 0..past as usize {
+                let page = case.table[t / blk] as usize;
+                let off_tok = t % blk;
+                for kh in 0..kv {
+                    let off = ((page * blk + off_tok) * kv + kh) * d;
+                    if t == 0 {
+                        case.keys[off] = 1;
+                    } else if t == live_tok {
+                        case.values[off] = 127;
+                    } else {
+                        case.keys[off] = -1;
                     }
                 }
-                for kh in 0..kv {
-                    case.new_key[kh * d] = -1;
-                }
-                let mut arrays = case.build_arrays(&mut ctx);
-                arrays[0] = f32_array(
-                    &mut ctx,
-                    &case.query_f32,
-                    &[1, INT8_HEADS, case.nq, INT8_HEAD],
-                );
-                let (out, scattered) = int8_attention(
-                    &mut ctx,
-                    &arrays,
-                    case.nq,
-                    case.past + case.nq,
-                    case.scale,
-                    false,
-                )
-                .expect(sub_label);
-                assert!(!scattered);
-                let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
-                let expected = (127.0f64 * 2.0f64.powi(vs_exp - (shift_bits as i32))) as f32;
-                let got = actual[0];
-                if expect_subnormal {
-                    assert!(
-                        got.is_subnormal(),
-                        "{sub_label}/{contig_label}: expected subnormal output, got {got:e} (0x{:08x})",
-                        got.to_bits()
-                    );
-                }
-                let rel_err = ((got - expected) / expected).abs();
+            }
+            for kh in 0..kv {
+                case.new_key[kh * d] = -1;
+            }
+            let mut arrays = case.build_arrays(&mut ctx);
+            arrays[0] = f32_array(
+                &mut ctx,
+                &case.query_f32,
+                &[1, INT8_HEADS, case.nq, INT8_HEAD],
+            );
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(sub_label);
+            assert!(!scattered);
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = (127.0f64 * 2.0f64.powi(vs_exp - (shift_bits as i32))) as f32;
+            let got = actual[0];
+            if expect_subnormal {
                 assert!(
-                    rel_err < 1e-2,
-                    "{sub_label}/{contig_label}: got {got:e}, expected {expected:e}"
+                    got.is_subnormal(),
+                    "{sub_label}: expected subnormal output, got {got:e} (0x{:08x})",
+                    got.to_bits()
                 );
             }
+            let rel_err = ((got - expected) / expected).abs();
+            assert!(
+                rel_err < 1e-2,
+                "{sub_label}: got {got:e}, expected {expected:e}"
+            );
         }
 
         // 2. Gather + INT8_SDPA_POST deep-sink subnormal (diff = -135*ln(2), vs = 0.5).
