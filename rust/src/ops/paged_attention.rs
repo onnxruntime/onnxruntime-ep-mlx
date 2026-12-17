@@ -2351,6 +2351,9 @@ const INT8_PREFILL_TILED_THRESHOLD: i32 = 2048;
 unsafe extern "C" {
     fn onnxrt_mlx_supports_metal4_nax(stream: mlx::mlx_stream) -> std::ffi::c_int;
 
+    #[cfg(test)]
+    fn onnxrt_mlx_architecture_supports_nax(arch_name: *const std::ffi::c_char) -> std::ffi::c_int;
+
     fn onnxrt_mlx_int8_paged_decode_nax(
         result: *mut mlx::mlx_array,
         arrays: *const mlx::mlx_array,
@@ -3312,8 +3315,8 @@ mod tests {
         TEST_INT8_GATHER_DISPATCHES, TEST_INT8_NAX_DECODE_DISPATCHES,
         TEST_INT8_NAX_PREFILL_DISPATCHES, c_error_string, f16_bits_to_f32, int8_attention,
         int8_gather_sdpa_safe, int8_nax_decode_parts, int8_scales_nax_mode,
-        onnxrt_mlx_int8_nax_prescale_probe, onnxrt_mlx_int8_nax_pv_stats_probe, partitions,
-        prepare_nax_inputs, supports_metal4_nax,
+        onnxrt_mlx_architecture_supports_nax, onnxrt_mlx_int8_nax_prescale_probe,
+        onnxrt_mlx_int8_nax_pv_stats_probe, partitions, prepare_nax_inputs, supports_metal4_nax,
     };
     use crate::engine::{Plan, TranslationContext};
     use crate::mlx::{self as mlx_wrap, Array, VectorArray};
@@ -8571,6 +8574,54 @@ mod tests {
             need_exact.iter().all(|&f| f == 1),
             "{label}: expected need_exact_row == 1 for exact DF fallback"
         );
+    }
+
+    #[test]
+    fn int8_nax_architecture_gate_excludes_non_nax_metal4_gpus() {
+        let check = |arch: &str| -> bool {
+            let cstr = std::ffi::CString::new(arch).expect("valid CString");
+            unsafe { onnxrt_mlx_architecture_supports_nax(cstr.as_ptr()) != 0 }
+        };
+
+        assert_eq!(
+            unsafe { onnxrt_mlx_architecture_supports_nax(std::ptr::null()) },
+            0
+        );
+        for non_nax in [
+            "applegpu_g13g",
+            "applegpu_g14s",
+            "applegpu_g15c",
+            "applegpu_g16g",
+            "applegpu_g16s",
+            "applegpu_g16c",
+            "applegpu_g16d",
+            "applegpu_g17p",
+            "applegpu_g17P",
+            "",
+            "applegpu",
+            "applegpu_g17",
+            "applegpu_gs",
+            "applegpu_g16s1",
+            "bug99s",
+        ] {
+            assert!(
+                !check(non_nax),
+                "architecture {non_nax:?} must not enable Metal 4 NAX"
+            );
+        }
+        for nax in [
+            "applegpu_g17g",
+            "applegpu_g17s",
+            "applegpu_g17c",
+            "applegpu_g17d",
+            "applegpu_g18p",
+            "applegpu_g18P",
+            "applegpu_g18s",
+            "applegpu_g100s",
+            "g17s",
+        ] {
+            assert!(check(nax), "architecture {nax:?} must enable Metal 4 NAX");
+        }
     }
 
     #[test]

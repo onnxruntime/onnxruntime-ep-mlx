@@ -4,6 +4,8 @@
 // and older macOS SDKs (where onnxrt_mlx_supports_metal4_nax returns 0 and callers use
 // the Metal 3.x paged_attention_int8_{gather,decode}.metal paths).
 
+#include "nax_support.hpp"
+
 #include <mlx/backend/metal/device.h>
 #include <mlx/c/array.h>
 #include <mlx/c/stream.h>
@@ -863,6 +865,10 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
 
 }  // namespace
 
+extern "C" int onnxrt_mlx_architecture_supports_nax(const char* arch_name) {
+  return ort_mlx::architecture_supports_nax(arch_name) ? 1 : 0;
+}
+
 extern "C" int onnxrt_mlx_supports_metal4_nax(mlx_stream stream) {
 #ifdef ORT_MLX_HAS_METAL4_NAX
   try {
@@ -871,8 +877,7 @@ extern "C" int onnxrt_mlx_supports_metal4_nax(mlx_stream stream) {
       return 0;
     }
     auto& device = mx::metal::device(execution.device);
-    // MTL::GPUFamilyMetal4 == 5002 (Apple M5+ / Metal 4.0 NAX tensor_ops).
-    if (!device.mtl_device()->supportsFamily(static_cast<MTL::GPUFamily>(5002))) {
+    if (!ort_mlx::device_supports_metal4_nax(device.mtl_device())) {
       return 0;
     }
     (void)load_nax_pipelines(device);

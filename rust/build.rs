@@ -267,6 +267,7 @@ fn main() {
     // EP-local MLX C++ primitives (src/*.cpp). They link against the same libmlx.
     println!("cargo:rerun-if-changed=src/exact_qgemv.cpp");
     println!("cargo:rerun-if-changed=src/decode_attention.cpp");
+    println!("cargo:rerun-if-changed=src/nax_support.hpp");
     println!("cargo:rerun-if-changed=src/int8_paged_nax.cpp");
     println!("cargo:rerun-if-changed=src/ops/paged_attention_int8_nax.metal");
     println!("cargo:rerun-if-env-changed=SDKROOT");
