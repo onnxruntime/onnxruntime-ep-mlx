@@ -110,12 +110,24 @@ pub(super) fn claim(
 #[derive(Clone, Copy)]
 pub(super) struct QuantizedCache {
     scale: mlx::mlx_array,
+    raw_scale: mlx::mlx_array,
     pub width: i32,
     packed: bool,
     paged: bool,
 }
 
 impl QuantizedCache {
+    /// Return the pre-reshape per-channel FP32 scale tensor when this cache uses unpacked paged
+    /// INT8 storage. Returning `raw_scale` preserves `is_available` on materialized initializers so
+    /// host-side scale inspection never sees a lazy reshape view.
+    pub(super) fn channel_scales(self, ctx: &TranslationContext) -> Option<mlx::mlx_array> {
+        (self.paged
+            && !self.packed
+            && ctx.shape_of(self.scale).len() == 4
+            && ctx.dtype_of(self.raw_scale) == mlx::mlx_dtype__MLX_FLOAT32)
+            .then_some(self.raw_scale)
+    }
+
     pub fn resolve(
         ctx: &mut TranslationContext,
         n: &NodeDesc,
@@ -129,8 +141,8 @@ impl QuantizedCache {
         if !matches!(dtype, mlx::mlx_dtype__MLX_INT8 | mlx::mlx_dtype__MLX_UINT8) {
             return Ok(None);
         }
-        let scale = ctx.resolve(&n.inputs[if paged { 14 } else { 12 } + side])?;
-        let shape = ctx.shape_of(scale);
+        let raw_scale = ctx.resolve(&n.inputs[if paged { 14 } else { 12 } + side])?;
+        let shape = ctx.shape_of(raw_scale);
         let mode = n.strings.get(if side == 0 {
             "k_quant_type"
         } else {
@@ -154,13 +166,14 @@ impl QuantizedCache {
             } else {
                 [1, heads, 1, head]
             };
-            ctx.reshape(scale, &shape)?
+            ctx.reshape(raw_scale, &shape)?
         } else {
-            ctx.reshape(scale, &[])?
+            ctx.reshape(raw_scale, &[])?
         };
         let packed = dtype == mlx::mlx_dtype__MLX_UINT8;
         Ok(Some(Self {
             scale,
+            raw_scale,
             width: if packed { (head + 1) / 2 } else { head },
             packed,
             paged,

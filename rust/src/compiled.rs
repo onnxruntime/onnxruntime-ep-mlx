@@ -1803,9 +1803,12 @@ pub fn try_compiled(
                     onnx_runtime_ir::DataType::from_onnx(dtype as i32)
                         .and_then(|dt| dt.checked_storage_bytes(count))
                 });
-            // While a shadowed run is active, ALWAYS copy unregistered host inputs into MLX-owned
-            // storage so async batches and failure quarantine never reference unowned caller memory.
-            if shadow_active || exact_byte_len.is_some_and(|b| b <= 4096) {
+            // While a non-PagedAttention shadowed run is active, ALWAYS copy unregistered host
+            // inputs into MLX-owned storage so async batches and failure quarantine never
+            // reference unowned caller memory.
+            if (shadow_active && !unsafe { &*plan_ptr }.has_paged_attention)
+                || exact_byte_len.is_some_and(|b| b <= 4096)
+            {
                 let arr = Array::from_data(data, &ishape, mlx_dtype_from_onnx(dtype));
                 input.append(arr.as_raw());
                 arena.push(arr);

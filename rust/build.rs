@@ -1,5 +1,116 @@
 use std::env;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn metal_sdk() -> String {
+    env::var("SDKROOT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "macosx".to_string())
+}
+
+fn macos_min_flag() -> Option<String> {
+    env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|ver| format!("-mmacosx-version-min={ver}"))
+}
+
+fn probe_metal4_nax() -> bool {
+    let sdk = metal_sdk();
+    let mut cmd = Command::new("xcrun");
+    cmd.args([
+        "-sdk",
+        &sdk,
+        "metal",
+        "-x",
+        "metal",
+        "-std=metal4.0",
+        "-fsyntax-only",
+    ]);
+    if let Some(flag) = macos_min_flag() {
+        cmd.arg(flag);
+    }
+    let Ok(mut child) = cmd
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(
+            b"#include <metal_stdlib>\n\
+              #include <metal_tensor>\n\
+              #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
+              using namespace metal;\n\
+              using namespace mpp::tensor_ops;\n\
+              kernel void probe(\n\
+                  const device half* a [[buffer(0)]],\n\
+                  const device int8_t* b [[buffer(1)]],\n\
+                  device float* c [[buffer(2)]]) {\n\
+                constexpr auto desc = matmul2d_descriptor(48, 128, 256, false, true, false);\n\
+                matmul2d<desc, execution_simdgroups<8>> op;\n\
+                auto ta = tensor<device half, dextents<int, 2>, tensor_inline>(\n\
+                    const_cast<device half*>(a), dextents<int, 2>(256, 48), array<int, 2>{1, 256});\n\
+                auto tb = tensor<device int8_t, dextents<int, 2>, tensor_inline>(\n\
+                    const_cast<device int8_t*>(b), dextents<int, 2>(256, 128), array<int, 2>{1, 1024});\n\
+                auto tc = tensor<device float, dextents<int, 2>, tensor_inline>(\n\
+                    c, dextents<int, 2>(128, 48), array<int, 2>{1, 128});\n\
+                auto out = op.template get_destination_cooperative_tensor<decltype(ta), decltype(tb), float>();\n\
+                op.run(ta, tb, out);\n\
+                out.store(tc);\n\
+              }\n",
+        );
+    }
+    child.wait().is_ok_and(|status| status.success())
+}
+
+fn compile_int8_nax_metallib(out: &Path) {
+    let sdk = metal_sdk();
+    let source = Path::new("src/ops/paged_attention_int8_nax.metal");
+    let air = out.join("int8_paged_nax.air");
+    let lib = out.join("int8_paged_nax.metallib");
+    let mut compile_cmd = Command::new("xcrun");
+    compile_cmd.args([
+        "-sdk",
+        &sdk,
+        "metal",
+        "-c",
+        "-std=metal4.0",
+        "-O3",
+        "-fno-fast-math",
+    ]);
+    if let Some(flag) = macos_min_flag() {
+        compile_cmd.arg(flag);
+    }
+    let compile = compile_cmd
+        .arg("-o")
+        .arg(&air)
+        .arg(source)
+        .status()
+        .expect("xcrun metal failed to launch");
+    assert!(compile.success(), "INT8 NAX Metal 4.0 compilation failed");
+    let link = Command::new("xcrun")
+        .args(["-sdk", &sdk, "metallib", "-o"])
+        .arg(&lib)
+        .arg(&air)
+        .status()
+        .expect("xcrun metallib failed to launch");
+    assert!(link.success(), "INT8 NAX metallib link failed");
+    let bytes = std::fs::read(&lib).expect("read INT8 NAX metallib");
+    let mut table = String::with_capacity(bytes.len() * 5);
+    for (i, b) in bytes.iter().enumerate() {
+        if i % 16 == 0 {
+            table.push('\n');
+        }
+        table.push_str(&format!("{b},"));
+    }
+    std::fs::write(out.join("int8_paged_nax.inc"), table).expect("write INT8 NAX metallib include");
+}
 
 fn dependency_prefix(env_name: &str) -> String {
     env::var(env_name).unwrap_or_else(|_| {
@@ -156,15 +267,32 @@ fn main() {
     // EP-local MLX C++ primitives (src/*.cpp). They link against the same libmlx.
     println!("cargo:rerun-if-changed=src/exact_qgemv.cpp");
     println!("cargo:rerun-if-changed=src/decode_attention.cpp");
-    cc::Build::new()
-        .cpp(true)
+    println!("cargo:rerun-if-changed=src/nax_support.hpp");
+    println!("cargo:rerun-if-changed=src/int8_paged_nax.cpp");
+    println!("cargo:rerun-if-changed=src/ops/paged_attention_int8_nax.metal");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    println!("cargo:rustc-check-cfg=cfg(has_metal4_nax)");
+    let has_metal4_nax = probe_metal4_nax();
+    if has_metal4_nax {
+        compile_int8_nax_metallib(&out);
+        println!("cargo:rustc-cfg=has_metal4_nax");
+    }
+    let mut cpp = cc::Build::new();
+    cpp.cpp(true)
         .std("c++20")
         .file("src/exact_qgemv.cpp")
         .file("src/decode_attention.cpp")
+        .file("src/int8_paged_nax.cpp")
+        .include(&out)
         .include(format!("{mlx}/include"))
+        .include(format!("{mlx}/include/metal_cpp"))
         .include(format!("{mlxc}/include"))
-        .warnings(false)
-        .compile("onnxruntime_mlx_cpp");
+        .warnings(false);
+    if has_metal4_nax {
+        cpp.define("ORT_MLX_HAS_METAL4_NAX", "1");
+    }
+    cpp.compile("onnxruntime_mlx_cpp");
 
     // We call ORT purely through the OrtApi function-pointer table handed to
     // CreateEpFactories, so we do NOT link libonnxruntime. Only mlx-c + mlx + frameworks.
