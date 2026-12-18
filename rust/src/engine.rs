@@ -5568,4 +5568,545 @@ mod frozen_view_tests {
         assert!(ctx.patched_alias_outputs.contains("external_present_key"));
         assert_eq!(ctx.input_writebacks.len(), 2);
     }
+
+    struct PageAlignedBytes {
+        ptr: *mut i8,
+        layout: std::alloc::Layout,
+    }
+
+    impl PageAlignedBytes {
+        fn zeroed(len: usize) -> Self {
+            let layout = std::alloc::Layout::from_size_align(len, 16384).expect("valid layout");
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<i8>();
+            assert!(!ptr.is_null(), "page-aligned allocation failed");
+            Self { ptr, layout }
+        }
+
+        fn as_ptr(&self) -> *const i8 {
+            self.ptr
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut i8 {
+            self.ptr
+        }
+
+        fn slice(&self) -> &[i8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.layout.size()) }
+        }
+    }
+
+    impl Drop for PageAlignedBytes {
+        fn drop(&mut self) {
+            unsafe { std::alloc::dealloc(self.ptr.cast::<u8>(), self.layout) };
+        }
+    }
+
+    struct ScatterMockTensor {
+        data: *mut c_void,
+        shape: Vec<i64>,
+        dtype: ort::ONNXTensorElementDataType,
+    }
+
+    struct ScatterMockKctx {
+        inputs: Vec<ScatterMockTensor>,
+        outputs: Vec<ScatterMockTensor>,
+    }
+
+    fn scatter_mock_api() -> ort::OrtApi {
+        unsafe extern "C" fn get_input(
+            context: *const ort::OrtKernelContext,
+            index: usize,
+            out: *mut *const ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let kctx = &*(context as *const ScatterMockKctx);
+                *out = (&kctx.inputs[index] as *const ScatterMockTensor).cast();
+            }
+            std::ptr::null_mut()
+        }
+
+        unsafe extern "C" fn get_output(
+            context: *mut ort::OrtKernelContext,
+            index: usize,
+            _dim_values: *const i64,
+            _dim_count: usize,
+            out: *mut *mut ort::OrtValue,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let kctx = &mut *(context as *mut ScatterMockKctx);
+                *out = (&mut kctx.outputs[index] as *mut ScatterMockTensor).cast();
+            }
+            std::ptr::null_mut()
+        }
+
+        unsafe extern "C" fn is_tensor(
+            _value: *const ort::OrtValue,
+            out: *mut std::ffi::c_int,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *out = 1;
+            }
+            std::ptr::null_mut()
+        }
+
+        unsafe extern "C" fn get_type_and_shape(
+            value: *const ort::OrtValue,
+            out: *mut *mut ort::OrtTensorTypeAndShapeInfo,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                *out = value as *mut ort::OrtTensorTypeAndShapeInfo;
+            }
+            std::ptr::null_mut()
+        }
+
+        unsafe extern "C" fn get_dims_count(
+            info: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let tensor = &*(info as *const ScatterMockTensor);
+                *out = tensor.shape.len();
+            }
+            std::ptr::null_mut()
+        }
+
+        unsafe extern "C" fn get_dims(
+            info: *const ort::OrtTensorTypeAndShapeInfo,
+            dim_values: *mut i64,
+            dim_values_length: usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let tensor = &*(info as *const ScatterMockTensor);
+                for (i, &dim) in tensor.shape.iter().take(dim_values_length).enumerate() {
+                    *dim_values.add(i) = dim;
+                }
+            }
+            std::ptr::null_mut()
+        }
+
+        unsafe extern "C" fn get_elem_type(
+            info: *const ort::OrtTensorTypeAndShapeInfo,
+            out: *mut ort::ONNXTensorElementDataType,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let tensor = &*(info as *const ScatterMockTensor);
+                *out = tensor.dtype;
+            }
+            std::ptr::null_mut()
+        }
+
+        unsafe extern "C" fn release_type_and_shape(_info: *mut ort::OrtTensorTypeAndShapeInfo) {}
+
+        unsafe extern "C" fn get_tensor_data(
+            value: *const ort::OrtValue,
+            out: *mut *const c_void,
+        ) -> ort::OrtStatusPtr {
+            unsafe {
+                let tensor = &*(value as *const ScatterMockTensor);
+                *out = tensor.data.cast_const();
+            }
+            std::ptr::null_mut()
+        }
+
+        let mut api: ort::OrtApi = unsafe { std::mem::zeroed() };
+        api.KernelContext_GetInput = Some(get_input);
+        api.KernelContext_GetOutput = Some(get_output);
+        api.IsTensor = Some(is_tensor);
+        api.GetTensorTypeAndShape = Some(get_type_and_shape);
+        api.GetDimensionsCount = Some(get_dims_count);
+        api.GetDimensions = Some(get_dims);
+        api.GetTensorElementType = Some(get_elem_type);
+        api.ReleaseTensorTypeAndShapeInfo = Some(release_type_and_shape);
+        api.GetTensorData = Some(get_tensor_data);
+        api
+    }
+
+    #[test]
+    fn can_gpu_scatter_kv_inplace_validates_alias_overlap_consumers_and_output() {
+        let dtype = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+        let shape = vec![1i64, 256, 4, 256];
+        let shape_i32 = [1i32, 256, 4, 256];
+        let bytes = 256 * 4 * 256;
+
+        let mut k_buf = PageAlignedBytes::zeroed(bytes);
+        let mut v_buf = PageAlignedBytes::zeroed(bytes);
+        let mut distinct_out_buf = PageAlignedBytes::zeroed(bytes);
+
+        let k_ref = TensorRef {
+            name: "past_k".into(),
+            source: Src::CtxInput,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let v_ref = TensorRef {
+            name: "past_v".into(),
+            source: Src::CtxInput,
+            ctx_index: 1,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let k_out = OutRef {
+            name: "present_k".into(),
+            external: true,
+            ctx_index: 0,
+            otype: dtype,
+        };
+        let v_out = OutRef {
+            name: "present_v".into(),
+            external: true,
+            ctx_index: 1,
+            otype: dtype,
+        };
+
+        let make_attn_node = || {
+            let mut attn = NodeDesc::new(
+                "PagedAttention".into(),
+                "com.microsoft".into(),
+                1,
+                CompileShapeSafety::Shapeless,
+            );
+            attn.inputs = vec![k_ref.clone(), v_ref.clone()];
+            attn.outputs = vec![k_out.clone(), v_out.clone()];
+            attn
+        };
+
+        let api = scatter_mock_api();
+        let stream = Stream::new_default_gpu();
+        let k_arr = Array::from_data_managed(
+            k_buf.as_ptr().cast(),
+            &shape_i32,
+            mlxsys::mlx_dtype__MLX_INT8,
+        );
+        let v_arr = Array::from_data_managed(
+            v_buf.as_ptr().cast(),
+            &shape_i32,
+            mlxsys::mlx_dtype__MLX_INT8,
+        );
+        assert_eq!(
+            unsafe { mlxsys::mlx_array_data_int8(k_arr.as_raw()) },
+            k_buf.as_ptr(),
+            "page-aligned host KV buffer must produce a zero-copy managed MLX view"
+        );
+
+        // 1. Accepted aligned alias with disjoint K/V caches and single consumer.
+        let mut mock_kctx = ScatterMockKctx {
+            inputs: vec![
+                ScatterMockTensor {
+                    data: k_buf.as_mut_ptr().cast(),
+                    shape: shape.clone(),
+                    dtype,
+                },
+                ScatterMockTensor {
+                    data: v_buf.as_mut_ptr().cast(),
+                    shape: shape.clone(),
+                    dtype,
+                },
+            ],
+            outputs: vec![
+                ScatterMockTensor {
+                    data: k_buf.as_mut_ptr().cast(),
+                    shape: shape.clone(),
+                    dtype,
+                },
+                ScatterMockTensor {
+                    data: v_buf.as_mut_ptr().cast(),
+                    shape: shape.clone(),
+                    dtype,
+                },
+            ],
+        };
+        let mut plan = Plan::new(vec![make_attn_node()]);
+        {
+            let ctx = TranslationContext::new(
+                &mut plan,
+                &api,
+                (&mut mock_kctx as *mut ScatterMockKctx).cast(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            assert!(
+                ctx.can_gpu_scatter_kv_inplace(&k_ref, k_arr.as_raw(), &[0, 3], Some(&k_out))
+                    .unwrap()
+            );
+            assert!(
+                ctx.can_gpu_scatter_kv_inplace(&v_ref, v_arr.as_raw(), &[0, 3], Some(&v_out))
+                    .unwrap()
+            );
+        }
+
+        // 2. Overlapping K/V host buffers must be rejected.
+        mock_kctx.inputs[1].data = unsafe { k_buf.as_mut_ptr().add(16384) }.cast();
+        mock_kctx.inputs[1].shape = vec![1, 128, 4, 256];
+        {
+            let ctx = TranslationContext::new(
+                &mut plan,
+                &api,
+                (&mut mock_kctx as *mut ScatterMockKctx).cast(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            assert!(
+                !ctx.can_gpu_scatter_kv_inplace(&k_ref, k_arr.as_raw(), &[0], Some(&k_out))
+                    .unwrap()
+            );
+        }
+
+        // 3. Non-aliased output buffer must be rejected.
+        mock_kctx.inputs[1].data = v_buf.as_mut_ptr().cast();
+        mock_kctx.inputs[1].shape = shape.clone();
+        mock_kctx.outputs[0].data = distinct_out_buf.as_mut_ptr().cast();
+        {
+            let ctx = TranslationContext::new(
+                &mut plan,
+                &api,
+                (&mut mock_kctx as *mut ScatterMockKctx).cast(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            assert!(
+                !ctx.can_gpu_scatter_kv_inplace(&k_ref, k_arr.as_raw(), &[0], Some(&k_out))
+                    .unwrap()
+            );
+        }
+
+        // 4. Additional consumer reading `past_k` in the same partition must be rejected.
+        mock_kctx.outputs[0].data = k_buf.as_mut_ptr().cast();
+        let mut extra_reader = NodeDesc::new(
+            "Identity".into(),
+            String::new(),
+            17,
+            CompileShapeSafety::Shapeless,
+        );
+        extra_reader.inputs = vec![k_ref.clone()];
+        extra_reader.outputs = vec![OutRef {
+            name: "copied_k".into(),
+            external: false,
+            ctx_index: 0,
+            otype: dtype,
+        }];
+        let mut multi_reader_plan = Plan::new(vec![make_attn_node(), extra_reader]);
+        {
+            let ctx = TranslationContext::new(
+                &mut multi_reader_plan,
+                &api,
+                (&mut mock_kctx as *mut ScatterMockKctx).cast(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            assert!(
+                !ctx.can_gpu_scatter_kv_inplace(&k_ref, k_arr.as_raw(), &[0], Some(&k_out))
+                    .unwrap()
+            );
+            // V still has a single consumer and stays eligible.
+            assert!(
+                ctx.can_gpu_scatter_kv_inplace(&v_ref, v_arr.as_raw(), &[0], Some(&v_out))
+                    .unwrap()
+            );
+        }
+
+        // 5. Additional internal consumer reading `present_k` must also be rejected.
+        let mut output_consumer = NodeDesc::new(
+            "Identity".into(),
+            String::new(),
+            17,
+            CompileShapeSafety::Shapeless,
+        );
+        output_consumer.inputs = vec![TensorRef {
+            name: "present_k".into(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        }];
+        let mut output_consumer_plan = Plan::new(vec![make_attn_node(), output_consumer]);
+        {
+            let ctx = TranslationContext::new(
+                &mut output_consumer_plan,
+                &api,
+                (&mut mock_kctx as *mut ScatterMockKctx).cast(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            assert!(
+                !ctx.can_gpu_scatter_kv_inplace(&k_ref, k_arr.as_raw(), &[0], Some(&k_out))
+                    .unwrap()
+            );
+        }
+
+        drop(k_arr);
+        drop(v_arr);
+    }
+
+    #[test]
+    fn finish_boundary_evaluates_retained_gpu_scatter_root_when_attention_output_is_unused() {
+        let dtype = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+        let shape = vec![1i64, 256, 4, 256];
+        let shape_i32 = [1i32, 256, 4, 256];
+        let bytes = 256 * 4 * 256;
+
+        let mut k_buf = PageAlignedBytes::zeroed(bytes);
+        let k_ref = TensorRef {
+            name: "past_k".into(),
+            source: Src::CtxInput,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let attn_out_ref = OutRef {
+            name: "unused_attn_out".into(),
+            external: false,
+            ctx_index: 0,
+            otype: ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        };
+        let k_out = OutRef {
+            name: "present_k".into(),
+            external: true,
+            ctx_index: 0,
+            otype: dtype,
+        };
+
+        let mut attn = NodeDesc::new(
+            "PagedAttention".into(),
+            "com.microsoft".into(),
+            1,
+            CompileShapeSafety::Shapeless,
+        );
+        attn.inputs = vec![k_ref.clone()];
+        attn.outputs = vec![attn_out_ref, k_out.clone()];
+
+        let api = scatter_mock_api();
+        let mut mock_kctx = ScatterMockKctx {
+            inputs: vec![ScatterMockTensor {
+                data: k_buf.as_mut_ptr().cast(),
+                shape: shape.clone(),
+                dtype,
+            }],
+            outputs: vec![ScatterMockTensor {
+                data: k_buf.as_mut_ptr().cast(),
+                shape,
+                dtype,
+            }],
+        };
+
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![attn]);
+        let nodes = std::mem::take(&mut plan.nodes);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            &api,
+            (&mut mock_kctx as *mut ScatterMockKctx).cast(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+
+        let k_arr = ctx.keep_runtime_input(k_buf.as_ptr().cast(), &shape_i32, dtype);
+        assert_eq!(
+            unsafe { mlxsys::mlx_array_data_int8(k_arr) },
+            k_buf.as_ptr(),
+            "page-aligned host KV buffer must produce a zero-copy managed MLX view"
+        );
+        assert!(
+            ctx.can_gpu_scatter_kv_inplace(&k_ref, k_arr, &[0], Some(&k_out))
+                .unwrap()
+        );
+
+        // Build a real lazy GPU kernel that writes sentinel bytes in-place into the aliased KV
+        // cache and produces an unused attention output tensor as the scatter root.
+        let name = std::ffi::CString::new("ort_test_inplace_kv_scatter_root").unwrap();
+        let in_name = std::ffi::CString::new("kv").unwrap();
+        let out_name = std::ffi::CString::new("attn").unwrap();
+        let source = std::ffi::CString::new(
+            "device int8_t* dst = const_cast<device int8_t*>(kv); \
+             dst[0] = 42; \
+             dst[1024] = -17; \
+             attn[0] = 1.0f;",
+        )
+        .unwrap();
+        let header = std::ffi::CString::new("").unwrap();
+        let mut in_ptrs = [in_name.as_ptr()];
+        let mut out_ptrs = [out_name.as_ptr()];
+        let in_names = unsafe { mlxsys::mlx_vector_string_new_data(in_ptrs.as_mut_ptr(), 1) };
+        let out_names = unsafe { mlxsys::mlx_vector_string_new_data(out_ptrs.as_mut_ptr(), 1) };
+        let kernel = unsafe {
+            mlxsys::mlx_fast_metal_kernel_new(
+                name.as_ptr(),
+                in_names,
+                out_names,
+                source.as_ptr(),
+                header.as_ptr(),
+                true,
+                false,
+            )
+        };
+        let cfg = unsafe { mlxsys::mlx_fast_metal_kernel_config_new() };
+        unsafe {
+            assert_eq!(
+                mlxsys::mlx_fast_metal_kernel_config_add_output_arg(
+                    cfg,
+                    [1i32].as_ptr(),
+                    1,
+                    mlxsys::mlx_dtype__MLX_FLOAT32,
+                ),
+                0
+            );
+            assert_eq!(
+                mlxsys::mlx_fast_metal_kernel_config_set_grid(cfg, 1, 1, 1),
+                0
+            );
+            assert_eq!(
+                mlxsys::mlx_fast_metal_kernel_config_set_thread_group(cfg, 1, 1, 1),
+                0
+            );
+        }
+        let mut inputs = VectorArray::new();
+        inputs.append(k_arr);
+        let mut raw_outputs = unsafe { mlxsys::mlx_vector_array_new() };
+        let rc = unsafe {
+            mlxsys::mlx_fast_metal_kernel_apply(
+                &mut raw_outputs,
+                kernel,
+                inputs.as_raw(),
+                cfg,
+                stream.as_raw(),
+            )
+        };
+        unsafe {
+            mlxsys::mlx_fast_metal_kernel_config_free(cfg);
+            mlxsys::mlx_fast_metal_kernel_free(kernel);
+            mlxsys::mlx_vector_string_free(in_names);
+            mlxsys::mlx_vector_string_free(out_names);
+        }
+        assert_eq!(rc, 0);
+        let mut root_raw = unsafe { mlxsys::mlx_array_new() };
+        assert_eq!(
+            unsafe { mlxsys::mlx_vector_array_get(&mut root_raw, raw_outputs, 0) },
+            0
+        );
+        unsafe { mlxsys::mlx_vector_array_free(raw_outputs) };
+        let scatter_root = ctx.keep(Array::from_raw(root_raw));
+
+        ctx.mark_gpu_scattered_kv(&k_ref, k_arr, Some(&k_out), scatter_root)
+            .unwrap();
+        // Bind the unused internal attention output and aliased cache output in `env`; neither is
+        // collected into `ext` (`unused_attn_out` is internal and `present_k` is in
+        // `patched_alias_outputs`), so `finish_boundary` must still evaluate `gpu_scatter_roots`.
+        ctx.env.insert("unused_attn_out".into(), scatter_root);
+        ctx.env.insert("present_k".into(), k_arr);
+
+        assert_eq!(k_buf.slice()[0], 0);
+        assert_eq!(k_buf.slice()[1024], 0);
+
+        ctx.finish_boundary(&nodes).unwrap();
+        assert!(ctx.outputs_mutated);
+        assert_eq!(k_buf.slice()[0], 42);
+        assert_eq!(k_buf.slice()[1024], -17);
+
+        drop(ctx);
+        plan.nodes = nodes;
+    }
 }
