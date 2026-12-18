@@ -267,6 +267,8 @@ fn main() {
     // EP-local MLX C++ primitives (src/*.cpp). They link against the same libmlx.
     println!("cargo:rerun-if-changed=src/exact_qgemv.cpp");
     println!("cargo:rerun-if-changed=src/decode_attention.cpp");
+    println!("cargo:rerun-if-changed=src/gdn_direct.cpp");
+    println!("cargo:rerun-if-changed=src/ops/gdn_direct.metal");
     println!("cargo:rerun-if-changed=src/nax_support.hpp");
     println!("cargo:rerun-if-changed=src/int8_paged_nax.cpp");
     println!("cargo:rerun-if-changed=src/ops/paged_attention_int8_nax.metal");
@@ -275,6 +277,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SDKROOT");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rustc-check-cfg=cfg(has_metal4_nax)");
+    compile_metallib(&out, "src/ops/gdn_direct.metal", "gdn_direct", None);
     let has_metal4_nax = probe_metal4_nax();
     if has_metal4_nax {
         compile_metal4_metallib(
@@ -290,6 +293,7 @@ fn main() {
         .std("c++20")
         .file("src/exact_qgemv.cpp")
         .file("src/decode_attention.cpp")
+        .file("src/gdn_direct.cpp")
         .file("src/int8_paged_nax.cpp")
         .file("src/nax_matmul.cpp")
         .include(&out)

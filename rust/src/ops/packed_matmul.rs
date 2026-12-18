@@ -1918,6 +1918,7 @@ mod tests {
                 }],
                 subgraphs: Vec::new(),
                 qdq: None,
+                gdn_updates_cols: None,
                 lut4: None,
                 packed_weight: None,
             };

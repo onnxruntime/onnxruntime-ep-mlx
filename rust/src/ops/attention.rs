@@ -5688,6 +5688,7 @@ mod tests {
                 qdq: None,
                 lut4: None,
                 packed_weight: None,
+                gdn_updates_cols: None,
             };
             paged_attention_op(&mut ctx, &node).unwrap();
             let out = ctx.resolve(&iref("out")).unwrap();
@@ -5772,6 +5773,7 @@ mod tests {
             qdq: None,
             lut4: None,
             packed_weight: None,
+            gdn_updates_cols: None,
         };
         let mut plan = Plan::new(vec![reshape_node]);
         // Simulate eager `Plan::execute()` temporarily taking `plan.nodes`.
@@ -5842,6 +5844,7 @@ mod tests {
             qdq: None,
             lut4: None,
             packed_weight: None,
+            gdn_updates_cols: None,
         };
         validate_rotary_positions(&mut ctx, &rope_node).unwrap();
 

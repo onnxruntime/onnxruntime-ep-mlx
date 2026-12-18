@@ -2046,7 +2046,7 @@ pub fn register(registry: &mut OpRegistry) {
     });
     registry.register_shape_keyed(
         OpRegistration {
-            semantic_state: crate::registry::SemanticState::Unknown,
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "com.microsoft",
             op_type: "GatedRMSNorm",
             min_opset: K_ANY_OPSET,

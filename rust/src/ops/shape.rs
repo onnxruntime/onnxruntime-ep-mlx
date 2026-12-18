@@ -121,6 +121,44 @@ fn gather_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError>
     if super::packed::execute(ctx, n)? {
         return Ok(());
     }
+    let idx_host_eligible = match n.inputs[1].source {
+        Src::Absent => false,
+        Src::Initializer => true,
+        Src::Intermediate => {
+            ctx.host_i64(&n.inputs[1]).is_some() && (!ctx.is_capturing() || n.inputs[1].shape_const)
+        }
+        Src::CtxInput => n.inputs[1].constant || n.inputs[1].shape_const || !ctx.is_capturing(),
+    };
+    if n.outputs[0].otype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
+        && int_attr(n, "axis", 0) == 0
+        && let Some(host_data) = ctx.host_i64(&n.inputs[0]).map(<[i64]>::to_vec)
+        && ctx.tensor_shape(&n.inputs[0])?.len() == 1
+        && idx_host_eligible
+    {
+        let idx_shape = ctx.tensor_shape(&n.inputs[1])?;
+        if let Ok(idx_shape_i32) = idx_shape
+            .iter()
+            .map(|&d| i32::try_from(d))
+            .collect::<Result<Vec<i32>, _>>()
+        {
+            let indices = ctx.read_ints_eval(&n.inputs[1])?;
+            let dim = host_data.len() as i64;
+            let mut gathered = Vec::with_capacity(indices.len());
+            let mut in_bounds = true;
+            for &raw in &indices {
+                let norm = if raw < 0 { raw + dim } else { raw };
+                if norm < 0 || norm >= dim {
+                    in_bounds = false;
+                    break;
+                }
+                gathered.push(host_data[norm as usize]);
+            }
+            if in_bounds {
+                ctx.bind_host_i64(&n.outputs[0], gathered, &idx_shape_i32);
+                return Ok(());
+            }
+        }
+    }
     let data = ctx.resolve(&n.inputs[0])?;
     let indices = ctx.resolve(&n.inputs[1])?;
     let rank = ctx.ndim(data) as i32;
@@ -2108,8 +2146,7 @@ fn range_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> 
             values
                 .push(i64::try_from(value).map_err(|_| "MLX Range: integer output exceeds int64")?);
         }
-        let out = ctx.from_host_i64(&values, &[count as i32]);
-        ctx.bind(&n.outputs[0], out);
+        ctx.bind_host_i64(&n.outputs[0], values, &[count as i32]);
         return Ok(());
     }
     let start = read_range_scalar(ctx, n, 0)?;
@@ -2204,8 +2241,7 @@ fn shape_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> 
     let result: Vec<i64> = (start..end).map(|i| input_shape[i as usize]).collect();
     let length = i32::try_from(result.len())
         .map_err(|_| "MLX Shape: output length exceeds native i32 shape range".to_string())?;
-    let out = ctx.from_host_i64(&result, &[length]);
-    ctx.bind(&n.outputs[0], out);
+    ctx.bind_host_i64(&n.outputs[0], result, &[length]);
     Ok(())
 }
 
@@ -2222,8 +2258,7 @@ fn size_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
                 .ok_or_else(|| "MLX Size: element count exceeds int64".to_string())
         })?
     };
-    let out = ctx.from_host_i64(&[size], &[]);
-    ctx.bind(&n.outputs[0], out);
+    ctx.bind_host_i64(&n.outputs[0], vec![size], &[]);
     Ok(())
 }
 

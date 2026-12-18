@@ -449,6 +449,13 @@ fn build_graph(
             node.node_id = metadata.ort_node_id;
             node.name = metadata.name.clone();
         }
+        if node.op_type == "GatedDeltaNet"
+            && let Some(info) = view.output_info(2)
+            && info.shape.len() == 2
+            && info.shape[1] > 0
+        {
+            node.gdn_updates_cols = Some(info.shape[1]);
+        }
         unsafe { collect_attributes(api, raw, &mut node) };
         let _span = tracer.op_span(
             &node,

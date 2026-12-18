@@ -149,8 +149,6 @@ impl Array {
     }
 
     /// Wrap owned immutable host storage, retaining it until MLX releases the buffer.
-    /// A mapped file window is imported whole (page-aligned, so Metal does not copy) and the
-    /// tensor becomes a byte-offset view of it; heap storage keeps MLX's alignment-dependent path.
     pub fn from_owned_data(
         storage: std::sync::Arc<crate::host_bytes::HostBytes>,
         shape: &[i32],

@@ -1856,7 +1856,7 @@ pub fn is_mlx_numeric(t: ort::ONNXTensorElementDataType) -> bool {
 /// Dtypes the pure data-movement ops carry end-to-end (every case CopyOut can memcpy). Port of
 /// `IsMovableType`.
 ///
-/// float64 is included: these ops never do arithmetic, `copy_out_raw_delta` sizes every memcpy from
+/// float64 is included: these ops never do arithmetic, `PendingCopyBatch` sizes every memcpy from
 /// the MLX array's own `itemsize`, and MLX's CPU backend carries fp64 through gather/reshape/concat
 /// unchanged. GetCapability isolates the resulting fp64 nodes into their own cluster, which runs on
 /// an MLX CPU stream.
