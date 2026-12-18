@@ -205,17 +205,26 @@ def test_nonzero_actual_eager_and_adjacent_compiled_routes(tmp_path):
              "ONNXRUNTIME_EP_MLX_NO_PREFILL_COMPILE": "0"},
         check=True, timeout=120,
     )
-    paths = [event["args"] for event in json.loads(trace.read_text())
-             if event.get("cat") == "ep.path"]
+    raw = json.loads(trace.read_text())
+    paths = [event["args"] for event in raw if event.get("cat") == "ep.path"]
     nonzero = [event for event in paths if "NonZero" in event.get("ops", "").split(",")]
     assert len(nonzero) == 27
     assert all(event["path"] == "eager" for event in nonzero)
     assert any(event.get("ops", "").split(",").count("NonZero") == 2 for event in nonzero)
-    for operation in ["Neg", "Transpose"]:
-        adjacent = [event for event in paths if operation in event.get("ops", "").split(",")]
-        assert adjacent
-        assert any(event["path"] == "general" and event["cache"] == "HIT" for event in adjacent)
-        assert all("NonZero" not in event.get("ops", "").split(",") for event in adjacent)
+    crossing = [
+        event for event in nonzero
+        if {"Neg", "Transpose"} <= set(event.get("ops", "").split(","))
+    ]
+    assert len(crossing) == 9
+    assert len({event["partition_id"] for event in crossing}) == 1
+    regions = [
+        event for event in raw
+        if event.get("cat") == "ep.region"
+        and event["args"]["partition_id"] == crossing[0]["partition_id"]
+    ]
+    assert len(regions) == 18
+    assert all(event["name"] == "mlx.region[general]" for event in regions)
+    assert {event["args"]["region_id"] for event in regions if event["args"]["cache"] == "HIT"} == {0, 1}
 
 
 def test_nonzero_invalid_runtime_geometry_recovers():

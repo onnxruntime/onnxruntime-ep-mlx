@@ -536,10 +536,14 @@ def test_inverse_actual_eager_and_neighbor_routes(tmp_path):
              "ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE": "0",
              "ONNXRUNTIME_EP_MLX_NO_PREFILL_COMPILE": "0"},
         check=True, timeout=120)
-    paths = [e["args"] for e in json.loads(trace.read_text()) if e.get("cat") == "ep.path"]
+    raw = json.loads(trace.read_text())
+    paths = [e["args"] for e in raw if e.get("cat") == "ep.path"]
     inverses = [e for e in paths
                 if set(e.get("ops", "").split(",")) & {"Inverse", "If", "Loop", "Scan"}]
     assert inverses and all(e["path"] == "eager" for e in inverses)
-    neighbors = [e for e in paths if e.get("ops") == "Neg"]
-    assert neighbors
-    assert any(e["path"] == "general" and e["cache"] == "HIT" for e in neighbors)
+    crossing_ids = {e["partition_id"] for e in inverses if "Neg" in e.get("ops", "").split(",")}
+    assert crossing_ids
+    regions = [e for e in raw
+               if e.get("cat") == "ep.region" and e["args"]["partition_id"] in crossing_ids]
+    assert regions and all(e["name"] == "mlx.region[general]" for e in regions)
+    assert {e["args"]["region_id"] for e in regions if e["args"]["cache"] == "HIT"} == {0, 1}

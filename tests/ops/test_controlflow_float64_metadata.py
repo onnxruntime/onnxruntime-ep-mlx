@@ -249,10 +249,19 @@ def test_metadata_control_flow_eager_boundary_preserves_general_neighbors(tmp_pa
              "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0", "ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE": "0"},
         check=True, timeout=120,
     )
-    events = [event["args"] for event in json.loads(trace.read_text()) if event.get("cat") == "ep.path"]
-    control_paths = [event["path"] for event in events if "If" in event["ops"].split(",")]
-    assert control_paths == ["eager"] * 3, control_paths
-    for neighbor in ["Add", "Mul"]:
-        paths = [event for event in events if neighbor in event["ops"].split(",")]
-        assert [event["path"] for event in paths] == ["general"] * 3, paths
-        assert paths[1]["cache"] == "HIT", paths
+    raw = json.loads(trace.read_text())
+    events = [event["args"] for event in raw if event.get("cat") == "ep.path"]
+    control = [event for event in events if "If" in event["ops"].split(",")]
+    assert [event["path"] for event in control] == ["eager"] * 3, control
+    assert all("Mul" in event["ops"].split(",") for event in control), control
+    control_ids = {event["partition_id"] for event in control}
+    assert len(control_ids) == 1, control
+    adds = [event for event in events if event["ops"] == "Add"]
+    assert [event["path"] for event in adds] == ["general"] * 3, adds
+    assert [event["cache"] for event in adds] == ["MISS", "HIT", "HIT"], adds
+    mul_regions = [
+        event for event in raw
+        if event.get("cat") == "ep.region" and event["args"]["partition_id"] in control_ids
+    ]
+    assert [event["name"] for event in mul_regions] == ["mlx.region[general]"] * 3, mul_regions
+    assert [event["args"]["cache"] for event in mul_regions] == ["MISS", "HIT", "HIT"], mul_regions

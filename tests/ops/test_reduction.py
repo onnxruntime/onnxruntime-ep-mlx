@@ -854,38 +854,30 @@ def test_cumsum_failures_do_not_abort_host() -> None:
                 if name
             )
 
-        gqa_decode_events = [
+        decoder_events = [
             event
             for event in trace_events
-            if event.get("name") == "mlx.compute[decode]"
-            and event.get("args", {}).get("path") == "decode"
+            if event.get("name", "").startswith("mlx.compute[")
             and "decoder_shape_safety_gqa" in partition_names(event)
         ]
-        assert [event["args"].get("cache") for event in gqa_decode_events] == [
-            "MISS",
-            "HIT",
-        ], (
-            "the exact 7-input GQA partition must compile shapeless at T=4 and replay at T=7: "
-            f"{gqa_decode_events}"
-        )
+        assert len(decoder_events) == 2, decoder_events
         assert len(
-            {event["args"].get("partition_id") for event in gqa_decode_events}
+            {event["args"].get("partition_id") for event in decoder_events}
         ) == 1
         core = {
             "decoder_shape_safety_gqa": "GroupQueryAttention",
             "decoder_shape_safety_tokens": "Reshape",
             "decoder_shape_safety_router": "MatMul",
+            "decoder_shape_safety_qmoe": "QMoE",
         }
         assert all(
-            core.items() <= dict(zip(partition_names(event), partition_ops(event), strict=True)).items()
-            and all(
-                name in core or op in {"Cast", "Unsqueeze", "Sub"}
-                for name, op in zip(partition_names(event), partition_ops(event), strict=True)
-            )
-            for event in gqa_decode_events
+            event.get("name") == "mlx.compute[eager]"
+            and event["args"].get("path") == "eager"
+            and core.items() <= dict(zip(partition_names(event), partition_ops(event), strict=True)).items()
+            for event in decoder_events
         ), (
-            "decode region must contain the named GQA core with only shapeless Cast/Unsqueeze/Sub "
-            f"neighbours; geometry-dependent emitters remain outside: {gqa_decode_events}"
+            "connected GQA/QMoE claim must stay off shapeless decode so QMoE's internal Slice "
+            f"cannot enter shapeless capture: {decoder_events}"
         )
 
         cumsum_compute_events = [
@@ -908,47 +900,36 @@ def test_cumsum_failures_do_not_abort_host() -> None:
         assert all(
             event.get("name") == "mlx.compute[general]"
             and event["args"].get("path") == "general"
-            and set(partition_names(event))
-            == {
-                "decoder_shape_safety_cumsum",
-                "decoder_shape_safety_slice",
-            }
-            and set(partition_ops(event)) == {"CumSum", "Slice"}
+            and {"decoder_shape_safety_cumsum", "decoder_shape_safety_slice"}
+            <= set(partition_names(event))
+            and {"CumSum", "Slice"} <= set(partition_ops(event))
             for event in cumsum_compute_events
         ), (
-            "CumSum and its adjacent runtime-parameter Slice must share one correctly coloured "
-            f"value-guarded shape-keyed partition on both T=4 and T=7: {cumsum_compute_events}"
+            "CumSum and its adjacent runtime-parameter Slice must share one shape-keyed general "
+            f"claim on both T=4 and T=7 without entering shapeless decode: {cumsum_compute_events}"
         )
-
-        qmoe_events = [
+        assert not [
             event
             for event in trace_events
-            if event.get("name") == "mlx.compute[general]"
-            and partition_names(event) == ("decoder_shape_safety_qmoe",)
-        ]
-        assert [event["args"].get("cache") for event in qmoe_events] == [
-            "MISS",
-            "HIT",
-        ], (
-            "QMoE's internal Slice emitter must be an isolated shape-keyed partition and reuse "
-            f"its unchanged [1,8] shape at T=7: {qmoe_events}"
-        )
-        assert all(partition_ops(event) == ("QMoE",) for event in qmoe_events), (
-            "QMoE must not merge with shapeless neighbours: "
-            f"{qmoe_events}"
-        )
+            if event.get("name") == "mlx.compute[decode]"
+            and (
+                set(partition_names(event))
+                & {
+                    "decoder_shape_safety_cumsum",
+                    "decoder_shape_safety_slice",
+                    "decoder_shape_safety_qmoe",
+                }
+            )
+        ], trace_events
         assert len(
             {event["args"].get("partition_id") for event in cumsum_compute_events}
         ) == 1
-        assert len(
-            {event["args"].get("partition_id") for event in qmoe_events}
-        ) == 1
         assert (
             cumsum_compute_events[0]["args"].get("partition_id")
-            != qmoe_events[0]["args"].get("partition_id")
+            != decoder_events[0]["args"].get("partition_id")
         ), (
-            "CumSum/Slice and QMoE must remain distinct compile-class partitions: "
-            f"{cumsum_compute_events}, {qmoe_events}"
+            "attention-bias CumSum/Slice and decoder GQA/QMoE claims must stay distinct: "
+            f"{cumsum_compute_events}, {decoder_events}"
         )
     finally:
         trace_path.unlink(missing_ok=True)

@@ -108,19 +108,29 @@ def test_random_key_actual_routes(tmp_path):
         env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace)},
         check=True, timeout=120,
     )
-    paths = [event["args"] for event in json.loads(trace.read_text())
-             if event.get("cat") == "ep.path"]
+    raw = json.loads(trace.read_text())
+    paths = [event["args"] for event in raw if event.get("cat") == "ep.path"]
     for op in OPS:
         events = [event for event in paths if op in event.get("ops", "").split(",")]
         assert sum(event["path"] == "eager" for event in events) == 12
         assert [event["cache"] for event in events if event["path"] == "general"] == [
             "MISS", "HIT", "HIT", "HIT",
         ]
-    adds = [event for event in paths
-            if event.get("ops", "").split(",") == ["Add"] and event["path"] == "general"]
+    eager_ids = {
+        event["partition_id"] for event in paths
+        if event["path"] == "eager" and (set(event.get("ops", "").split(",")) & set(OPS))
+    }
+    adds = [
+        event for event in raw
+        if event.get("cat") == "ep.region" and event["args"]["partition_id"] in eager_ids
+    ]
     assert len(adds) == 24
-    assert sum(event["cache"] == "MISS" for event in adds) == 6
-    assert sum(event["cache"] == "HIT" for event in adds) == 18
+    assert all(
+        event["name"] == "mlx.region[general]" and event["args"]["nodes"] == 1
+        for event in adds
+    )
+    assert sum(event["args"]["cache"] == "MISS" for event in adds) == 6
+    assert sum(event["args"]["cache"] == "HIT" for event in adds) == 18
 
 
 @pytest.mark.parametrize("eager", [False, True], ids=["default", "eager"])
@@ -164,10 +174,17 @@ def test_random_nested_actual_routes(tmp_path):
         env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace)},
         check=True, timeout=120,
     )
-    paths = [event["args"] for event in json.loads(trace.read_text())
-             if event.get("cat") == "ep.path"]
+    raw = json.loads(trace.read_text())
+    paths = [event["args"] for event in raw if event.get("cat") == "ep.path"]
     parents = [event for event in paths if "If" in event.get("ops", "").split(",")]
     assert len(parents) == 8 and all(event["path"] == "eager" for event in parents)
-    adds = [event for event in paths
-            if event.get("ops", "").split(",") == ["Add"] and event["path"] == "general"]
-    assert [event["cache"] for event in adds] == ["MISS", "HIT", "HIT", "HIT"]
+    assert all("Add" in event.get("ops", "").split(",") for event in parents)
+    parent_ids = {event["partition_id"] for event in parents}
+    adds = [
+        event for event in raw
+        if event.get("cat") == "ep.region" and event["args"]["partition_id"] in parent_ids
+    ]
+    assert [event["name"] for event in adds] == ["mlx.region[general]"] * 4
+    assert all(event["args"]["nodes"] == 1 for event in adds)
+    assert [event["args"]["cache"] for event in adds] == ["MISS", "HIT", "HIT", "HIT"]
+    assert len({event["args"]["partition_id"] for event in adds}) == 1

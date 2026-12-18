@@ -74,12 +74,9 @@ def test_interleaved_eager_regions_preserve_native_coverage(
         if event.get("args", {}).get("provider") == "MLXExecutionProvider"
         and event.get("name", "").endswith("_kernel_time")
     ]
-    # Five executions keep Range/Tile values live. Eager execution needs one
-    # native region, while capture retains its stricter operation boundaries.
-    if no_compile:
-        assert len(kernels) == 5, len(kernels)
-    else:
-        assert len(kernels) > 5, len(kernels)
+    # Five executions keep Range/Tile values live inside one native MLX claim
+    # under both eager and regional-capture modes.
+    assert len(kernels) == 5, len(kernels)
 
     if no_compile:
         # Changing the diagnostic switch after construction must not capture
