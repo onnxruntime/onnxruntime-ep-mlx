@@ -23,7 +23,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -45,29 +45,33 @@ const VECTOR_BODY: &str = r#"
     uint lane = thread_index_in_simdgroup;
     uint partition = TWO_PASS ? threadgroup_position_in_grid.z : sg;
     uint kh = h / (H / KV);
-    int past = position[0], total = past + (CAUSAL ? int(row) + 1 : NQ);
+    int past = position[0], nq = position[1];
+    int total = past + (CAUSAL ? int(row) + 1 : nq);
+    int start = WINDOW > 0 ? max(0, past + int(row) - (WINDOW - 1)) : 0;
+    int base_i = (start / PARTITIONS) * PARTITIONS + int(partition);
+    if (base_i < start) base_i += PARTITIONS;
     float q[E], o[E];
     for (int j = 0; j < E; ++j) {
-        q[j] = as_type<float>(SCALE_BITS) * float(query[(h * NQ + row) * D + lane * E + j]);
+        q[j] = as_type<float>(SCALE_BITS) * float(query[(h * nq + row) * D + lane * E + j]);
         o[j] = 0.0f;
     }
     float maximum = -FLT_MAX, sum = 0.0f;
-    for (int i = partition; i < total; i += PARTITIONS) {
+    for (int i = base_i; i < total; i += PARTITIONS) {
         size_t offset = 0;
-        if (i < past) {
-            int physical = table[B * MAX_BLOCKS + i / BLOCK];
-            offset = ((size_t(physical) * BLOCK + i % BLOCK) * KV + kh) * D;
-        }
         int source_row = i - past;
-        if (i < past)
-            for (int j = 0; j < NQ; ++j)
-                if (position[j + 1] >= 0 && int(offset / (KV * D)) == position[j + 1])
+        if (i < past) {
+            int physical = table[position[3] * position[2] + i / BLOCK];
+            int slot = physical * BLOCK + i % BLOCK;
+            offset = (size_t(slot) * KV + kh) * D;
+            for (int j = 0; j < position[4]; ++j)
+                if (position[j + 5] == slot)
                     source_row = j;
+        }
         bool patched = source_row >= 0;
         float score = 0.0f;
         for (int j = 0; j < E; ++j) {
             uint d = lane * E + j;
-            float k = !patched ? float(keys[offset + d]) : float(new_key[(kh * NQ + source_row) * D + d]);
+            float k = !patched ? float(keys[offset + d]) : float(new_key[(kh * nq + source_row) * D + d]);
             score += q[j] * k;
         }
         score = simd_sum(score);
@@ -77,7 +81,7 @@ const VECTOR_BODY: &str = r#"
         sum = sum * factor + weight;
         for (int j = 0; j < E; ++j) {
             uint d = lane * E + j;
-            float v = !patched ? float(values[offset + d]) : float(new_value[(kh * NQ + source_row) * D + d]);
+            float v = !patched ? float(values[offset + d]) : float(new_value[(kh * nq + source_row) * D + d]);
             o[j] = o[j] * factor + weight * v;
         }
     }
@@ -103,11 +107,11 @@ const VECTOR_REDUCE: &str = r#"
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (lane == 0)
-        for (int j = 0; j < E; ++j) output[(h * NQ + row) * D + sg * E + j] = T(o[j]);
+        for (int j = 0; j < E; ++j) output[(h * nq + row) * D + sg * E + j] = T(o[j]);
 "#;
 
 const VECTOR_PARTIALS: &str = r#"
-    size_t index = (h * NQ + row) * PARTITIONS + partition;
+    size_t index = (h * nq + row) * PARTITIONS + partition;
     if (lane == 0) {
         partial_sums[index] = sum;
         partial_maxima[index] = maximum;
@@ -122,7 +126,8 @@ const PARTIALS_REDUCE: &str = r#"
     uint row = threadgroup_position_in_grid.y;
     uint sg = simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
-    size_t base = (h * NQ + row) * PARTITIONS;
+    int nq = position[1];
+    size_t base = (h * nq + row) * PARTITIONS;
     float o[E] = {0};
     threadgroup float outputs[BN * BD];
     float sum = 0.0f, maximum = -FLT_MAX;
@@ -148,7 +153,7 @@ const PARTIALS_REDUCE: &str = r#"
     }
     if (lane == 0)
         for (int j = 0; j < E; ++j)
-            output[(h * NQ + row) * D + sg * E + j] = T(o[j]);
+            output[(h * nq + row) * D + sg * E + j] = T(o[j]);
 "#;
 
 fn architecture(ctx: &TranslationContext) -> Result<u8, MlxError> {
@@ -191,7 +196,9 @@ fn partitions(architecture: u8, length: i32, queries: i32) -> i32 {
     // Match the FP32 dense fallback, whose KV heads have already been repeated.
     match architecture {
         b's' if length >= 1024 => {
-            if length <= 1024 || queries <= 4 {
+            if queries > 8 && length <= 4096 {
+                32
+            } else if length <= 1024 || queries <= 4 {
                 64
             } else if length <= 8192 {
                 128
@@ -219,19 +226,7 @@ fn partitions(architecture: u8, length: i32, queries: i32) -> i32 {
 }
 
 pub(super) fn gpu_stream(ctx: &TranslationContext) -> Result<bool, MlxError> {
-    let mut device = unsafe { mlx::mlx_device_new() };
-    let mut kind = mlx::mlx_device_type__MLX_CPU;
-    let mut rc = unsafe { mlx::mlx_stream_get_device(&mut device, ctx.stream()) };
-    if rc == 0 {
-        rc = unsafe { mlx::mlx_device_get_type(&mut kind, device) };
-    }
-    unsafe { mlx::mlx_device_free(device) };
-    if rc != 0 {
-        return Err(format!(
-            "PagedAttention: cannot inspect MLX stream device (status {rc}); verify MLX runtime and stream initialization"
-        ));
-    }
-    Ok(kind == mlx::mlx_device_type__MLX_GPU)
+    ctx.is_gpu_stream()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,12 +242,18 @@ pub(super) fn vector(
     queries: i32,
     length: i32,
     causal: bool,
+    window: i32,
     scale: f32,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let partitions = if length < 1024 {
+    let effective_len = if window > 0 {
+        length.min(window.saturating_add(queries - 1))
+    } else {
+        length
+    };
+    let partitions = if effective_len < 1024 {
         0
     } else {
-        partitions(architecture(ctx)?, length, queries)
+        partitions(architecture(ctx)?, effective_len, queries)
     };
     let two_pass = partitions > 0;
     let templates = [
@@ -260,10 +261,8 @@ pub(super) fn vector(
         (c"KV", kv_heads),
         (c"D", head),
         (c"BLOCK", block),
-        (c"MAX_BLOCKS", max_blocks),
-        (c"B", batch),
-        (c"NQ", queries),
         (c"CAUSAL", i32::from(causal)),
+        (c"WINDOW", window.max(0)),
         (c"TWO_PASS", i32::from(two_pass)),
         (c"PARTITIONS", if two_pass { partitions } else { 32 }),
         (c"SCALE_BITS", scale.to_bits() as i32),
@@ -298,18 +297,17 @@ pub(super) fn vector(
             ),
         ];
     }
-    let source = format!(
-        "{VECTOR_BODY}{}",
-        if two_pass {
-            VECTOR_PARTIALS
-        } else {
-            VECTOR_REDUCE
-        }
-    );
+    static VECTOR_TWO_PASS_SRC: OnceLock<String> = OnceLock::new();
+    static VECTOR_ONE_PASS_SRC: OnceLock<String> = OnceLock::new();
+    let source = if two_pass {
+        VECTOR_TWO_PASS_SRC.get_or_init(|| format!("{VECTOR_BODY}{VECTOR_PARTIALS}"))
+    } else {
+        VECTOR_ONE_PASS_SRC.get_or_init(|| format!("{VECTOR_BODY}{VECTOR_REDUCE}"))
+    };
     let results = dispatch(
         ctx,
         c"onnxrt_mlx_paged_vector",
-        &source,
+        source,
         &names,
         arrays,
         &templates,
@@ -328,17 +326,19 @@ pub(super) fn vector(
     if !two_pass {
         return Ok(results[0]);
     }
+    let reduce_inputs = [results[0], results[1], results[2], arrays[6]];
     let reduced = dispatch(
         ctx,
         c"onnxrt_mlx_paged_vector_reduce",
         PARTIALS_REDUCE,
-        &["partials", "sums", "maxima"],
-        &results,
+        &["partials", "sums", "maxima", "position"],
+        &reduce_inputs,
         &templates,
         &[("output", shape, mlx::mlx_dtype__MLX_FLOAT16)],
         [heads * 1024, queries, 1],
         [1024, 1, 1],
     )?;
+    let _ = (max_blocks, batch);
     Ok(reduced[0])
 }
 
@@ -2418,7 +2418,11 @@ fn c_error_string(buf: &[std::ffi::c_char]) -> String {
 
 /// Return true when the active stream is a GPU with Metal 4.0 NAX support compiled in.
 pub(super) fn supports_metal4_nax(ctx: &TranslationContext) -> bool {
-    gpu_stream(ctx).unwrap_or(false) && unsafe { onnxrt_mlx_supports_metal4_nax(ctx.stream()) != 0 }
+    if !gpu_stream(ctx).unwrap_or(false) {
+        return false;
+    }
+    static NAX_SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *NAX_SUPPORTED.get_or_init(|| unsafe { onnxrt_mlx_supports_metal4_nax(ctx.stream()) != 0 })
 }
 
 fn prepare_nax_inputs(
@@ -3235,28 +3239,16 @@ fn dispatch_with_header(
     grid: [i32; 3],
     group: [i32; 3],
 ) -> Result<Vec<mlx::mlx_array>, MlxError> {
-    let names = super::selective_scan::VecString::new(input_names)?;
-    let outputs = super::selective_scan::VecString::new(
-        &specs.iter().map(|spec| spec.0).collect::<Vec<_>>(),
+    let output_names = specs.iter().map(|spec| spec.0).collect::<Vec<_>>();
+    let kernel = crate::mlx::metal::cached_fast_metal_kernel(
+        name,
+        input_names,
+        &output_names,
+        source,
+        header,
+        true,
+        false,
     )?;
-    let source = CString::new(source).unwrap();
-    let header = CString::new(header).unwrap();
-    let kernel = unsafe {
-        mlx::mlx_fast_metal_kernel_new(
-            name.as_ptr(),
-            names.as_raw(),
-            outputs.as_raw(),
-            source.as_ptr(),
-            header.as_ptr(),
-            true,
-            false,
-        )
-    };
-    if kernel.ctx.is_null() {
-        return Err(
-            "PagedAttention: cannot construct direct Metal kernel; verify Metal support".into(),
-        );
-    }
     let config = unsafe { mlx::mlx_fast_metal_kernel_config_new() };
     let mut rc = unsafe {
         mlx::mlx_fast_metal_kernel_config_add_template_arg_dtype(config, c"T".as_ptr(), specs[0].2)
@@ -3298,7 +3290,6 @@ fn dispatch_with_header(
     }
     unsafe {
         mlx::mlx_fast_metal_kernel_config_free(config);
-        mlx::mlx_fast_metal_kernel_free(kernel);
     }
     if rc != 0 || result.size() != specs.len() {
         return Err(format!(
@@ -10446,6 +10437,599 @@ mod tests {
                 true,
                 false,
             );
+        }
+    }
+
+    #[test]
+    fn int8_nax_qwen_scale_regime_matches_fp64_oracle() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        for (label, nq, past, seed) in [
+            ("qwen_regime_dec_1", 1, 520, 2001),
+            ("qwen_regime_dec_8", 8, 1040, 2002),
+            ("qwen_regime_pref_16", 16, 2048, 2003),
+            ("qwen_regime_pref_52", 52, 2048, 2004),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, seed);
+            // Match measured Qwen3.8-27B INT8 KV scale regime:
+            // key_scales in [0.0003, 0.18] (per-head ratio <= 600 < 1024),
+            // value_scales in [0.007, 0.91] (<= 1.0).
+            for kh in 0..kv {
+                for c in 0..d {
+                    let t = (c as f32) / ((d - 1) as f32);
+                    case.key_scales[kh * d + c] = 0.0003 + 0.1797 * t * t;
+                    case.value_scales[kh * d + c] = 0.007 + 0.903 * (1.0 - t);
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let dec_before = TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get);
+            let pref_before = TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            assert!(scattered, "{label}: expected Metal 4 NAX in-place scatter");
+            if nq > 8 {
+                assert_eq!(
+                    TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get),
+                    pref_before + 1,
+                    "{label}: expected NAX prefill dispatch"
+                );
+            } else {
+                assert_eq!(
+                    TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get),
+                    dec_before + 1,
+                    "{label}: expected NAX decode dispatch"
+                );
+            }
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            assert_matches_oracle(&actual, &expected, 2.5e-2, label);
+            verify_inplace_scatter(&case, arrays[1], arrays[2]);
+        }
+    }
+
+    #[test]
+    fn fp16_local_window_vector_matches_fp32_reference() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let d = 64usize;
+        let blk = 64usize;
+        let past = 200usize;
+        let n_pages = 4usize;
+        let scale = 1.0f32 / (d as f32).sqrt();
+
+        for &(nq, window) in &[(1usize, 1i32), (1, 64), (8, 1), (8, 64), (8, 128)] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut st = 0x9e37_79b9_7f4a_7c15u64 ^ ((nq as u64) << 16) ^ (window as u64);
+            let mut next_f = || -> f32 {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (((st >> 33) % 201) as f32 - 100.0) * 0.01
+            };
+
+            let q_f32: Vec<f32> = (0..n_heads * nq * d).map(|_| next_f()).collect();
+            let k_f32: Vec<f32> = (0..n_pages * blk * n_kv * d).map(|_| next_f()).collect();
+            let v_f32: Vec<f32> = (0..n_pages * blk * n_kv * d).map(|_| next_f()).collect();
+            let nk_f32: Vec<f32> = (0..n_kv * nq * d).map(|_| next_f()).collect();
+            let nv_f32: Vec<f32> = (0..n_kv * nq * d).map(|_| next_f()).collect();
+            // Shuffle physical page order to exercise block_table indirection.
+            let table: [i32; 4] = [2, 0, 3, 1];
+            let mut pos = vec![-1i32; nq + 5];
+            pos[0] = past as i32;
+            pos[1] = nq as i32;
+            pos[2] = n_pages as i32;
+            pos[3] = 0;
+            pos[4] = 0;
+
+            let q_f32_arr = ctx.keep(Array::from_data(
+                q_f32.as_ptr().cast(),
+                &[1, n_heads as i32, nq as i32, d as i32],
+                crate::sys::mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let k_f32_arr = ctx.keep(Array::from_data(
+                k_f32.as_ptr().cast(),
+                &[n_pages as i32, blk as i32, n_kv as i32, d as i32],
+                crate::sys::mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let v_f32_arr = ctx.keep(Array::from_data(
+                v_f32.as_ptr().cast(),
+                &[n_pages as i32, blk as i32, n_kv as i32, d as i32],
+                crate::sys::mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let nk_f32_arr = ctx.keep(Array::from_data(
+                nk_f32.as_ptr().cast(),
+                &[1, n_kv as i32, nq as i32, d as i32],
+                crate::sys::mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let nv_f32_arr = ctx.keep(Array::from_data(
+                nv_f32.as_ptr().cast(),
+                &[1, n_kv as i32, nq as i32, d as i32],
+                crate::sys::mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let q = ctx
+                .astype(q_f32_arr, crate::sys::mlx::mlx_dtype__MLX_FLOAT16)
+                .unwrap();
+            let kc = ctx
+                .astype(k_f32_arr, crate::sys::mlx::mlx_dtype__MLX_FLOAT16)
+                .unwrap();
+            let vc = ctx
+                .astype(v_f32_arr, crate::sys::mlx::mlx_dtype__MLX_FLOAT16)
+                .unwrap();
+            let nk = ctx
+                .astype(nk_f32_arr, crate::sys::mlx::mlx_dtype__MLX_FLOAT16)
+                .unwrap();
+            let nv = ctx
+                .astype(nv_f32_arr, crate::sys::mlx::mlx_dtype__MLX_FLOAT16)
+                .unwrap();
+            let bt = ctx.keep(Array::from_data(
+                table.as_ptr().cast(),
+                &[1, n_pages as i32],
+                crate::sys::mlx::mlx_dtype__MLX_INT32,
+            ));
+            let pos_arr = ctx.keep(Array::from_data(
+                pos.as_ptr().cast(),
+                &[(nq + 5) as i32],
+                crate::sys::mlx::mlx_dtype__MLX_INT32,
+            ));
+
+            let arrays = [q, kc, vc, bt, nk, nv, pos_arr];
+            let out = super::vector(
+                &mut ctx,
+                &arrays,
+                n_heads as i32,
+                n_kv as i32,
+                d as i32,
+                blk as i32,
+                n_pages as i32,
+                0,
+                nq as i32,
+                (past + nq) as i32,
+                true,
+                window,
+                scale,
+            )
+            .expect("local window paged_attention::vector");
+
+            let out_f32 = ctx
+                .astype(out, crate::sys::mlx::mlx_dtype__MLX_FLOAT32)
+                .unwrap();
+            let out_f32 = ctx.contiguous(out_f32).unwrap();
+            let mut outs = VectorArray::new();
+            outs.append(out_f32);
+            crate::mlx::eval(&outs).unwrap();
+            let actual = unsafe {
+                std::slice::from_raw_parts(
+                    crate::sys::mlx::mlx_array_data_float32(out_f32),
+                    n_heads * nq * d,
+                )
+            };
+
+            let mut expected = vec![0.0f32; n_heads * nq * d];
+            let ratio = n_heads / n_kv;
+            for h in 0..n_heads {
+                let kh = h / ratio;
+                for qi in 0..nq {
+                    let q_pos = past + qi;
+                    let win_start = (q_pos + 1).saturating_sub(window as usize);
+                    let mut scores = Vec::with_capacity(q_pos + 1 - win_start);
+                    let mut max_s = f32::NEG_INFINITY;
+                    for t in win_start..=q_pos {
+                        let mut dot = 0.0f32;
+                        for j in 0..d {
+                            let kv = if t < past {
+                                let page = table[t / blk] as usize;
+                                let off = t % blk;
+                                k_f32[((page * blk + off) * n_kv + kh) * d + j]
+                            } else {
+                                nk_f32[(kh * nq + (t - past)) * d + j]
+                            };
+                            dot += q_f32[(h * nq + qi) * d + j] * kv;
+                        }
+                        let sc = dot * scale;
+                        max_s = max_s.max(sc);
+                        scores.push(sc);
+                    }
+                    let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                    let denom: f32 = exps.iter().sum();
+                    for (idx, t) in (win_start..=q_pos).enumerate() {
+                        let p = exps[idx] / denom;
+                        for j in 0..d {
+                            let vv = if t < past {
+                                let page = table[t / blk] as usize;
+                                let off = t % blk;
+                                v_f32[((page * blk + off) * n_kv + kh) * d + j]
+                            } else {
+                                nv_f32[(kh * nq + (t - past)) * d + j]
+                            };
+                            expected[(h * nq + qi) * d + j] += p * vv;
+                        }
+                    }
+                }
+            }
+            assert_matches_oracle(
+                actual,
+                &expected,
+                5e-3,
+                &format!("fp16_local_window_nq{nq}_w{window}"),
+            );
+        }
+    }
+
+    #[test]
+    fn fp16_local_window_noncausal_ring_vector_matches_fp64_oracle() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        // Exact dflash2 draft geometry: 32 Q heads, 8 KV heads, head=128, block=256,
+        // 10-page ring buffer, local_window_size=2048, is_causal=0, nq in 8..=16.
+        let n_heads = 32usize;
+        let n_kv = 8usize;
+        let d = 128usize;
+        let blk = 256usize;
+        let n_pages = 10usize;
+        let window = 2048i32;
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let perm = [7i32, 2, 9, 0, 5, 1, 8, 3, 6, 4];
+
+        for &(past, nq) in &[
+            (2500usize, 8usize),
+            (2500, 12),
+            (16395, 9),
+            (16395, 15),
+            (16395, 16),
+        ] {
+            let max_blocks = (past + nq).div_ceil(blk);
+            let table: Vec<i32> = (0..max_blocks).map(|i| perm[i % n_pages]).collect();
+
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut rng = Lcg::new(0x51a7_c0de_u64 ^ ((past as u64) << 8) ^ (nq as u64));
+
+            let q_f32: Vec<f32> = (0..n_heads * nq * d)
+                .map(|_| rng.next_f32(-0.5, 0.5))
+                .collect();
+            let k_f32: Vec<f32> = (0..n_pages * blk * n_kv * d)
+                .map(|_| rng.next_f32(-0.5, 0.5))
+                .collect();
+            let v_f32: Vec<f32> = (0..n_pages * blk * n_kv * d)
+                .map(|_| rng.next_f32(-0.5, 0.5))
+                .collect();
+            let nk_f32: Vec<f32> = (0..n_kv * nq * d)
+                .map(|_| rng.next_f32(-0.5, 0.5))
+                .collect();
+            let nv_f32: Vec<f32> = (0..n_kv * nq * d)
+                .map(|_| rng.next_f32(-0.5, 0.5))
+                .collect();
+
+            let mut pos = Vec::with_capacity(nq + 5);
+            pos.extend_from_slice(&[past as i32, nq as i32, max_blocks as i32, 0, nq as i32]);
+            for row in 0..nq {
+                let logical = past + row;
+                let physical = table[logical / blk];
+                pos.push(physical * (blk as i32) + (logical % blk) as i32);
+            }
+
+            let q_arr = f32_array(&mut ctx, &q_f32, &[1, n_heads as i32, nq as i32, d as i32]);
+            let k_arr = f32_array(
+                &mut ctx,
+                &k_f32,
+                &[n_pages as i32, blk as i32, n_kv as i32, d as i32],
+            );
+            let v_arr = f32_array(
+                &mut ctx,
+                &v_f32,
+                &[n_pages as i32, blk as i32, n_kv as i32, d as i32],
+            );
+            let nk_arr = f32_array(&mut ctx, &nk_f32, &[1, n_kv as i32, nq as i32, d as i32]);
+            let nv_arr = f32_array(&mut ctx, &nv_f32, &[1, n_kv as i32, nq as i32, d as i32]);
+            let q = ctx.astype(q_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+            let kc = ctx.astype(k_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+            let vc = ctx.astype(v_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+            let nk = ctx.astype(nk_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+            let nv = ctx.astype(nv_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+            let bt = i32_array(&mut ctx, &table, &[1, max_blocks as i32]);
+            let pos_arr = i32_array(&mut ctx, &pos, &[pos.len() as i32]);
+
+            let arrays = [q, kc, vc, bt, nk, nv, pos_arr];
+            let out = super::vector(
+                &mut ctx,
+                &arrays,
+                n_heads as i32,
+                n_kv as i32,
+                d as i32,
+                blk as i32,
+                max_blocks as i32,
+                0,
+                nq as i32,
+                (past + nq) as i32,
+                false,
+                window,
+                scale,
+            )
+            .expect("dflash2 non-causal ring paged_attention::vector");
+
+            let out_f32 = ctx.astype(out, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+            let out_f32 = ctx.contiguous(out_f32).unwrap();
+            let mut outs = VectorArray::new();
+            outs.append(out_f32);
+            crate::mlx::eval(&outs).unwrap();
+            let actual = unsafe {
+                std::slice::from_raw_parts(mlx::mlx_array_data_float32(out_f32), n_heads * nq * d)
+            };
+
+            // Independent FP64 oracle for non-causal sliding window with ring-buffer wrap.
+            let mut expected = vec![0.0f32; n_heads * nq * d];
+            let ratio = n_heads / n_kv;
+            let total = past + nq;
+            let written_slots = &pos[5..];
+            for h in 0..n_heads {
+                let kh = h / ratio;
+                for qi in 0..nq {
+                    let win_start = (past + qi).saturating_sub((window - 1) as usize);
+                    let mut scores = Vec::with_capacity(total - win_start);
+                    let mut max_s = f64::NEG_INFINITY;
+                    for t in win_start..total {
+                        let source_row = if t >= past {
+                            Some(t - past)
+                        } else {
+                            let slot = table[t / blk] * (blk as i32) + (t % blk) as i32;
+                            written_slots.iter().position(|&s| s == slot)
+                        };
+                        let mut dot = 0.0f64;
+                        for j in 0..d {
+                            let kv = match source_row {
+                                Some(sr) => nk_f32[(kh * nq + sr) * d + j] as f64,
+                                None => {
+                                    let page = table[t / blk] as usize;
+                                    let off = t % blk;
+                                    k_f32[((page * blk + off) * n_kv + kh) * d + j] as f64
+                                }
+                            };
+                            dot += (q_f32[(h * nq + qi) * d + j] as f64) * kv;
+                        }
+                        let sc = dot * (scale as f64);
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                        scores.push((sc, source_row, t));
+                    }
+                    let mut denom = 0.0f64;
+                    let exps: Vec<f64> = scores
+                        .iter()
+                        .map(|&(s, _, _)| {
+                            let e = (s - max_s).exp();
+                            denom += e;
+                            e
+                        })
+                        .collect();
+                    for j in 0..d {
+                        let mut acc = 0.0f64;
+                        for (idx, &(_, source_row, t)) in scores.iter().enumerate() {
+                            let vv = match source_row {
+                                Some(sr) => nv_f32[(kh * nq + sr) * d + j] as f64,
+                                None => {
+                                    let page = table[t / blk] as usize;
+                                    let off = t % blk;
+                                    v_f32[((page * blk + off) * n_kv + kh) * d + j] as f64
+                                }
+                            };
+                            acc += (exps[idx] / denom) * vv;
+                        }
+                        expected[(h * nq + qi) * d + j] = acc as f32;
+                    }
+                }
+            }
+            assert_matches_oracle(
+                actual,
+                &expected,
+                5e-3,
+                &format!("dflash2_noncausal_ring_past{past}_nq{nq}"),
+            );
+        }
+    }
+
+    #[test]
+    fn fp16_local_window_vector_preserves_partition_alignment_and_occupancy() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let n_heads = 6usize;
+        let n_kv = 2usize;
+        let blk = 256usize;
+        let n_pages = 5usize;
+        let length = 1023usize;
+        let window = 3i32;
+        let table: [i32; 5] = [3, 1, 4, 0, 2];
+
+        for &d in &[64usize, 96, 128, 256] {
+            let scale = 1.0f32 / (d as f32).sqrt();
+            for &(nq, causal) in &[(1usize, true), (8, false), (8, true)] {
+                let past = length - nq;
+                let mut plan = Plan::new(Vec::new());
+                let mut ctx = make_gpu_ctx(&mut plan, &stream);
+                let mut rng = Lcg::new(0x1023_0003u64 ^ ((d as u64) << 16) ^ (nq as u64));
+
+                let q_f32: Vec<f32> = (0..n_heads * nq * d)
+                    .map(|_| rng.next_f32(-0.3, 0.3))
+                    .collect();
+                let k_f32: Vec<f32> = (0..n_pages * blk * n_kv * d)
+                    .map(|_| rng.next_f32(-0.3, 0.3))
+                    .collect();
+                let v_f32: Vec<f32> = (0..n_pages * blk * n_kv * d)
+                    .map(|_| rng.next_f32(-2000.0, 2000.0))
+                    .collect();
+                let nk_f32: Vec<f32> = (0..n_kv * nq * d)
+                    .map(|_| rng.next_f32(-0.3, 0.3))
+                    .collect();
+                let nv_f32: Vec<f32> = (0..n_kv * nq * d)
+                    .map(|_| rng.next_f32(-2000.0, 2000.0))
+                    .collect();
+
+                let mut pos = vec![-1i32; nq + 5];
+                pos[0] = past as i32;
+                pos[1] = nq as i32;
+                pos[2] = n_pages as i32;
+                pos[3] = 0;
+                pos[4] = 0;
+
+                let q_arr = f32_array(&mut ctx, &q_f32, &[1, n_heads as i32, nq as i32, d as i32]);
+                let k_arr = f32_array(
+                    &mut ctx,
+                    &k_f32,
+                    &[n_pages as i32, blk as i32, n_kv as i32, d as i32],
+                );
+                let v_arr = f32_array(
+                    &mut ctx,
+                    &v_f32,
+                    &[n_pages as i32, blk as i32, n_kv as i32, d as i32],
+                );
+                let nk_arr = f32_array(&mut ctx, &nk_f32, &[1, n_kv as i32, nq as i32, d as i32]);
+                let nv_arr = f32_array(&mut ctx, &nv_f32, &[1, n_kv as i32, nq as i32, d as i32]);
+                let q = ctx.astype(q_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+                let kc = ctx.astype(k_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+                let vc = ctx.astype(v_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+                let nk = ctx.astype(nk_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+                let nv = ctx.astype(nv_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+                let bt = i32_array(&mut ctx, &table, &[1, n_pages as i32]);
+                let pos_arr = i32_array(&mut ctx, &pos, &[pos.len() as i32]);
+
+                let arrays = [q, kc, vc, bt, nk, nv, pos_arr];
+                let out = super::vector(
+                    &mut ctx,
+                    &arrays,
+                    n_heads as i32,
+                    n_kv as i32,
+                    d as i32,
+                    blk as i32,
+                    n_pages as i32,
+                    0,
+                    nq as i32,
+                    length as i32,
+                    causal,
+                    window,
+                    scale,
+                )
+                .expect("window=3 paged_attention::vector");
+
+                // Compare bit-for-bit against MLX FP32 SDPA with the exact additive mask.
+                let mut dense_k = vec![0.0f32; n_heads * length * d];
+                let mut dense_v = vec![0.0f32; n_heads * length * d];
+                let ratio = n_heads / n_kv;
+                for h in 0..n_heads {
+                    let kh = h / ratio;
+                    for t in 0..length {
+                        for j in 0..d {
+                            let (kv_val, vv_val) = if t < past {
+                                let page = table[t / blk] as usize;
+                                let off = t % blk;
+                                let idx = ((page * blk + off) * n_kv + kh) * d + j;
+                                (k_f32[idx], v_f32[idx])
+                            } else {
+                                let idx = (kh * nq + (t - past)) * d + j;
+                                (nk_f32[idx], nv_f32[idx])
+                            };
+                            dense_k[(h * length + t) * d + j] = kv_val;
+                            dense_v[(h * length + t) * d + j] = vv_val;
+                        }
+                    }
+                }
+                let q_ref = ctx.astype(q, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+                let k_dense_f32 = f32_array(
+                    &mut ctx,
+                    &dense_k,
+                    &[1, n_heads as i32, length as i32, d as i32],
+                );
+                let v_dense_f32 = f32_array(
+                    &mut ctx,
+                    &dense_v,
+                    &[1, n_heads as i32, length as i32, d as i32],
+                );
+                let k_f16 = ctx
+                    .astype(k_dense_f32, mlx::mlx_dtype__MLX_FLOAT16)
+                    .unwrap();
+                let v_f16 = ctx
+                    .astype(v_dense_f32, mlx::mlx_dtype__MLX_FLOAT16)
+                    .unwrap();
+                let k_ref = ctx.astype(k_f16, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+                let v_ref = ctx.astype(v_f16, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+                let mut mask = vec![0.0f32; nq * length];
+                for qi in 0..nq {
+                    let row = past + qi;
+                    for col in 0..length {
+                        if (causal && col > row) || col + (window as usize) <= row {
+                            mask[qi * length + col] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+                let mask_arr = f32_array(&mut ctx, &mask, &[1, 1, nq as i32, length as i32]);
+                let ref_f32 = ctx
+                    .emit(|res, s| unsafe {
+                        mlx::mlx_fast_scaled_dot_product_attention(
+                            res,
+                            q_ref,
+                            k_ref,
+                            v_ref,
+                            scale,
+                            c"".as_ptr(),
+                            mask_arr,
+                            mlx::mlx_array {
+                                ctx: std::ptr::null_mut(),
+                            },
+                            false,
+                            s,
+                        )
+                    })
+                    .unwrap();
+                let ref_f16 = ctx.astype(ref_f32, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+                let out_c = ctx.contiguous(out).unwrap();
+                let ref_c = ctx.contiguous(ref_f16).unwrap();
+                let mut outs = VectorArray::new();
+                outs.append(out_c);
+                outs.append(ref_c);
+                crate::mlx::eval(&outs).unwrap();
+                let actual_bits = unsafe {
+                    std::slice::from_raw_parts(
+                        mlx::mlx_array_data_float16(out_c).cast::<u16>(),
+                        n_heads * nq * d,
+                    )
+                };
+                let ref_bits = unsafe {
+                    std::slice::from_raw_parts(
+                        mlx::mlx_array_data_float16(ref_c).cast::<u16>(),
+                        n_heads * nq * d,
+                    )
+                };
+                assert_eq!(
+                    actual_bits, ref_bits,
+                    "d={d}, nq={nq}, causal={causal}: bit-exact FP16 parity with MLX FP32 SDPA failed"
+                );
+            }
         }
     }
 }

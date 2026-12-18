@@ -2307,9 +2307,19 @@ fn validate_rotary_positions(ctx: &mut TranslationContext, n: &NodeDesc) -> Resu
     } else {
         1
     };
-    let values = read_int_input(ctx, &n.inputs[pi])?;
+    let boundary_source = (n.inputs[pi].source == Src::Intermediate)
+        .then(|| ctx.reshaped_boundary_input(&n.inputs[pi].name).cloned())
+        .flatten();
+    let source = boundary_source.as_ref().unwrap_or(&n.inputs[pi]);
+    if source.source == Src::CtxInput && ctx.rotary_bounds_validated(source.ctx_index, rows, span) {
+        return Ok(());
+    }
+    let values = read_int_input(ctx, source)?;
     if values.iter().any(|&value| value < 0 || value > rows - span) {
         return Err("RotaryEmbedding: position_ids exceed the supplied cache".to_string());
+    }
+    if source.source == Src::CtxInput {
+        ctx.mark_rotary_bounds_validated(source.ctx_index, rows, span);
     }
     Ok(())
 }
@@ -2340,7 +2350,7 @@ pub(crate) fn validate_compiled_rotary_positions(
             return Ok(false);
         }
         if n.inputs[pi].source == Src::Intermediate {
-            let producer = (n.op_type == "RotaryEmbedding")
+            let producer = matches!(n.op_type.as_str(), "RotaryEmbedding" | "MRotaryEmbedding")
                 .then(|| {
                     plan_nodes
                         .iter()
@@ -2352,22 +2362,35 @@ pub(crate) fn validate_compiled_rotary_positions(
             let (Some(producer), Some(source)) = (producer, source) else {
                 return Ok(false);
             };
-            // Rank-1 positions are one offset covering the live sequence rows; higher ranks
-            // gather one row per position.
-            let span = match reshaped_rank(ctx, producer, source)? {
-                Some(rank) if rank >= 2 => 1,
-                Some(1) if n.inputs[0].source == Src::CtxInput => {
-                    let x = ctx.resolve(&n.inputs[0])?;
-                    let shape = ctx.shape_of(x);
-                    i64::from(shape[if shape.len() == 4 { 2 } else { 1 }])
+            // MRotaryEmbedding always requires rank-3 [3, batch, seq] gathered positions (span=1).
+            // For RotaryEmbedding, rank-1 positions are one offset covering the live sequence rows;
+            // higher ranks gather one row per position.
+            let span = if n.op_type == "MRotaryEmbedding" {
+                1
+            } else {
+                match reshaped_rank(ctx, producer, source)? {
+                    Some(rank) if rank >= 2 => 1,
+                    Some(1) if n.inputs[0].source == Src::CtxInput => {
+                        let x = ctx.resolve(&n.inputs[0])?;
+                        let shape = ctx.shape_of(x);
+                        i64::from(shape[if shape.len() == 4 { 2 } else { 1 }])
+                    }
+                    _ => return Ok(false),
                 }
-                _ => return Ok(false),
             };
             let cache = ctx.resolve(&n.inputs[ci])?;
             let rows = ctx.shape_of(cache)[0] as i64;
+            if source.source == Src::CtxInput
+                && ctx.rotary_bounds_validated(source.ctx_index, rows, span)
+            {
+                continue;
+            }
             let values = read_int_input(ctx, source)?;
             if values.iter().any(|&value| value < 0 || value > rows - span) {
                 return Err("RotaryEmbedding: position_ids exceed the supplied cache".to_string());
+            }
+            if source.source == Src::CtxInput {
+                ctx.mark_rotary_bounds_validated(source.ctx_index, rows, span);
             }
             continue;
         }
@@ -4345,6 +4368,8 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
     };
 
     let mut prepared = Vec::new();
+    let mut deferred_scatter: Option<(mlx::mlx_array, mlx::mlx_array, Option<mlx::mlx_array>)> =
+        None;
     for b in 0..batch {
         let s0 = cum[b] as i32;
         let s1 = cum[b + 1] as i32;
@@ -4423,13 +4448,7 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 knew
             };
             key_patches.push(knew);
-            let flat_slots = cshape[0] * block_size;
-            let kc = ctx.reshape(kcache, &[flat_slots, kv_heads, cache_head])?;
-            let kc = ctx.emit(|res, st| unsafe {
-                mlx::mlx_scatter_single(res, kc, slot_idx, knew, 0, st)
-            })?;
-            kcache = ctx.reshape(kc, &cshape)?;
-            if let Some(current_vcache) = vcache {
+            let vnew_patch = if vcache.is_some() {
                 let vnew = ctx.transpose(vh_new, &[0, 2, 1, 3])?;
                 let vnew = ctx.reshape(vnew, &[nq, kv_heads, v_head])?;
                 let vnew = if let Some(row_idx) = row_idx {
@@ -4444,16 +4463,55 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                     vnew
                 };
                 value_patches.push(vnew);
-                let vc = ctx.reshape(current_vcache, &[flat_slots, kv_heads, vcache_head])?;
-                let vc = ctx.emit(|res, st| unsafe {
-                    mlx::mlx_scatter_single(res, vc, slot_idx, vnew, 0, st)
+                Some(vnew)
+            } else {
+                None
+            };
+            if batch == 1 {
+                deferred_scatter = Some((slot_idx, knew, vnew_patch));
+            } else {
+                let flat_slots = cshape[0] * block_size;
+                let kc = ctx.reshape(kcache, &[flat_slots, kv_heads, cache_head])?;
+                let kc = ctx.emit(|res, st| unsafe {
+                    mlx::mlx_scatter_single(res, kc, slot_idx, knew, 0, st)
                 })?;
-                vcache = Some(ctx.reshape(vc, vcshape.as_ref().unwrap())?);
+                kcache = ctx.reshape(kc, &cshape)?;
+                if let (Some(current_vcache), Some(vnew)) = (vcache, vnew_patch) {
+                    let vc = ctx.reshape(current_vcache, &[flat_slots, kv_heads, vcache_head])?;
+                    let vc = ctx.emit(|res, st| unsafe {
+                        mlx::mlx_scatter_single(res, vc, slot_idx, vnew, 0, st)
+                    })?;
+                    vcache = Some(ctx.reshape(vc, vcshape.as_ref().unwrap())?);
+                }
             }
             cache_updated = true;
         }
         prepared.push((b, nq, pastb, qh, kh_new, vh_new));
     }
+
+    let materialize_scatter =
+        |ctx: &mut TranslationContext,
+         deferred: &mut Option<(mlx::mlx_array, mlx::mlx_array, Option<mlx::mlx_array>)>,
+         kcache: &mut mlx::mlx_array,
+         vcache: &mut Option<mlx::mlx_array>|
+         -> Result<(), MlxError> {
+            if let Some((slot_idx, knew, vnew_patch)) = deferred.take() {
+                let flat_slots = cshape[0] * block_size;
+                let kc = ctx.reshape(*kcache, &[flat_slots, kv_heads, cache_head])?;
+                let kc = ctx.emit(|res, st| unsafe {
+                    mlx::mlx_scatter_single(res, kc, slot_idx, knew, 0, st)
+                })?;
+                *kcache = ctx.reshape(kc, &cshape)?;
+                if let (Some(current_vcache), Some(vnew)) = (*vcache, vnew_patch) {
+                    let vc = ctx.reshape(current_vcache, &[flat_slots, kv_heads, vcache_head])?;
+                    let vc = ctx.emit(|res, st| unsafe {
+                        mlx::mlx_scatter_single(res, vc, slot_idx, vnew, 0, st)
+                    })?;
+                    *vcache = Some(ctx.reshape(vc, vcshape.as_ref().unwrap())?);
+                }
+            }
+            Ok(())
+        };
 
     let window = attr_int(n, "local_window_size", -1) as i32;
     let causal = attr_int(n, "is_causal", 1) != 0;
@@ -4466,6 +4524,24 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
         if used > max_blocks {
             return false;
         }
+        let max_pages = cshape[0] as usize;
+        if max_pages <= 1024 {
+            let mut bits = [0u64; 16];
+            return (0..used).all(|i| {
+                let page = bt[b * max_blocks + i];
+                if page < 0 || (page as usize) >= max_pages {
+                    return false;
+                }
+                let p = page as usize;
+                let mask = 1u64 << (p & 63);
+                let word = &mut bits[p >> 6];
+                if (*word & mask) != 0 {
+                    return false;
+                }
+                *word |= mask;
+                true
+            });
+        }
         let mut seen = std::collections::HashSet::with_capacity(used);
         (0..used).all(|i| {
             let page = bt[b * max_blocks + i];
@@ -4475,6 +4551,13 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
     let int8_scales = kquant
         .and_then(|q| q.channel_scales(ctx))
         .zip(vquant.and_then(|q| q.channel_scales(ctx)));
+    let env_flag_set =
+        |name: &str| std::env::var_os(name).is_some_and(|v| v != "0" && !v.is_empty());
+    let no_paged_direct = env_flag_set("ONNXRUNTIME_EP_MLX_NO_PAGED_DIRECT");
+    let no_paged_patches = env_flag_set("ONNXRUNTIME_EP_MLX_NO_PAGED_PATCHES");
+    let no_gpu_kv_scatter = env_flag_set("ONNXRUNTIME_EP_MLX_NO_GPU_KV_SCATTER");
+    let has_sdpa_blocks = std::env::var_os("MLX_SDPA_BLOCKS").is_some();
+
     let direct_int8 = batch == 1
         && int8_scales.is_some()
         && !latent
@@ -4495,10 +4578,11 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                         .iter()
                         .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)
             })
-        && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_PAGED_DIRECT")
-            .is_some_and(|v| v != "0" && !v.is_empty())
+        && !no_paged_direct
         && super::paged_attention::gpu_stream(ctx)?;
-    let unique_written_slots = {
+    let unique_written_slots = if written_slots.len() <= 16 {
+        (0..written_slots.len()).all(|i| !written_slots[i + 1..].contains(&written_slots[i]))
+    } else {
         let mut seen = std::collections::HashSet::with_capacity(written_slots.len());
         written_slots.iter().all(|&slot| seen.insert(slot))
     };
@@ -4506,8 +4590,7 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
         && ((kquant.is_none() && vquant.is_none()) || direct_int8)
         && !latent
         && unique_written_slots
-        && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_PAGED_PATCHES")
-            .is_some_and(|v| v != "0" && !v.is_empty());
+        && !no_paged_patches;
     let mut outs: Vec<mlx::mlx_array> = Vec::new();
     for (b, nq, pastb, qh, kh_new, vh_new) in prepared {
         let total = pastb + nq;
@@ -4521,8 +4604,7 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 );
             let gpu_scatter = cache_updated
                 && distinct_kv_bindings
-                && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_GPU_KV_SCATTER")
-                    .is_some_and(|v| v != "0" && !v.is_empty())
+                && !no_gpu_kv_scatter
                 && ctx.can_gpu_scatter_kv_inplace(
                     &n.inputs[3],
                     original_kcache,
@@ -4563,6 +4645,7 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 )?;
                 kcache = original_kcache;
                 vcache = original_vcache;
+                deferred_scatter = None;
                 cache_updated = false;
             }
             let o = if ctx.shape_of(o).len() == 2 {
@@ -4575,7 +4658,7 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             continue;
         }
         if (1..=8).contains(&nq)
-            && std::env::var_os("MLX_SDPA_BLOCKS").is_none()
+            && !has_sdpa_blocks
             && head == v_head
             && matches!(head, 64 | 96 | 128 | 256)
             && !latent
@@ -4583,15 +4666,24 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             && vquant.is_none()
             && head_sink.is_none()
             && softcap == 0.0
-            && window <= 0
-            && [qh, kh_new, vh_new, kcache, vcache.unwrap()]
-                .iter()
-                .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)
-            && !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_PAGED_DIRECT")
-                .is_some_and(|v| v != "0" && !v.is_empty())
+            && [
+                qh,
+                kh_new,
+                vh_new,
+                original_kcache,
+                original_vcache.unwrap(),
+            ]
+            .iter()
+            .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)
+            && !no_paged_direct
             && super::paged_attention::gpu_stream(ctx)?
         {
-            let mut positions = vec![pastb];
+            if !cache_patches {
+                materialize_scatter(ctx, &mut deferred_scatter, &mut kcache, &mut vcache)?;
+            }
+            let mut positions = Vec::with_capacity(nq as usize + 5);
+            positions.extend_from_slice(&[pastb, nq, max_blocks as i32, b as i32, 0]);
+            let mut any_patch = false;
             for row in 0..nq as usize {
                 let slot = if !cache_patches {
                     -1
@@ -4602,7 +4694,13 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                     let physical = bt[b * max_blocks + logical / block_size as usize] as i32;
                     physical * block_size + (logical % block_size as usize) as i32
                 };
+                if slot >= 0 {
+                    any_patch = true;
+                }
                 positions.push(slot);
+            }
+            if any_patch {
+                positions[4] = nq;
             }
             let position = i32_host_array(ctx, &positions);
             let (read_k, read_v) = if cache_patches {
@@ -4621,24 +4719,72 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 b as i32,
                 nq,
                 total,
-                attr_int(n, "is_causal", 1) != 0,
+                causal,
+                window,
                 scale,
             )?;
             let o = ctx.transpose(o, &[0, 2, 1, 3])?;
             let o = ctx.reshape(o, &[nq, out_hidden])?;
-            outs.push(o);
+            outs.push(ctx.astype(o, out_dt)?);
             continue;
         }
-        // Gather the cached prefix [0, past) from the physical blocks and append the new K/V.
+        // Gather the cached prefix [read_start, past) from the physical blocks and append the new K/V.
         // Quantized PagedAttention reads the updated physical pages for *all* rows, including
         // skipped/remapped current slots. It must not attend to the unquantized new K/V.
-        let read_len = if kquant.is_some() { total } else { pastb };
+        let read_start = if window > 0 && kquant.is_none() && vquant.is_none() && !latent {
+            pastb.saturating_sub(window - 1).max(0)
+        } else {
+            0
+        };
+        let read_len = if kquant.is_some() {
+            total
+        } else {
+            pastb - read_start
+        };
+        let visible_total = if kquant.is_some() {
+            total
+        } else {
+            read_len + nq
+        };
         let (kh, vh) = if read_len > 0 {
-            let nblk = ((read_len + block_size - 1) / block_size) as usize;
-            let idx: Vec<i32> = (0..nblk).map(|j| bt[b * max_blocks + j] as i32).collect();
+            let first_block = (read_start / block_size) as usize;
+            let end_block = ((read_start + read_len + block_size - 1) / block_size) as usize;
+            let nblk = end_block - first_block;
+            let idx: Vec<i32> = (first_block..end_block)
+                .map(|j| bt[b * max_blocks + j] as i32)
+                .collect();
+            let first_row = read_start - (first_block as i32) * block_size;
+            let end_row = first_row + read_len;
+            let ring_read_safe = cache_patches
+                && kquant.is_none()
+                && vquant.is_none()
+                && !written_slots.iter().any(|&slot| {
+                    let written_block = (slot / block_size as usize) as i32;
+                    let written_off = (slot % block_size as usize) as i32;
+                    idx.iter().enumerate().any(|(k, &blk)| {
+                        if blk != written_block {
+                            return false;
+                        }
+                        let lo = if k == 0 { first_row } else { 0 };
+                        let hi = if k + 1 == nblk {
+                            end_row - (k as i32) * block_size
+                        } else {
+                            block_size
+                        };
+                        written_off >= lo && written_off < hi
+                    })
+                });
+            if !ring_read_safe {
+                materialize_scatter(ctx, &mut deferred_scatter, &mut kcache, &mut vcache)?;
+            }
+            let (gather_k, gather_v) = if ring_read_safe {
+                (original_kcache, original_vcache)
+            } else {
+                (kcache, vcache)
+            };
             let idx_arr = i32_host_array(ctx, &idx);
             let gk =
-                ctx.emit(|res, s| unsafe { mlx::mlx_take_axis(res, kcache, idx_arr, 0, s) })?;
+                ctx.emit(|res, s| unsafe { mlx::mlx_take_axis(res, gather_k, idx_arr, 0, s) })?;
             let gk = if let Some(quant) = kquant {
                 quant.decode(ctx, gk, head)?
             } else {
@@ -4646,12 +4792,17 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             };
             let gk = ctx.reshape(gk, &[1, (nblk as i32) * block_size, kv_hidden])?;
             let gk = split_heads(ctx, gk, 1, (nblk as i32) * block_size, kv_heads, head)?; // [1,kv,N,head]
-            let gk = slice(ctx, gk, &[0, 0, 0, 0], &[1, kv_heads, read_len, head])?;
+            let gk = slice(
+                ctx,
+                gk,
+                &[0, 0, first_row, 0],
+                &[1, kv_heads, end_row, head],
+            )?;
             let gv = if latent {
                 slice(ctx, gk, &[0, 0, 0, 0], &[1, kv_heads, pastb, v_head])?
             } else {
                 let gv = ctx.emit(|res, s| unsafe {
-                    mlx::mlx_take_axis(res, vcache.unwrap(), idx_arr, 0, s)
+                    mlx::mlx_take_axis(res, gather_v.unwrap(), idx_arr, 0, s)
                 })?;
                 let gv = if let Some(quant) = vquant {
                     quant.decode(ctx, gv, v_head)?
@@ -4660,7 +4811,12 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 };
                 let gv = ctx.reshape(gv, &[1, (nblk as i32) * block_size, v_hidden])?;
                 let gv = split_heads(ctx, gv, 1, (nblk as i32) * block_size, kv_heads, v_head)?;
-                slice(ctx, gv, &[0, 0, 0, 0], &[1, kv_heads, read_len, v_head])?
+                slice(
+                    ctx,
+                    gv,
+                    &[0, 0, first_row, 0],
+                    &[1, kv_heads, end_row, v_head],
+                )?
             };
             if kquant.is_some() {
                 (gk, gv)
@@ -4687,57 +4843,51 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             (kh, vh)
         } else {
             (
-                gqa_repeat_heads(ctx, kh, kv_heads, g, total, head)?,
-                gqa_repeat_heads(ctx, vh, kv_heads, g, total, v_head)?,
+                gqa_repeat_heads(ctx, kh, kv_heads, g, visible_total, head)?,
+                gqa_repeat_heads(ctx, vh, kv_heads, g, visible_total, v_head)?,
             )
         };
         let mut compute_dt = f32t;
-        if nq == 1
-            && total < 1024
+        if use_fp16_paged_sdpa(nq, visible_total, head, causal, window)
             && head == v_head
-            && matches!(head, 64 | 96 | 128 | 256)
             && head_sink.is_none()
             && softcap == 0.0
             && [qh, kh, vh]
                 .iter()
                 .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)
+            && ctx.is_gpu_stream()?
         {
-            let mut device = unsafe { mlx::mlx_device_new() };
-            let mut kind = mlx::mlx_device_type__MLX_CPU;
-            let rc = unsafe { mlx::mlx_stream_get_device(&mut device, ctx.stream()) };
-            let rc = if rc == 0 {
-                unsafe { mlx::mlx_device_get_type(&mut kind, device) }
-            } else {
-                rc
-            };
-            unsafe { mlx::mlx_device_free(device) };
-            if rc != 0 {
-                return Err(format!(
-                    "PagedAttention: MLX stream device inspection failed (status {rc}); \
-                     verify the MLX runtime installation and stream initialization"
-                ));
-            }
-            if kind == mlx::mlx_device_type__MLX_GPU {
-                // MLX 0.32.4's single-pass vector kernel keeps all reductions in FP32.
-                // Two-pass attention and head-192 FP16 do not match the FP32 reference.
-                compute_dt = mlx::mlx_dtype__MLX_FLOAT16;
-            }
+            // MLX 0.32.4's single-pass vector kernel (nq == 1, visible_total < 1024,
+            // head in {64, 96, 128, 256}) and Steel FlashAttention (nq > 8, !causal,
+            // unwindowed, head in {64, 96, 128}) keep reductions in FP32 and match the
+            // FP32 reference in FP16 output precision. Head dim 256 with nq > 1 hits a
+            // slower non-Steel fallback in MLX and stays in FP32.
+            compute_dt = mlx::mlx_dtype__MLX_FLOAT16;
         }
         let qh = ctx.astype(qh, compute_dt)?;
         let kh = ctx.astype(kh, compute_dt)?;
         let vh = ctx.astype(vh, compute_dt)?;
-        let window = attr_int(n, "local_window_size", -1) as i32;
-        let mask = if compute_dt == mlx::mlx_dtype__MLX_FLOAT16 && window <= 0 {
+        let mask = if elide_paged_sdpa_mask(
+            nq,
+            causal,
+            window,
+            compute_dt == mlx::mlx_dtype__MLX_FLOAT16,
+        ) {
             None
         } else {
-            let mut mask = if attr_int(n, "is_causal", 1) != 0 {
-                causal_mask_topleft(ctx, nq, total, pastb, compute_dt)?
+            let mut mask = if causal {
+                causal_mask_topleft(ctx, nq, visible_total, pastb - read_start, compute_dt)?
             } else {
-                ctx.zeros(&[nq, total], compute_dt)?
+                ctx.zeros(&[nq, visible_total], compute_dt)?
             };
             if window > 0 {
-                let key_pos = ctx.arange(0.0, total as f64, 1.0, mlx::mlx_dtype__MLX_INT32)?;
-                let key_pos = ctx.reshape(key_pos, &[1, total])?;
+                let key_pos = ctx.arange(
+                    read_start as f64,
+                    (read_start + visible_total) as f64,
+                    1.0,
+                    mlx::mlx_dtype__MLX_INT32,
+                )?;
+                let key_pos = ctx.reshape(key_pos, &[1, visible_total])?;
                 let left = ctx.arange(
                     (pastb - window + 1) as f64,
                     (pastb + nq - window + 1) as f64,
@@ -4750,7 +4900,7 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 mask = ctx.where_(allowed, mask, neg)?;
             }
             let mask = ctx.astype(mask, compute_dt)?;
-            let mask = ctx.reshape(mask, &[1, 1, nq, total])?;
+            let mask = ctx.reshape(mask, &[1, 1, nq, visible_total])?;
             Some(mask)
         };
         let o = paged_sdpa(ctx, qh, kh, vh, scale, mask, head_sink, softcap)?; // [1,H,nq,head]
@@ -4775,6 +4925,13 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
     };
     if cache_updated {
         if cache_patches {
+            let skip_scatter = deferred_scatter.is_some()
+                && ctx.can_skip_scattered_cache(&n.inputs[3], n.outputs.get(1))?
+                && (vcache.is_none()
+                    || ctx.can_skip_scattered_cache(&n.inputs[4], n.outputs.get(2))?);
+            if !skip_scatter {
+                materialize_scatter(ctx, &mut deferred_scatter, &mut kcache, &mut vcache)?;
+            }
             kcache = ctx.write_back_input_patches(
                 &n.inputs[3],
                 kcache,
@@ -4790,6 +4947,7 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 n.outputs.get(2),
             )?);
         } else {
+            materialize_scatter(ctx, &mut deferred_scatter, &mut kcache, &mut vcache)?;
             kcache = ctx.write_back_input_rows(
                 &n.inputs[3],
                 kcache,
@@ -5156,7 +5314,7 @@ pub fn register_attention(registry: &mut OpRegistry) {
     // RotaryEmbedding: ai.onnx entered at opset 23; com.microsoft is version-insensitive.
     registry.register_shape_classified(
         OpRegistration {
-            semantic_state: crate::registry::SemanticState::Unknown,
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "",
             op_type: "RotaryEmbedding",
             min_opset: 23,
@@ -5168,7 +5326,7 @@ pub fn register_attention(registry: &mut OpRegistry) {
     );
     registry.register_shape_classified(
         OpRegistration {
-            semantic_state: crate::registry::SemanticState::Unknown,
+            semantic_state: crate::registry::SemanticState::Stateless,
             domain: "com.microsoft",
             op_type: "RotaryEmbedding",
             min_opset: K_ANY_OPSET,
@@ -5178,16 +5336,27 @@ pub fn register_attention(registry: &mut OpRegistry) {
         },
         rotary_embedding_compile_shape_safety,
     );
-    shape_keyed(
-        registry,
-        "com.microsoft",
-        "MRotaryEmbedding",
-        K_ANY_OPSET,
-        K_ANY_OPSET,
-        mrotary_embedding_op,
-        mrotary_embedding_claim,
+    registry.register_shape_keyed(
+        OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
+            domain: "com.microsoft",
+            op_type: "MRotaryEmbedding",
+            min_opset: K_ANY_OPSET,
+            max_opset: K_ANY_OPSET,
+            handler: mrotary_embedding_op,
+            claim: mrotary_embedding_claim,
+        },
         crate::registry::MLX_SLICE_SHAPE_REASON,
     );
+}
+
+fn use_fp16_paged_sdpa(nq: i32, visible_total: i32, head: i32, causal: bool, window: i32) -> bool {
+    (nq == 1 && visible_total < 1024 && matches!(head, 64 | 96 | 128 | 256))
+        || (nq > 8 && !causal && window <= 0 && matches!(head, 64 | 96 | 128))
+}
+
+fn elide_paged_sdpa_mask(nq: i32, causal: bool, window: i32, fp16: bool) -> bool {
+    window <= 0 && (!causal || (fp16 && nq == 1))
 }
 
 #[cfg(test)]
@@ -5195,9 +5364,12 @@ mod tests {
     use super::{
         ATTENTION_COMPOSED_COMPILE_REASON, GQA_BIAS_COMPILE_REASON, GQA_SLIDING_COMPILE_REASON,
         GQA_UNSUPPORTED_COMPILE_REASON, attention_compile_shape_safety_for,
-        attention_mask_dimension_is_compatible, group_query_attention_compile_shape_safety_for,
-        mlx_softmax_precision, pad_short_sdpa_head,
+        attention_mask_dimension_is_compatible, elide_paged_sdpa_mask,
+        group_query_attention_compile_shape_safety_for, mlx_softmax_precision, pad_short_sdpa_head,
+        paged_sdpa, use_fp16_paged_sdpa,
     };
+    use crate::engine::{Plan, TranslationContext};
+    use crate::mlx::{Array, Stream, VectorArray};
     use crate::registry::CompileShapeSafety;
     use crate::sys::mlx;
 
@@ -5317,5 +5489,449 @@ mod tests {
         assert!(attention_mask_dimension_is_compatible(3, 4, true));
         assert!(!attention_mask_dimension_is_compatible(3, 4, false));
         assert!(!attention_mask_dimension_is_compatible(5, 4, true));
+    }
+
+    #[test]
+    fn paged_sdpa_fp16_and_mask_elision_policy() {
+        assert!(use_fp16_paged_sdpa(1, 512, 128, true, -1));
+        assert!(use_fp16_paged_sdpa(1, 512, 256, true, -1));
+        assert!(!use_fp16_paged_sdpa(1, 1024, 128, true, -1));
+        assert!(use_fp16_paged_sdpa(2064, 2064, 128, false, -1));
+        assert!(!use_fp16_paged_sdpa(2064, 2064, 256, false, -1));
+        assert!(!use_fp16_paged_sdpa(8, 2064, 128, false, -1));
+        assert!(!use_fp16_paged_sdpa(32, 2064, 128, true, -1));
+        assert!(!use_fp16_paged_sdpa(32, 2064, 128, false, 512));
+
+        assert!(elide_paged_sdpa_mask(8, false, -1, false));
+        assert!(elide_paged_sdpa_mask(2064, false, -1, true));
+        assert!(!elide_paged_sdpa_mask(8, false, 256, false));
+        assert!(!elide_paged_sdpa_mask(8, true, -1, false));
+        assert!(elide_paged_sdpa_mask(1, true, -1, true));
+    }
+
+    #[test]
+    fn quantized_paged_attention_gather_enforces_causal_mask() {
+        use super::paged_attention_op;
+        use crate::engine::{NodeDesc, OutRef, Src, TensorRef};
+        crate::mlx::install_error_handler();
+        let stream = Stream::new_default_gpu();
+        let (num_heads, kv_heads, head, block_size, nq, past) =
+            (2i32, 2i32, 16i32, 4i32, 4i32, 2i32);
+        let hidden = (num_heads * head) as usize;
+        let out_ref = |name: &str| OutRef {
+            name: name.to_string(),
+            external: false,
+            ctx_index: 0,
+            otype: crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        };
+        let iref = |name: &str| TensorRef {
+            name: name.to_string(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+
+        let run = |future_value_scale: f32| -> Vec<f32> {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            let q_f32: Vec<f32> = (0..(nq as usize * hidden))
+                .map(|i| (((i * 13 + 3) % 17) as f32 - 8.0) * 0.05)
+                .collect();
+            let k_f32: Vec<f32> = (0..(nq as usize * hidden))
+                .map(|i| {
+                    let row = i / hidden;
+                    let base = (((i * 11 + 5) % 19) as f32 - 9.0) * 0.05;
+                    if row >= 2 { base * 4.0 } else { base }
+                })
+                .collect();
+            let v_f32: Vec<f32> = (0..(nq as usize * hidden))
+                .map(|i| {
+                    let row = i / hidden;
+                    let base = (((i * 7 + 1) % 15) as f32 - 7.0) * 0.05;
+                    if row >= 2 {
+                        base * future_value_scale
+                    } else {
+                        base
+                    }
+                })
+                .collect();
+            // Pre-populate 2 blocks x 4 slots x 2 heads x 16 dims INT8 cache (past = 2 tokens).
+            let cache_len = (2 * block_size * kv_heads * head) as usize;
+            let kcache_i8: Vec<i8> = (0..cache_len)
+                .map(|i| ((i * 5 + 3) % 21) as i8 - 10)
+                .collect();
+            let vcache_i8: Vec<i8> = (0..cache_len)
+                .map(|i| ((i * 3 + 7) % 19) as i8 - 9)
+                .collect();
+            let cum_i32 = [0i32, nq];
+            let past_i32 = [past];
+            let bt_i32 = [0i32, 1i32];
+            let scale_f32 = [0.05f32];
+
+            let q = ctx.keep(Array::from_data(
+                q_f32.as_ptr().cast(),
+                &[nq, num_heads * head],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let k = ctx.keep(Array::from_data(
+                k_f32.as_ptr().cast(),
+                &[nq, kv_heads * head],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let v = ctx.keep(Array::from_data(
+                v_f32.as_ptr().cast(),
+                &[nq, kv_heads * head],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let kc = ctx.keep(Array::from_data(
+                kcache_i8.as_ptr().cast(),
+                &[2, block_size, kv_heads, head],
+                mlx::mlx_dtype__MLX_INT8,
+            ));
+            let vc = ctx.keep(Array::from_data(
+                vcache_i8.as_ptr().cast(),
+                &[2, block_size, kv_heads, head],
+                mlx::mlx_dtype__MLX_INT8,
+            ));
+            let cum = ctx.keep(Array::from_data(
+                cum_i32.as_ptr().cast(),
+                &[2],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let past_arr = ctx.keep(Array::from_data(
+                past_i32.as_ptr().cast(),
+                &[1],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let bt = ctx.keep(Array::from_data(
+                bt_i32.as_ptr().cast(),
+                &[1, 2],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let ks = ctx.keep(Array::from_data(
+                scale_f32.as_ptr().cast(),
+                &[1],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            let vs = ctx.keep(Array::from_data(
+                scale_f32.as_ptr().cast(),
+                &[1],
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+
+            for (nm, arr) in [
+                ("q", q),
+                ("k", k),
+                ("v", v),
+                ("kc", kc),
+                ("vc", vc),
+                ("cum", cum),
+                ("past", past_arr),
+                ("bt", bt),
+                ("ks", ks),
+                ("vs", vs),
+            ] {
+                ctx.bind(&out_ref(nm), arr);
+            }
+            let mut ints = std::collections::HashMap::new();
+            ints.insert("num_heads".to_string(), num_heads as i64);
+            ints.insert("kv_num_heads".to_string(), kv_heads as i64);
+            let mut strings = std::collections::HashMap::new();
+            strings.insert("k_quant_type".to_string(), "PER_TENSOR".to_string());
+            strings.insert("v_quant_type".to_string(), "PER_TENSOR".to_string());
+            strings.insert("k_cache_dtype".to_string(), "int8".to_string());
+            strings.insert("v_cache_dtype".to_string(), "int8".to_string());
+            let node = NodeDesc {
+                node_id: 0,
+                op_type: "PagedAttention".to_string(),
+                domain: "com.microsoft".to_string(),
+                name: "pa_quant_causal".to_string(),
+                since_version: 1,
+                inputs: vec![
+                    iref("q"),
+                    iref("k"),
+                    iref("v"),
+                    iref("kc"),
+                    iref("vc"),
+                    iref("cum"),
+                    iref("past"),
+                    iref("bt"),
+                    TensorRef::absent(),
+                    TensorRef::absent(),
+                    TensorRef::absent(),
+                    TensorRef::absent(),
+                    TensorRef::absent(),
+                    TensorRef::absent(),
+                    iref("ks"),
+                    iref("vs"),
+                ],
+                outputs: vec![out_ref("out"), out_ref("pkc"), out_ref("pvc")],
+                ints,
+                floats: std::collections::HashMap::new(),
+                int_arrays: std::collections::HashMap::new(),
+                float_arrays: std::collections::HashMap::new(),
+                strings,
+                string_arrays: std::collections::HashMap::new(),
+                tensors: std::collections::HashMap::new(),
+                subgraphs: Vec::new(),
+                compile_shape_safety: crate::registry::CompileShapeSafety::ShapeKeyedOnly {
+                    reason: "test",
+                },
+                qdq: None,
+                lut4: None,
+                packed_weight: None,
+            };
+            paged_attention_op(&mut ctx, &node).unwrap();
+            let out = ctx.resolve(&iref("out")).unwrap();
+            let mut outs = VectorArray::new();
+            outs.append(out);
+            crate::mlx::eval(&outs).unwrap();
+            let slice = unsafe {
+                std::slice::from_raw_parts(mlx::mlx_array_data_float32(out), nq as usize * hidden)
+            };
+            slice.to_vec()
+        };
+
+        let out_a = run(1.0);
+        let out_b = run(-25.0);
+        // Query rows 0 and 1 must not attend to future tokens (rows 2 and 3).
+        for row in 0..2 {
+            for c in 0..hidden {
+                let idx = row * hidden + c;
+                assert!(
+                    (out_a[idx] - out_b[idx]).abs() <= 1e-6,
+                    "quantized PagedAttention leaked future token values into query row {row} col {c}: {} vs {}",
+                    out_a[idx],
+                    out_b[idx]
+                );
+            }
+        }
+        // Query row 3 DOES attend to rows 2 and 3, so changing future V must change row 3.
+        let row3_diff: f32 = (0..hidden)
+            .map(|c| (out_a[3 * hidden + c] - out_b[3 * hidden + c]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            row3_diff > 1e-2,
+            "expected future query row 3 to reflect modified V values, max_diff={row3_diff}"
+        );
+    }
+
+    #[test]
+    fn rotary_validation_tracks_reshaped_boundary_input_when_plan_nodes_taken() {
+        use super::validate_rotary_positions;
+        use crate::engine::{NodeDesc, OutRef, Src, SubgraphDesc, TensorRef};
+        crate::mlx::install_error_handler();
+        let stream = Stream::new_default_cpu();
+        let out_ref = |name: &str| OutRef {
+            name: name.to_string(),
+            external: false,
+            ctx_index: 0,
+            otype: crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        };
+        let pos_boundary = TensorRef {
+            name: "pos_in".to_string(),
+            source: Src::CtxInput,
+            ctx_index: 7,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let pos_reshaped = TensorRef {
+            name: "pos_reshaped".to_string(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let reshape_node = NodeDesc {
+            node_id: 0,
+            op_type: "Reshape".to_string(),
+            domain: String::new(),
+            name: "reshape_pos".to_string(),
+            since_version: 14,
+            inputs: vec![pos_boundary.clone()],
+            outputs: vec![out_ref("pos_reshaped")],
+            ints: std::collections::HashMap::new(),
+            floats: std::collections::HashMap::new(),
+            int_arrays: std::collections::HashMap::new(),
+            float_arrays: std::collections::HashMap::new(),
+            strings: std::collections::HashMap::new(),
+            string_arrays: std::collections::HashMap::new(),
+            tensors: std::collections::HashMap::new(),
+            subgraphs: Vec::new(),
+            compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
+            qdq: None,
+            lut4: None,
+            packed_weight: None,
+        };
+        let mut plan = Plan::new(vec![reshape_node]);
+        // Simulate eager `Plan::execute()` temporarily taking `plan.nodes`.
+        let taken = std::mem::take(&mut plan.nodes);
+        assert!(plan.nodes.is_empty());
+
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        assert_eq!(
+            ctx.reshaped_boundary_input("pos_reshaped")
+                .map(|r| (r.source, r.ctx_index)),
+            Some((Src::CtxInput, 7))
+        );
+
+        // Pre-mark `(ctx_index=7, rows=16, span=1)` as already validated and confirm
+        // `validate_rotary_positions` short-circuits via `reshaped_boundary_input` even with
+        // `plan.nodes` empty and `ort_api` null (would fail if it tried to re-read `pos_in`).
+        let x = ctx.keep(Array::from_data(
+            [0.0f32; 8].as_ptr().cast(),
+            &[1, 2, 4],
+            mlx::mlx_dtype__MLX_FLOAT32,
+        ));
+        let cos = ctx.keep(Array::from_data(
+            [1.0f32; 32].as_ptr().cast(),
+            &[16, 2],
+            mlx::mlx_dtype__MLX_FLOAT32,
+        ));
+        let pos = ctx.keep(Array::from_data(
+            [0i64, 1i64].as_ptr().cast(),
+            &[1, 2],
+            mlx::mlx_dtype__MLX_INT64,
+        ));
+        ctx.bind(&out_ref("x"), x);
+        ctx.bind(&out_ref("cos"), cos);
+        ctx.bind(&out_ref("pos_reshaped"), pos);
+        ctx.mark_rotary_bounds_validated(7, 16, 1);
+
+        let iref = |name: &str| TensorRef {
+            name: name.to_string(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let rope_node = NodeDesc {
+            node_id: 1,
+            op_type: "RotaryEmbedding".to_string(),
+            domain: "com.microsoft".to_string(),
+            name: "rope_test".to_string(),
+            since_version: 1,
+            inputs: vec![iref("x"), pos_reshaped.clone(), iref("cos"), iref("cos")],
+            outputs: vec![out_ref("y")],
+            ints: std::collections::HashMap::new(),
+            floats: std::collections::HashMap::new(),
+            int_arrays: std::collections::HashMap::new(),
+            float_arrays: std::collections::HashMap::new(),
+            strings: std::collections::HashMap::new(),
+            string_arrays: std::collections::HashMap::new(),
+            tensors: std::collections::HashMap::new(),
+            subgraphs: Vec::new(),
+            compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
+            qdq: None,
+            lut4: None,
+            packed_weight: None,
+        };
+        validate_rotary_positions(&mut ctx, &rope_node).unwrap();
+
+        // Confirm `run_subgraph` restores `subgraph_depth` even when the body errors, so
+        // top-level `reshaped_boundary_input` remains intact afterward.
+        let failing_sg = SubgraphDesc {
+            local_initializer_names: Vec::new(),
+            attr_name: "body".to_string(),
+            input_names: vec!["pos_reshaped".to_string()],
+            output_names: vec!["missing_output".to_string()],
+            nodes: Vec::new(),
+        };
+        assert!(ctx.run_subgraph(&failing_sg, &[pos]).is_err());
+        assert_eq!(
+            ctx.reshaped_boundary_input("pos_reshaped")
+                .map(|r| r.ctx_index),
+            Some(7)
+        );
+        drop(ctx);
+        plan.nodes = taken;
+    }
+
+    #[test]
+    fn paged_sdpa_noncausal_fp16_steel_matches_fp32_on_gpu() {
+        crate::mlx::install_error_handler();
+        let stream = Stream::new_default_gpu();
+        let (h, nq, kv, d) = (8i32, 32i32, 1024i32, 128i32);
+        let q_f32: Vec<f32> = (0..(h * nq * d) as usize)
+            .map(|i| (((i * 31 + 7) % 89) as f32 - 44.0) * 0.02)
+            .collect();
+        let k_f32: Vec<f32> = (0..(h * kv * d) as usize)
+            .map(|i| (((i * 19 + 5) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        let v_f32: Vec<f32> = (0..(h * kv * d) as usize)
+            .map(|i| (((i * 23 + 3) % 79) as f32 - 39.0) * 0.02)
+            .collect();
+        let scale = 1.0f32 / (d as f32).sqrt();
+
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let q = ctx.keep(Array::from_data(
+            q_f32.as_ptr().cast(),
+            &[1, h, nq, d],
+            mlx::mlx_dtype__MLX_FLOAT32,
+        ));
+        let k = ctx.keep(Array::from_data(
+            k_f32.as_ptr().cast(),
+            &[1, h, kv, d],
+            mlx::mlx_dtype__MLX_FLOAT32,
+        ));
+        let v = ctx.keep(Array::from_data(
+            v_f32.as_ptr().cast(),
+            &[1, h, kv, d],
+            mlx::mlx_dtype__MLX_FLOAT32,
+        ));
+        let q16 = ctx.astype(q, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+        let k16 = ctx.astype(k, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+        let v16 = ctx.astype(v, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
+        let q32 = ctx.astype(q16, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+        let k32 = ctx.astype(k16, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+        let v32 = ctx.astype(v16, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+        let zero_mask = ctx
+            .zeros(&[1, 1, nq, kv], mlx::mlx_dtype__MLX_FLOAT32)
+            .unwrap();
+
+        let ref_o = paged_sdpa(&mut ctx, q32, k32, v32, scale, Some(zero_mask), None, 0.0).unwrap();
+        let fp16_o = paged_sdpa(&mut ctx, q16, k16, v16, scale, None, None, 0.0).unwrap();
+        let fp16_o32 = ctx.astype(fp16_o, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+
+        let mut outs = VectorArray::new();
+        outs.append(ref_o);
+        outs.append(fp16_o32);
+        crate::mlx::eval(&outs).unwrap();
+
+        let n = (h * nq * d) as usize;
+        let ref_s = unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(ref_o), n) };
+        let got_s = unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(fp16_o32), n) };
+        let mut max_err = 0.0f32;
+        for i in 0..n {
+            max_err = max_err.max((ref_s[i] - got_s[i]).abs());
+        }
+        assert!(
+            max_err <= 1e-3,
+            "non-causal FP16 Steel SDPA drifted from FP32 reference: max_err={max_err}"
+        );
     }
 }
