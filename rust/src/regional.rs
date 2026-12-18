@@ -191,6 +191,7 @@ struct Call {
     kctx: *mut ort::OrtKernelContext,
     stream: mlxsys::mlx_stream,
     resources: *const crate::resources::OperationResources,
+    shadow: Option<*const crate::shadow::ShadowPipeline>,
 }
 // The current operation lends resources ONLY across synchronous compile/apply.
 // A stale/later callback sees None rather than dereferencing an expired owner.
@@ -700,7 +701,7 @@ impl Region {
             );
             return Ok(false);
         }
-        let (api, kctx, stream, resources) = parent.region_call_context();
+        let (api, kctx, stream, resources, shadow) = parent.region_call_context();
         let template = Rc::clone(&self.state.template);
         if template.active.get().is_some() {
             return Err("MLX region apply reentered an active trace template; serialize this plan's Compute calls".into());
@@ -710,6 +711,7 @@ impl Region {
             kctx,
             stream,
             resources,
+            shadow: shadow.map(std::ptr::from_ref),
         }));
         let live = ActiveCall(&template.active);
         *template.last_error.borrow_mut() = None;
@@ -856,7 +858,8 @@ unsafe extern "C" fn trace(
         template.traces.set(template.traces.get().saturating_add(1));
         resources.with_scope(crate::resources::Class::Session, || {
             let mut context =
-                TranslationContext::new(&mut plan, call.api, call.kctx, call.stream, resources);
+                TranslationContext::new(&mut plan, call.api, call.kctx, call.stream, resources)
+                    .with_shadow_opt(call.shadow.map(|p| unsafe { &*p }));
             context.set_shape_keyed_compile(true);
             context.set_general_trace();
             let input = std::mem::ManuallyDrop::new(VectorArray::from_raw(input));
@@ -989,6 +992,9 @@ mod tests {
         let mut independent = planned();
         crate::runtime::CompileOptions {
             enable_compile: false,
+            shadow: std::sync::Arc::new(crate::shadow::ShadowPipeline::new()),
+            quarantine: std::sync::Arc::new(crate::runtime::SessionQuarantine::new()),
+            parallel_worker: None,
         }
         .apply(&mut disabled);
         assert!(
@@ -1000,6 +1006,9 @@ mod tests {
         independent.compiled.enabled = false;
         crate::runtime::CompileOptions {
             enable_compile: true,
+            shadow: std::sync::Arc::new(crate::shadow::ShadowPipeline::new()),
+            quarantine: std::sync::Arc::new(crate::runtime::SessionQuarantine::new()),
+            parallel_worker: None,
         }
         .apply(&mut independent);
         assert!(!independent.compiled.enabled);
@@ -1671,5 +1680,141 @@ mod tests {
             nodes: vec![],
         });
         assert!(!eligible(&nested));
+    }
+
+    #[test]
+    fn regional_trace_with_shadow_retains_owned_initializer_across_plan_teardown() {
+        use crate::mlx::{Array, Stream, VectorArray};
+        use crate::shadow::{CompiledClusterBoundary, RootGraphProposal, ShadowPipeline};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        // Build an owned initializer [10.0, 20.0, 30.0, 40.0] that lives on the template Plan.
+        let init_vals = [10.0f32, 20.0, 30.0, 40.0];
+        let mut init_bytes = Vec::with_capacity(16);
+        for v in init_vals {
+            init_bytes.extend_from_slice(&v.to_ne_bytes());
+        }
+        let storage = Arc::new(crate::host_bytes::HostBytes::from(init_bytes));
+        let weak = Arc::downgrade(&storage);
+        let init_ptr = storage.as_ptr();
+
+        // Mixed graph: eager boundary NonZero -> regional Add(x, owned_init) -> Relu.
+        let add = node(
+            "Add",
+            vec![
+                input("A", Src::Intermediate, 0),
+                TensorRef {
+                    name: "B".into(),
+                    source: Src::Initializer,
+                    ctx_index: 0,
+                    constant: true,
+                    shape_const: false,
+                    init: Some(crate::engine::InitData {
+                        data: init_ptr.cast(),
+                        shape: vec![4],
+                        dtype: 1,
+                        count: 4,
+                        owned: Some(Arc::clone(&storage)),
+                    }),
+                },
+            ],
+            &[("C", false)],
+        );
+        let relu = node(
+            "Relu",
+            vec![input("C", Src::Intermediate, 0)],
+            &[("Y", true)],
+        );
+        let boundary = node(
+            "NonZero",
+            vec![input("X", Src::CtxInput, 0)],
+            &[("A", false)],
+        );
+        let nodes = vec![boundary, add, relu];
+        let mut schedule = Schedule::build_for_test(&nodes).expect("regional schedule");
+        assert_eq!(schedule.regions.len(), 1);
+        assert_eq!(schedule.regions[0].schema.range, 1..3);
+
+        // Confirm an eligible ShadowPipeline so `may_shadow()` is true.
+        let shadow = ShadowPipeline::new();
+        let mut consumers = HashMap::new();
+        consumers.insert("h".to_string(), 1);
+        shadow.record_root_graph(RootGraphProposal {
+            all_claimed: true,
+            cluster_count: 2,
+            total_nodes: 2,
+            has_subgraphs: false,
+            root_outputs: ["y".to_string()].into_iter().collect(),
+            consumer_cluster_counts: consumers,
+        });
+        let c0_in = HashMap::from([("x".to_string(), 0)]);
+        let c0_out = HashMap::from([("h".to_string(), 0)]);
+        let c1_in = HashMap::from([("h".to_string(), 0)]);
+        let c1_out = HashMap::from([("y".to_string(), 0)]);
+        shadow.confirm_compiled(
+            &[
+                CompiledClusterBoundary {
+                    ctx_input_names: &c0_in,
+                    ctx_output_names: &c0_out,
+                    raw_node_count: 1,
+                },
+                CompiledClusterBoundary {
+                    ctx_input_names: &c1_in,
+                    ctx_output_names: &c1_out,
+                    raw_node_count: 1,
+                },
+            ],
+            false,
+        );
+        assert!(shadow.may_shadow());
+        shadow.start_shadow_run_for_test().unwrap();
+
+        // Execute the region under a parent TranslationContext attached to `shadow`.
+        let stream = Stream::new_default_gpu();
+        let mut parent_plan = Plan::new(vec![]);
+        let retained_output = {
+            let mut ctx = TranslationContext::new(
+                &mut parent_plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            )
+            .with_shadow(&shadow);
+            let x_vals = [1.0f32, 2.0, 3.0, 4.0];
+            let x_arr =
+                Array::from_data(x_vals.as_ptr().cast(), &[4], mlxsys::mlx_dtype__MLX_FLOAT32);
+            let x_raw = ctx.keep(x_arr);
+            ctx.seed("A".into(), x_raw);
+            let ran = schedule.regions[0]
+                .apply(&mut ctx, &nodes[1..3], 0, 0)
+                .expect("regional shadow execute");
+            assert!(ran, "region must execute through compiled closure");
+            let y_raw = ctx.env_get("Y").expect("regional output Y");
+            let y_borrow = std::mem::ManuallyDrop::new(Array::from_raw(y_raw));
+            y_borrow.retained().expect("retain regional output")
+        };
+
+        // Simulate session teardown while a quarantined GPU batch still holds `retained_output`.
+        drop(nodes);
+        drop(schedule);
+        drop(parent_plan);
+        drop(storage);
+        assert!(
+            weak.upgrade().is_some(),
+            "regional compiled closure must retain owned initializer backing after plan teardown"
+        );
+
+        let mut eval_v = VectorArray::new();
+        eval_v.append(retained_output.as_raw());
+        crate::mlx::eval(&eval_v).expect("eval retained regional output after teardown");
+        let got =
+            unsafe { std::slice::from_raw_parts(retained_output.data_bytes().cast::<f32>(), 4) };
+        assert_eq!(got, &[11.0, 22.0, 33.0, 44.0]);
+
+        drop(eval_v);
+        drop(retained_output);
+        shadow.on_run_end().unwrap();
     }
 }

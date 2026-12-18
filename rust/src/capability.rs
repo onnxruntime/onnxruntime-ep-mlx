@@ -45,6 +45,7 @@ pub(crate) unsafe fn get_capability(
     graph: *const ort::OrtGraph,
     support: *mut ort::OrtEpGraphSupportInfo,
     enable_compile: bool,
+    shadow: &crate::shadow::ShadowPipeline,
 ) -> *mut ort::OrtStatus {
     unsafe {
         let api = &*ort_api;
@@ -499,6 +500,54 @@ pub(crate) unsafe fn get_capability(
                 return st;
             }
             claimed += cluster.len();
+        }
+        if in_cf_body {
+            shadow.mark_ineligible();
+        } else {
+            let mut producer_cluster: HashMap<onnx_runtime_ir::ValueId, usize> = HashMap::new();
+            for (cid, cluster) in clusters.iter().enumerate() {
+                for &nid in cluster {
+                    for &val_id in snapshot.nodes[&nid].output_slots.iter().flatten() {
+                        producer_cluster.insert(val_id, cid);
+                    }
+                }
+            }
+            let mut consumer_clusters: HashMap<onnx_runtime_ir::ValueId, HashSet<usize>> =
+                HashMap::new();
+            for (cid, cluster) in clusters.iter().enumerate() {
+                for &nid in cluster {
+                    for &val_id in snapshot.nodes[&nid].input_slots.iter().flatten() {
+                        if let Some(&pc) = producer_cluster.get(&val_id)
+                            && pc != cid
+                        {
+                            consumer_clusters.entry(val_id).or_default().insert(cid);
+                        }
+                    }
+                }
+            }
+            let root_outputs: HashSet<String> = snapshot
+                .graph_output_slots
+                .iter()
+                .flatten()
+                .filter_map(|vid| snapshot.values.get(vid).map(|m| m.name.clone()))
+                .collect();
+            let consumer_cluster_counts: HashMap<String, usize> = consumer_clusters
+                .into_iter()
+                .filter_map(|(vid, set)| {
+                    snapshot
+                        .values
+                        .get(&vid)
+                        .map(|m| (m.name.clone(), set.len()))
+                })
+                .collect();
+            shadow.record_root_graph(crate::shadow::RootGraphProposal {
+                all_claimed: claimed == node_order.len() && claimed > 0,
+                cluster_count: clusters.len(),
+                total_nodes: node_order.len(),
+                has_subgraphs: !snapshot.subgraphs.is_empty(),
+                root_outputs,
+                consumer_cluster_counts,
+            });
         }
         log::debug!(
             "capability: {claimed}/{} nodes in {} fused subgraphs",

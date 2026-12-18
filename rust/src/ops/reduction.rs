@@ -2696,6 +2696,7 @@ mod fast_topk_tests {
             kctx,
             stream.as_raw(),
             &crate::resources::OperationResources::UNMANAGED,
+            None,
         )
         .expect("compiled eval failure on fast TopK should decline to eager fallback");
         assert!(!compiled_handled);

@@ -239,6 +239,23 @@ unsafe fn create_ep_impl(
                 Ok(value) => value.unwrap_or(true),
                 Err(status) => return status,
             };
+        let execution_mode =
+            match crate::config::session_execution_mode(&*f.ort_api, session_options) {
+                Ok(value) => value,
+                Err(status) => return status,
+            };
+        if crate::device::enabled()
+            && execution_mode == crate::config::SessionExecutionMode::Parallel
+        {
+            let message = CString::new(
+                "MLX device tensors (ONNXRUNTIME_EP_MLX_DEVICE_TENSORS=1) require ExecutionMode::ORT_SEQUENTIAL; keep inference and device-tensor transfers on one thread",
+            )
+            .unwrap();
+            return ((*f.ort_api).CreateStatus.unwrap())(
+                ort::OrtErrorCode_ORT_INVALID_ARGUMENT,
+                message.as_ptr(),
+            );
+        }
         let status = crate::memory::configure(&*f.ort_api, session_options);
         if !status.is_null() {
             return status;
@@ -251,7 +268,15 @@ unsafe fn create_ep_impl(
         } else {
             ptr::null_mut()
         };
-        let mlx_ep = MlxEp::new(f.ort_api, f.ep_api, &f.name, logger, enable_compile, memory);
+        let mlx_ep = MlxEp::new(
+            f.ort_api,
+            f.ep_api,
+            &f.name,
+            logger,
+            enable_compile,
+            execution_mode,
+            memory,
+        );
         *ep = mlx_ep.as_ptr();
         ptr::null_mut()
     }

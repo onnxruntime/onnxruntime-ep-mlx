@@ -8,18 +8,142 @@
 
 use std::ffi::{CString, c_void};
 use std::ptr;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
 
 use crate::engine::{Plan, Slot, TranslationContext};
 use crate::factory::ORT_API_VERSION;
 use crate::mlx::Stream;
 use crate::plan_builder;
+use crate::shadow::ShadowPipeline;
 use crate::sys::ort;
+
+/// Session-wide device-completion quarantine flag shared across all fused subgraphs and `MlxEp`.
+///
+/// Unlike per-node thread affinity (`RunGate`), completion quarantine must propagate to every
+/// fused subgraph in the session once any node or `OnRunEnd` fails to prove GPU completion.
+pub(crate) struct SessionQuarantine {
+    quarantined: AtomicBool,
+}
+
+impl SessionQuarantine {
+    pub(crate) fn new() -> Self {
+        Self {
+            quarantined: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_quarantined(&self) -> bool {
+        self.quarantined.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn invalidate(&self) {
+        self.quarantined.store(true, Ordering::Release);
+    }
+}
+
+type ParallelTask = Box<dyn FnOnce() -> usize + Send>;
+
+struct ParallelWorkerInner {
+    tx: Option<std::sync::mpsc::Sender<(ParallelTask, std::sync::mpsc::SyncSender<usize>)>>,
+    worker_tid: ThreadId,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Dedicated MLX execution thread for `ExecutionMode::ORT_PARALLEL` sessions.
+///
+/// ORT's parallel executor may schedule the same fused subgraph onto different inter-op pool
+/// workers across repeated `Session::Run` calls. Routing `Compute` through one stable thread
+/// preserves MLX's thread-local default streams, compiled caches, and `RunGate` thread affinity
+/// across arbitrary inter-op worker counts without spawning one thread per fused subgraph.
+pub(crate) struct ParallelWorker {
+    inner: Mutex<Option<ParallelWorkerInner>>,
+}
+
+impl ParallelWorker {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn execute<F>(&self, task: F) -> Result<usize, String>
+    where
+        F: FnOnce() -> usize + Send + 'static,
+    {
+        let tx = {
+            let mut slot = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(worker) = slot.as_ref()
+                && worker.worker_tid == std::thread::current().id()
+            {
+                drop(slot);
+                return Ok(task());
+            }
+            if slot.is_none() {
+                let (tx, rx) =
+                    std::sync::mpsc::channel::<(ParallelTask, std::sync::mpsc::SyncSender<usize>)>(
+                    );
+                let (tid_tx, tid_rx) = std::sync::mpsc::sync_channel::<ThreadId>(1);
+                let join = std::thread::Builder::new()
+                    .name("onnxruntime-mlx-parallel".into())
+                    .spawn(move || {
+                        let _ = tid_tx.send(std::thread::current().id());
+                        while let Ok((job, reply)) = rx.recv() {
+                            let result = job();
+                            let _ = reply.send(result);
+                        }
+                    })
+                    .map_err(|error| {
+                        format!("onnxruntime-mlx: failed to spawn parallel worker thread: {error}")
+                    })?;
+                let worker_tid = tid_rx.recv().map_err(|_| {
+                    "onnxruntime-mlx: parallel worker exited during startup".to_string()
+                })?;
+                *slot = Some(ParallelWorkerInner {
+                    tx: Some(tx),
+                    worker_tid,
+                    join: Some(join),
+                });
+            }
+            slot.as_ref()
+                .and_then(|worker| worker.tx.as_ref())
+                .cloned()
+                .ok_or_else(|| "onnxruntime-mlx: parallel worker has shut down".to_string())?
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        tx.send((Box::new(task), reply_tx))
+            .map_err(|_| "onnxruntime-mlx: parallel worker channel closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "onnxruntime-mlx: parallel worker exited unexpectedly".to_string())
+    }
+}
+
+impl Drop for ParallelWorker {
+    fn drop(&mut self) {
+        let worker = self
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(mut worker) = worker {
+            drop(worker.tx.take());
+            if let Some(join) = worker.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
 
 /// Session-owned execution settings copied into each fused plan.
 pub(crate) struct CompileOptions {
     pub enable_compile: bool,
+    pub quarantine: Arc<SessionQuarantine>,
+    pub shadow: Arc<ShadowPipeline>,
+    pub parallel_worker: Option<Arc<ParallelWorker>>,
 }
 
 impl CompileOptions {
@@ -53,17 +177,18 @@ pub(crate) unsafe fn compile(
             Ok(host) => host,
             Err(message) => return ep_fail_status(api, message),
         };
+        if host.has_immutable_source_api() || crate::device::enabled() {
+            options.shadow.mark_ineligible();
+        }
+        let mut bundles = Vec::with_capacity(count);
         for index in 0..count {
             let graph = *graphs.add(index);
             let fused_node = *fused_nodes.add(index);
             match plan_builder::build_plan(api, graph, fused_node, host.has_immutable_source_api())
             {
-                Ok(mut plan) => {
-                    options.apply(&mut plan);
-                    *node_compute_infos.add(index) = SubgraphComputeInfo::new(ort_api, host, plan)
-                        as *mut ort::OrtNodeComputeInfo;
-                }
+                Ok(bundle) => bundles.push(bundle),
                 Err(message) => {
+                    options.shadow.mark_ineligible();
                     let message = CString::new(message)
                         .unwrap_or_else(|_| CString::new("MLX compile error").unwrap());
                     return (api.CreateStatus.unwrap())(
@@ -72,6 +197,39 @@ pub(crate) unsafe fn compile(
                     );
                 }
             }
+        }
+        let any_disqualifying = bundles.iter().any(|b| {
+            b.plan.requires_cpu_stream
+                || b.has_control_flow
+                || b.plan.narrow_shared_kv
+                || b.plan.has_paged_attention
+        });
+        let compiled_boundaries: Vec<crate::shadow::CompiledClusterBoundary<'_>> = bundles
+            .iter()
+            .map(|b| crate::shadow::CompiledClusterBoundary {
+                ctx_input_names: &b.ctx_input_names,
+                ctx_output_names: &b.ctx_output_names,
+                raw_node_count: b.raw_node_count,
+            })
+            .collect();
+        let confirmed_boundaries = options
+            .shadow
+            .confirm_compiled(&compiled_boundaries, any_disqualifying);
+        for (index, (mut bundle, boundary)) in
+            bundles.into_iter().zip(confirmed_boundaries).enumerate()
+        {
+            bundle.plan.graph_output_ctx_indices = boundary.graph_output_ctx_indices;
+            bundle.plan.output_consumer_counts = boundary.output_consumer_counts;
+            bundle.plan.shadow_consumer_input_indices = boundary.shadow_consumer_input_indices;
+            options.apply(&mut bundle.plan);
+            *node_compute_infos.add(index) = SubgraphComputeInfo::new(
+                ort_api,
+                host,
+                bundle.plan,
+                Arc::clone(&options.quarantine),
+                Arc::clone(&options.shadow),
+                options.parallel_worker.clone(),
+            ) as *mut ort::OrtNodeComputeInfo;
         }
         ptr::null_mut()
     }
@@ -100,6 +258,8 @@ struct SubgraphComputeInfo {
     base: ort::OrtNodeComputeInfo,
     ort_api: *const ort::OrtApi,
     host: crate::resources::HostApis,
+    shadow: Arc<ShadowPipeline>,
+    parallel_worker: Option<Arc<ParallelWorker>>,
     // MLX default streams are thread-local, so the run-owner thread resolves its own on first
     // Compute; a stream from the EP-construction thread fails to evaluate on any other thread.
     run_stream: Mutex<Option<Stream>>,
@@ -115,6 +275,9 @@ impl SubgraphComputeInfo {
         ort_api: *const ort::OrtApi,
         host: crate::resources::HostApis,
         plan: Plan,
+        quarantine: Arc<SessionQuarantine>,
+        shadow: Arc<ShadowPipeline>,
+        parallel_worker: Option<Arc<ParallelWorker>>,
     ) -> *mut SubgraphComputeInfo {
         let mut base: ort::OrtNodeComputeInfo = unsafe { std::mem::zeroed() };
         base.ort_version_supported = ORT_API_VERSION;
@@ -125,9 +288,11 @@ impl SubgraphComputeInfo {
             base,
             ort_api,
             host,
+            shadow,
+            parallel_worker,
             run_stream: Mutex::new(None),
             decode_stream: Mutex::new(None),
-            run_gate: RunGate::new(),
+            run_gate: RunGate::with_session_quarantine(quarantine),
             plan: Mutex::new(plan),
         }))
     }
@@ -158,13 +323,16 @@ pub(crate) unsafe fn semantic_state(
     Ok(plan.semantic_state())
 }
 
-/// Run ownership and serialization for one fused subgraph.
+/// Per-subgraph run ownership and serialization, paired with session-wide completion quarantine.
 ///
-/// MLX 0.6.0 evaluation is thread-affine. A session may issue concurrent Run
-/// calls, but a fused subgraph's cache and eager arena are mutable, so each call
-/// first enters this gate and only then borrows the plan.
-struct RunGate {
+/// Sequential sessions enforce thread affinity directly against the calling thread, while
+/// `ExecutionMode::ORT_PARALLEL` sessions route `Compute` through a session-scoped
+/// [`ParallelWorker`] so ORT's inter-op pool can reschedule subgraphs across worker threads
+/// without violating MLX thread affinity. Sharing [`SessionQuarantine`] propagates any completion
+/// failure to every subgraph in the session.
+pub(crate) struct RunGate {
     owner_thread: Mutex<RunOwner>,
+    session_quarantine: Arc<SessionQuarantine>,
     serial: Mutex<()>,
 }
 
@@ -175,36 +343,69 @@ enum RunOwner {
 }
 
 impl RunGate {
-    fn new() -> Self {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::with_session_quarantine(Arc::new(SessionQuarantine::new()))
+    }
+
+    pub(crate) fn with_session_quarantine(session_quarantine: Arc<SessionQuarantine>) -> Self {
         Self {
             owner_thread: Mutex::new(RunOwner::Unbound),
+            session_quarantine,
             serial: Mutex::new(()),
         }
     }
 
+    const QUARANTINED_MSG: &str = "onnxruntime-mlx: this compiled state is quarantined because device completion failed; recreate the InferenceSession before submitting more work";
+
     fn enter(&self) -> Result<MutexGuard<'_, ()>, String> {
+        if self.session_quarantine.is_quarantined() {
+            return Err(Self::QUARANTINED_MSG.into());
+        }
         let current = std::thread::current().id();
-        let mut owner = self
-            .owner_thread
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        match *owner {
-            RunOwner::CompletionFailed => return Err("onnxruntime-mlx: this compiled state is quarantined because device completion failed; recreate the InferenceSession before submitting more work".into()),
-            RunOwner::Unbound => *owner = RunOwner::Bound(current),
-            RunOwner::Bound(thread) if thread == current => {}
-            RunOwner::Bound(thread) => {
-                return Err(format!(
-                    "onnxruntime-mlx: this InferenceSession first ran on thread {thread:?} but Run() \
-                     was called from {current:?}. MLX eval is thread-affine — use one \
-                     InferenceSession per thread for concurrent inference."
-                ));
+        {
+            let mut owner = self
+                .owner_thread
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if self.session_quarantine.is_quarantined() {
+                return Err(Self::QUARANTINED_MSG.into());
+            }
+            match *owner {
+                RunOwner::CompletionFailed => return Err(Self::QUARANTINED_MSG.into()),
+                RunOwner::Unbound => *owner = RunOwner::Bound(current),
+                RunOwner::Bound(thread) if thread == current => {}
+                RunOwner::Bound(thread) => {
+                    return Err(format!(
+                        "onnxruntime-mlx: this InferenceSession first ran on thread {thread:?} but Run() \
+                         was called from {current:?}. MLX eval is thread-affine — use one \
+                         InferenceSession per thread for concurrent inference."
+                    ));
+                }
             }
         }
-        drop(owner);
-        Ok(self.acquire_serial())
+        let guard = self.acquire_serial();
+        // Recheck session and node quarantine AFTER acquiring `serial` so a caller that waited
+        // while a prior compute or `OnRunEnd` quarantined the session cannot proceed.
+        if self.is_quarantined() {
+            return Err(Self::QUARANTINED_MSG.into());
+        }
+        Ok(guard)
     }
 
-    fn invalidate_completion(&self) {
+    pub(crate) fn is_quarantined(&self) -> bool {
+        self.session_quarantine.is_quarantined()
+            || matches!(
+                *self
+                    .owner_thread
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+                RunOwner::CompletionFailed
+            )
+    }
+
+    pub(crate) fn invalidate_completion(&self) {
+        self.session_quarantine.invalidate();
         *self
             .owner_thread
             .lock()
@@ -236,7 +437,28 @@ unsafe extern "C" fn compute(
     state: *mut c_void,
     kctx: *mut ort::OrtKernelContext,
 ) -> *mut ort::OrtStatus {
-    let api = unsafe { (*(state as *const SubgraphComputeInfo)).ort_api };
+    let info = unsafe { &*(state as *const SubgraphComputeInfo) };
+    let api = info.ort_api;
+    if let Some(worker) = info.parallel_worker.as_ref() {
+        let state_addr = state as usize;
+        let kctx_addr = kctx as usize;
+        let api_addr = api as usize;
+        return match worker.execute(move || {
+            let api = api_addr as *const ort::OrtApi;
+            let status = unsafe {
+                crate::guard_ffi_status(api, "compute", || {
+                    compute_impl(
+                        state_addr as *mut c_void,
+                        kctx_addr as *mut ort::OrtKernelContext,
+                    )
+                })
+            };
+            status as usize
+        }) {
+            Ok(status) => status as *mut ort::OrtStatus,
+            Err(message) => unsafe { ep_fail_status(&*api, message) },
+        };
+    }
     unsafe { crate::guard_ffi_status(api, "compute", || compute_impl(state, kctx)) }
 }
 
@@ -249,13 +471,34 @@ unsafe fn compute_impl(
         let api = info.ort_api;
         // Keep serialization and thread affinity through exception completion,
         // not merely until the evaluator returns its first error.
+        // Do NOT touch `info.shadow` on `RunGate::enter` failure: a rejected concurrent or
+        // wrong-thread caller does not own the active run and must never abort it.
         let _run = match info.run_gate.enter() {
             Ok(guard) => guard,
             Err(message) => return ep_fail_status(&*api, message),
         };
+        // Serialize only while cross-subgraph shadow pipelining is active/eligible so an
+        // `ORT_PARALLEL` worker demoting the pipeline never races an in-flight shadowed Compute.
+        // Once disabled or demoted, this returns `None` immediately with zero lock contention.
+        let _shadow_compute = info.shadow.enter_compute_guard();
+        // Recheck session and shadow quarantine AFTER acquiring `compute_lock` so a subgraph that
+        // waited behind a failing sibling subgraph or `OnRunEnd` is rejected immediately.
+        if info.run_gate.is_quarantined() || info.shadow.is_quarantined() {
+            info.run_gate.invalidate_completion();
+            return ep_fail_status(&*api, RunGate::QUARANTINED_MSG.to_string());
+        }
         let resources = match crate::resources::OperationResources::from_context(&info.host, kctx) {
             Ok(resources) => resources,
-            Err(error) => return ep_fail_status(&*api, error),
+            Err(error) => {
+                if let Err(sync_err) = info.shadow.abort_and_sync() {
+                    info.run_gate.invalidate_completion();
+                    return ep_fail_status(
+                        &*api,
+                        format!("{error}; shadow pipeline sync failed: {sync_err}"),
+                    );
+                }
+                return ep_fail_status(&*api, error);
+            }
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             resources.with_scope(crate::resources::Class::Step, || {
@@ -284,10 +527,20 @@ unsafe fn compute_impl(
                 crate::panic_payload_message(&payload)
             ),
         };
-        match complete_failed_compute(info) {
-            Ok(()) => ep_fail_status(&*api, error),
-            Err(completion) => {
+        let shadow_sync = info.shadow.abort_and_sync();
+        let compute_sync = complete_failed_compute(info);
+        match (shadow_sync, compute_sync) {
+            (Ok(()), Ok(())) => ep_fail_status(&*api, error),
+            (s, c) => {
                 info.run_gate.invalidate_completion();
+                let mut reasons = Vec::new();
+                if let Err(e) = s {
+                    reasons.push(format!("shadow pipeline sync failed: {e}"));
+                }
+                if let Err(e) = c {
+                    reasons.push(e);
+                }
+                let completion = reasons.join("; ");
                 let quarantine = resources
                     .invalidate_input_completion()
                     .err()
@@ -353,6 +606,9 @@ unsafe fn compute_body(
     unsafe {
         let info = &*(state as *const SubgraphComputeInfo);
         let api = &*info.ort_api;
+        if let Err(message) = info.shadow.ensure_thread_or_demote() {
+            return ep_fail_status(api, message);
+        }
         let mut plan = info.plan.lock().unwrap_or_else(|error| error.into_inner());
         plan.input_wraps.prune();
         let seq_len = crate::compiled::detect_seq_len(info.ort_api, kctx, &plan);
@@ -411,6 +667,7 @@ unsafe fn compute_body(
                 kctx,
                 stream,
                 resources,
+                Some(&info.shadow),
             ) {
                 Ok(true) => {
                     tr.record_compute_path(
@@ -434,6 +691,7 @@ unsafe fn compute_body(
                 kctx,
                 stream,
                 resources,
+                Some(&info.shadow),
             ) {
                 Ok(true) => {
                     let key = seq_len
@@ -460,6 +718,7 @@ unsafe fn compute_body(
                 kctx,
                 stream,
                 resources,
+                Some(&info.shadow),
             ) {
                 Ok(true) => {
                     let key = if tr.active() {
@@ -488,7 +747,8 @@ unsafe fn compute_body(
             }
         }
 
-        let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream, resources);
+        let mut context = TranslationContext::new(&mut plan, info.ort_api, kctx, stream, resources)
+            .with_shadow(&info.shadow);
         match context.execute() {
             Ok(()) => {
                 tr.record_compute_path(
@@ -562,11 +822,14 @@ unsafe fn compute_shape_key(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::{Plan, RunGate, reset_stable_cross_caches, use_dedicated_decode_stream};
+    use super::{
+        ParallelWorker, Plan, RunGate, SessionQuarantine, reset_stable_cross_caches,
+        use_dedicated_decode_stream,
+    };
     use crate::engine::{NodeDesc, OutRef};
     use crate::sys::ort;
 
@@ -587,6 +850,9 @@ mod tests {
             std::ptr::null(),
             crate::resources::HostApis::unscoped_for_test(),
             pure,
+            std::sync::Arc::new(SessionQuarantine::new()),
+            std::sync::Arc::new(crate::shadow::ShadowPipeline::new()),
+            None,
         );
         let mut pointer = info.cast::<ort::OrtNodeComputeInfo>();
         assert_eq!(
@@ -738,6 +1004,68 @@ mod tests {
     }
 
     #[test]
+    fn per_node_run_gate_allows_parallel_nodes_while_propagating_session_quarantine() {
+        let quarantine = Arc::new(SessionQuarantine::new());
+        let info_a = super::SubgraphComputeInfo::new(
+            std::ptr::null(),
+            crate::resources::HostApis::unscoped_for_test(),
+            Plan::new(vec![semantic_node("Add")]),
+            Arc::clone(&quarantine),
+            Arc::new(crate::shadow::ShadowPipeline::new()),
+            None,
+        );
+        let info_b = super::SubgraphComputeInfo::new(
+            std::ptr::null(),
+            crate::resources::HostApis::unscoped_for_test(),
+            Plan::new(vec![semantic_node("Neg")]),
+            Arc::clone(&quarantine),
+            Arc::new(crate::shadow::ShadowPipeline::new()),
+            None,
+        );
+        // Distinct fused nodes in the same session may execute concurrently on different ORT
+        // worker threads (`ExecutionMode::ORT_PARALLEL`).
+        let (entered_a, entered_b) = (
+            Arc::new(std::sync::Barrier::new(2)),
+            Arc::new(std::sync::Barrier::new(2)),
+        );
+        let info_b_addr = info_b as usize;
+        let b_in = Arc::clone(&entered_a);
+        let b_out = Arc::clone(&entered_b);
+        let worker = std::thread::spawn(move || {
+            let info_b_ref = unsafe { &*(info_b_addr as *const super::SubgraphComputeInfo) };
+            let _guard_b = info_b_ref.run_gate.enter().unwrap();
+            b_in.wait();
+            b_out.wait();
+        });
+        {
+            let _guard_a = unsafe { &*info_a }.run_gate.enter().unwrap();
+            entered_a.wait();
+            entered_b.wait();
+        }
+        worker.join().unwrap();
+
+        // Calling the SAME fused node from a different thread is still rejected.
+        let info_a_addr = info_a as usize;
+        let same_node_foreign = std::thread::spawn(move || {
+            let info_a_ref = unsafe { &*(info_a_addr as *const super::SubgraphComputeInfo) };
+            info_a_ref.run_gate.enter().unwrap_err()
+        })
+        .join()
+        .unwrap();
+        assert!(same_node_foreign.contains("thread-affine"));
+
+        // Invalidating completion on node A (or OnRunEnd) quarantines every node in the session.
+        unsafe { &*info_a }.run_gate.invalidate_completion();
+        assert!(unsafe { &*info_a }.run_gate.enter().is_err());
+        assert!(unsafe { &*info_b }.run_gate.enter().is_err());
+        let mut ptrs = [
+            info_a.cast::<ort::OrtNodeComputeInfo>(),
+            info_b.cast::<ort::OrtNodeComputeInfo>(),
+        ];
+        unsafe { super::release_node_compute_infos(ptrs.as_mut_ptr(), 2) };
+    }
+
+    #[test]
     fn dedicated_stream_is_decode_only() {
         assert!(use_dedicated_decode_stream(true, Some(1)));
         assert!(!use_dedicated_decode_stream(true, Some(2)));
@@ -821,5 +1149,134 @@ mod tests {
             }
         });
         assert_eq!(maximum.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn run_gate_waiter_is_rejected_if_quarantined_while_waiting_on_serial() {
+        let quarantine = Arc::new(SessionQuarantine::new());
+        let gate_a = Arc::new(RunGate::with_session_quarantine(Arc::clone(&quarantine)));
+        let gate_b = Arc::new(RunGate::with_session_quarantine(Arc::clone(&quarantine)));
+
+        // Hold `gate_b.serial` before a waiter enters `gate_b.enter()`.
+        let held_serial = gate_b.acquire_serial();
+        let waiter_gate = Arc::clone(&gate_b);
+        let waiter = std::thread::spawn(move || waiter_gate.enter().map(|_| ()));
+        // Deterministically wait until the waiter passes the pre-lock check and binds `owner_thread`,
+        // right before blocking on `acquire_serial()`.
+        while matches!(
+            *gate_b.owner_thread.lock().unwrap(),
+            super::RunOwner::Unbound
+        ) {
+            std::thread::yield_now();
+        }
+        // A sibling subgraph quarantines the session before releasing `gate_b.serial`.
+        gate_a.invalidate_completion();
+        drop(held_serial);
+
+        let err = waiter.join().unwrap().unwrap_err();
+        assert!(err.contains("quarantined"));
+    }
+
+    #[test]
+    fn shadow_compute_guard_waiter_observes_session_quarantine_after_wakeup() {
+        use crate::shadow::{CompiledClusterBoundary, RootGraphProposal, ShadowPipeline};
+        use std::collections::{HashMap, HashSet};
+
+        let quarantine = Arc::new(SessionQuarantine::new());
+        let gate_a = Arc::new(RunGate::with_session_quarantine(Arc::clone(&quarantine)));
+        let gate_b = Arc::new(RunGate::with_session_quarantine(Arc::clone(&quarantine)));
+        let shadow = Arc::new(ShadowPipeline::new());
+
+        let mut counts = HashMap::new();
+        counts.insert("mid".to_string(), 1);
+        shadow.record_root_graph(RootGraphProposal {
+            all_claimed: true,
+            cluster_count: 2,
+            total_nodes: 2,
+            has_subgraphs: false,
+            root_outputs: HashSet::from(["out".to_string()]),
+            consumer_cluster_counts: counts,
+        });
+        let c0_in = HashMap::from([("in".to_string(), 0)]);
+        let c0_out = HashMap::from([("mid".to_string(), 0)]);
+        let c1_in = HashMap::from([("mid".to_string(), 0)]);
+        let c1_out = HashMap::from([("out".to_string(), 0)]);
+        shadow.confirm_compiled(
+            &[
+                CompiledClusterBoundary {
+                    ctx_input_names: &c0_in,
+                    ctx_output_names: &c0_out,
+                    raw_node_count: 1,
+                },
+                CompiledClusterBoundary {
+                    ctx_input_names: &c1_in,
+                    ctx_output_names: &c1_out,
+                    raw_node_count: 1,
+                },
+            ],
+            false,
+        );
+
+        let guard_a = shadow.enter_compute_guard().expect("guard acquired");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let shadow_b = Arc::clone(&shadow);
+        let gate_b_waiter = Arc::clone(&gate_b);
+        let waiter = std::thread::spawn(move || {
+            let _run = gate_b_waiter.enter().expect("pre-quarantine gate entered");
+            entered_tx.send(()).expect("signal main thread");
+            let _compute = shadow_b.enter_compute_guard();
+            gate_b_waiter.is_quarantined() || shadow_b.is_quarantined()
+        });
+        entered_rx.recv().expect("waiter entered gate_b");
+        while shadow.compute_lock_waiters() == 0 {
+            std::thread::yield_now();
+        }
+        gate_a.invalidate_completion();
+        drop(guard_a);
+
+        assert!(
+            waiter.join().unwrap(),
+            "subgraph waking from enter_compute_guard must observe session quarantine"
+        );
+    }
+
+    #[test]
+    fn parallel_worker_pins_repeated_multi_thread_runs_to_one_thread() {
+        let worker = Arc::new(ParallelWorker::new());
+        let gate = Arc::new(RunGate::new());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+
+        let handles: Vec<_> = (0..4)
+            .map(|caller| {
+                let worker = Arc::clone(&worker);
+                let gate = Arc::clone(&gate);
+                let observed = Arc::clone(&observed);
+                std::thread::spawn(move || {
+                    for iter in 0..8 {
+                        let gate = Arc::clone(&gate);
+                        let observed = Arc::clone(&observed);
+                        let value = worker
+                            .execute(move || {
+                                let _run = gate.enter().expect("stable worker satisfies RunGate");
+                                observed.lock().unwrap().push(std::thread::current().id());
+                                caller * 100 + iter
+                            })
+                            .expect("parallel worker execution succeeded");
+                        assert_eq!(value, caller * 100 + iter);
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let tids = observed.lock().unwrap();
+        assert_eq!(tids.len(), 32);
+        let first = tids[0];
+        assert!(
+            tids.iter().all(|tid| *tid == first),
+            "all parallel worker tasks must execute on one stable thread"
+        );
     }
 }

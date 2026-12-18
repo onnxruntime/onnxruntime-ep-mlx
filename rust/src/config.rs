@@ -74,9 +74,58 @@ pub(crate) unsafe fn boolean(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SessionExecutionMode {
+    Sequential,
+    Parallel,
+    Unknown,
+}
+
+fn is_sequential_mode_str(value: &str) -> bool {
+    value.eq_ignore_ascii_case("sequential")
+        || value.eq_ignore_ascii_case("ort_sequential")
+        || value == "0"
+}
+
+fn is_parallel_mode_str(value: &str) -> bool {
+    value.eq_ignore_ascii_case("parallel")
+        || value.eq_ignore_ascii_case("ort_parallel")
+        || value == "1"
+}
+
+/// Inspects the session execution mode from `OrtSessionOptions`.
+/// - `Sequential`: confirmed `ORT_SEQUENTIAL` with no non-sequential `session.execution_mode` override.
+/// - `Parallel`: confirmed `ORT_PARALLEL` or a parallel `session.execution_mode` config entry.
+/// - `Unknown`: null options, unavailable C-API getter, or unrecognized config string (shadowing fails closed).
+pub(crate) unsafe fn session_execution_mode(
+    api: &ort::OrtApi,
+    options: *const ort::OrtSessionOptions,
+) -> Result<SessionExecutionMode, *mut ort::OrtStatus> {
+    if options.is_null() {
+        return Ok(SessionExecutionMode::Unknown);
+    }
+    let Some(get_mode) = api.GetSessionExecutionMode else {
+        return Ok(SessionExecutionMode::Unknown);
+    };
+    let mut mode: ort::ExecutionMode = ort::ExecutionMode_ORT_PARALLEL;
+    let status = unsafe { get_mode(options, &mut mode) };
+    if !status.is_null() {
+        return Err(status);
+    }
+    if mode != ort::ExecutionMode_ORT_SEQUENTIAL {
+        return Ok(SessionExecutionMode::Parallel);
+    }
+    match unsafe { value(api, options, c"session.execution_mode")? } {
+        None => Ok(SessionExecutionMode::Sequential),
+        Some(mode_str) if is_sequential_mode_str(&mode_str) => Ok(SessionExecutionMode::Sequential),
+        Some(mode_str) if is_parallel_mode_str(&mode_str) => Ok(SessionExecutionMode::Parallel),
+        Some(_) => Ok(SessionExecutionMode::Unknown),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_bool;
+    use super::{is_parallel_mode_str, is_sequential_mode_str, parse_bool};
 
     #[test]
     fn boolean_settings_accept_only_zero_and_one() {
@@ -84,6 +133,28 @@ mod tests {
         assert_eq!(parse_bool("1"), Ok(true));
         for value in ["", "true", "false", "2", "-1", " 1", "01"] {
             assert!(parse_bool(value).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn execution_mode_parser_distinguishes_sequential_parallel_and_unknown() {
+        for value in [
+            "sequential",
+            "SEQUENTIAL",
+            "ORT_SEQUENTIAL",
+            "ort_sequential",
+            "0",
+        ] {
+            assert!(is_sequential_mode_str(value), "{value:?}");
+            assert!(!is_parallel_mode_str(value), "{value:?}");
+        }
+        for value in ["parallel", "PARALLEL", "ORT_PARALLEL", "ort_parallel", "1"] {
+            assert!(!is_sequential_mode_str(value), "{value:?}");
+            assert!(is_parallel_mode_str(value), "{value:?}");
+        }
+        for value in ["", "auto", "2"] {
+            assert!(!is_sequential_mode_str(value), "{value:?}");
+            assert!(!is_parallel_mode_str(value), "{value:?}");
         }
     }
 }
