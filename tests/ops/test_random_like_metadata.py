@@ -275,8 +275,8 @@ def test_random_like_metadata_actual_routes(tmp_path):
         env={**os.environ, "ONNXRUNTIME_EP_MLX_TRACE": str(trace)},
         check=True, timeout=120,
     )
-    events = [event["args"] for event in json.loads(trace.read_text())
-              if event.get("cat") == "ep.path"]
+    raw = json.loads(trace.read_text())
+    events = [event["args"] for event in raw if event.get("cat") == "ep.path"]
     for op in OPS:
         draws = [event for event in events if op in event.get("ops", "").split(",")]
         assert sum(event["path"] == "eager" for event in draws) == 8
@@ -285,11 +285,23 @@ def test_random_like_metadata_actual_routes(tmp_path):
         ]
     parents = [event for event in events if "If" in event.get("ops", "").split(",")]
     assert len(parents) == 8 and all(event["path"] == "eager" for event in parents)
-    adds = [event for event in events if event.get("ops", "") == "Add"
-            and event["path"] == "general"]
+    eager_draws = [
+        event for event in events
+        if event["path"] == "eager" and (set(event.get("ops", "").split(",")) & {*OPS, "If"})
+    ]
+    assert eager_draws and all("Add" in event.get("ops", "").split(",") for event in eager_draws)
+    eager_ids = {event["partition_id"] for event in eager_draws}
+    adds = [
+        event for event in raw
+        if event.get("cat") == "ep.region" and event["args"]["partition_id"] in eager_ids
+    ]
     assert len(adds) == 24
-    assert sum(event["cache"] == "MISS" for event in adds) == 6
-    assert sum(event["cache"] == "HIT" for event in adds) == 18
+    assert all(
+        event["name"] == "mlx.region[general]" and event["args"]["nodes"] == 1
+        for event in adds
+    )
+    assert sum(event["args"]["cache"] == "MISS" for event in adds) == 6
+    assert sum(event["args"]["cache"] == "HIT" for event in adds) == 18
 
 
 @pytest.mark.parametrize("op", OPS)
@@ -308,6 +320,8 @@ def test_random_like_cpu_string_producer(op, tmp_path):
     np.testing.assert_array_equal(total, draw + feeds["bias"])
     nodes = [event["args"] for event in json.loads(Path(session.end_profiling()).read_text())
              if event.get("cat") == "Node"]
-    assert any(event.get("provider") == "CPUExecutionProvider"
-               and event.get("op_name") == "StringConcat" for event in nodes)
-    assert sum(event.get("provider") == "MLXExecutionProvider" for event in nodes) >= 2
+    assert {
+        event.get("op_name") for event in nodes
+        if event.get("provider") == "CPUExecutionProvider"
+    } == {"StringConcat"}
+    assert sum(event.get("provider") == "MLXExecutionProvider" for event in nodes) == 1

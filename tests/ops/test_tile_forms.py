@@ -654,20 +654,28 @@ def test_tile_live_actual_routes(fixture, neighbor, tmp_path):
                  "ONNXRUNTIME_EP_MLX_NO_COMPILE": "0",
                  "ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE": "0"},
             check=True, timeout=120)
-        paths = [event["args"] for event in json.loads(trace.read_text())
-                 if event.get("cat") == "ep.path"]
+        raw = json.loads(trace.read_text())
+        paths = [event["args"] for event in raw if event.get("cat") == "ep.path"]
         tiles = [event for event in paths if "Tile" in event["ops"].split(",")]
+        expected_names = {"live_before", "live_tile", "live_after"}
+        if live == "produced":
+            expected_names.add("live_repeats_producer")
         assert len(tiles) == 4 and all(
-            event["path"] == "eager" and event["ops"] == "Tile"
-            and event["node_names"] == "live_tile" and event["cache"] == "n/a"
+            event["path"] == "eager" and event["cache"] == "n/a"
+            and {neighbor, "Tile"} <= set(event["ops"].split(","))
+            and set(event["node_names"].split(",")) == expected_names
             for event in tiles), paths
         assert len({event["partition_id"] for event in tiles}) == 1, paths
-        neighbors = [event for event in paths if event["path"] == "general"
-                     and neighbor in event["ops"].split(",")]
-        assert neighbors, paths
-        before = [event for event in neighbors if "live_before" in event["node_names"].split(",")]
-        assert [event["cache"] for event in before] == ["MISS", "HIT", "HIT", "HIT"], paths
-        assert len({event["partition_id"] for event in before}) == 1, paths
+        regions = [
+            event for event in raw
+            if event.get("cat") == "ep.region"
+            and event["args"]["partition_id"] == tiles[0]["partition_id"]
+        ]
+        assert all(event["name"] == "mlx.region[general]" for event in regions), regions
+        before = [event["args"] for event in regions if event["args"]["region_id"] == 0]
+        after = [event["args"] for event in regions if event["args"]["region_id"] == 1]
+        assert [event["cache"] for event in before] == ["MISS", "HIT", "HIT", "HIT"], regions
+        assert [event["cache"] for event in after] == ["MISS", "RETRACE", "RETRACE", "HIT"], regions
 
 
 def _control_model(kind):

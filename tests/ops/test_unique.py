@@ -414,17 +414,30 @@ def test_unique_actual_routes_and_compiled_neighbor_cache(tmp_path):
              "ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE": "0",
              "ONNXRUNTIME_EP_MLX_NO_PREFILL_COMPILE": "0"},
         check=True, timeout=120)
-    paths = [event["args"] for event in json.loads(trace.read_text())
-             if event.get("cat") == "ep.path"]
+    raw = json.loads(trace.read_text())
+    paths = [event["args"] for event in raw if event.get("cat") == "ep.path"]
     eager = [event for event in paths
              if set(event.get("ops", "").split(",")) & {"Unique", "If"}]
     assert len(eager) == 30
     assert all(event["path"] == "eager" for event in eager)
-    neighbors = [event for event in paths if "Neg" in event.get("ops", "").split(",")]
-    assert neighbors
-    assert any(event["path"] == "general" and event["cache"] == "HIT" for event in neighbors)
-    assert all(not set(event.get("ops", "").split(",")) & {"Unique", "If"}
-               for event in neighbors)
+    standalone = [event for event in paths if event.get("ops") == "Neg"]
+    assert standalone
+    assert any(event["path"] == "general" and event["cache"] == "HIT" for event in standalone)
+    crossing_ids = {
+        event["partition_id"] for event in eager
+        if "Neg" in event.get("ops", "").split(",")
+    }
+    assert crossing_ids
+    regions = [
+        event for event in raw
+        if event.get("cat") == "ep.region" and event["args"]["partition_id"] in crossing_ids
+    ]
+    assert len(regions) == 24
+    assert all(
+        event["name"] == "mlx.region[general]" and event["args"]["nodes"] == 1
+        for event in regions
+    )
+    assert any(event["args"]["cache"] == "HIT" for event in regions)
 
 
 def _rng_union_model(nested, seed):
@@ -489,17 +502,26 @@ def test_unique_actual_rng_union_routes(tmp_path):
              "ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE": "0",
              "ONNXRUNTIME_EP_MLX_NO_PREFILL_COMPILE": "0"},
         check=True, timeout=120)
-    paths = [event["args"] for event in json.loads(trace.read_text())
-             if event.get("cat") == "ep.path"]
+    raw = json.loads(trace.read_text())
+    paths = [event["args"] for event in raw if event.get("cat") == "ep.path"]
     unique = [event for event in paths
               if set(event.get("ops", "").split(",")) & {"Unique", "If"}]
     assert len(unique) == 20
     assert all(event["path"] == "eager" for event in unique)
-    neighbors = [event for event in paths if "Neg" in event.get("ops", "").split(",")]
-    assert neighbors
-    assert any(event["path"] == "general" and event["cache"] == "HIT" for event in neighbors)
-    assert all(not set(event.get("ops", "").split(",")) & {"Unique", "If"}
-               for event in neighbors)
+    standalone = [event for event in paths if event.get("ops") == "Neg"]
+    assert standalone
+    assert any(event["path"] == "general" and event["cache"] == "HIT" for event in standalone)
+    unique_ids = {event["partition_id"] for event in unique}
+    regions = [
+        event for event in raw
+        if event.get("cat") == "ep.region" and event["args"]["partition_id"] in unique_ids
+    ]
+    assert len(regions) == 30
+    assert all(
+        event["name"] == "mlx.region[general]" and event["args"]["nodes"] == 1
+        for event in regions
+    )
+    assert any(event["args"]["cache"] == "HIT" for event in regions)
 
 
 @pytest.mark.parametrize("axis", [-(2**63), -3, 2, 2**63 - 1])

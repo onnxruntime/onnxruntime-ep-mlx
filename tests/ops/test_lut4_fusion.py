@@ -254,7 +254,24 @@ def test_lut4_actual_dispatch(tmp_path):
             )
         if not disabled:
             calls = [e for e in events if e["name"].startswith("mlx.compute[")]
-            assert calls and all(e["args"]["nodes"] == 1 for e in calls)
+            assert len(calls) == 2, calls
+            assert len({e["args"]["partition_id"] for e in calls}) == 1, calls
+            assert all(
+                e["name"] == "mlx.compute[eager]"
+                and e["args"]["nodes"] == 5
+                and e["args"]["ops"] == "MatMul,Tanh,MatMul,Tanh,MatMul"
+                for e in calls
+            ), calls
+            regions = [
+                e for e in events
+                if e.get("cat") == "ep.region"
+                and e["args"]["partition_id"] == calls[0]["args"]["partition_id"]
+            ]
+            assert len(regions) == 4 and all(
+                e["name"] == "mlx.region[general]" and e["args"]["nodes"] == 1
+                for e in regions
+            ), regions
+            assert {e["args"]["region_id"] for e in regions} == {0, 1}, regions
 
 
 @pytest.mark.parametrize("value", [np.inf, -np.inf, np.nan])

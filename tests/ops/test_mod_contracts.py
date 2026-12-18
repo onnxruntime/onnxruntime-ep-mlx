@@ -340,18 +340,26 @@ def _route_events(replay, case, tmp_path):
 @pytest.mark.parametrize("case", ["float", "double", "int64", "bfloat16"])
 def test_mod_actual_route_and_mixed_graph(case, tmp_path):
     events = _route_events("_mixed_route_replay", case, tmp_path)
-    paths = [
-        event["args"]["path"] for event in events
+    claims = [
+        event["args"] for event in events
         if event.get("cat") == "ep.path" and "Mod" in event.get("args", {}).get("ops", "").split(",")
     ]
-    assert len(paths) == 3, paths
-    assert set(paths) == {"eager"}, paths
-    add_paths = [
-        event["args"]["path"] for event in events
-        if event.get("cat") == "ep.path" and "Add" in event.get("args", {}).get("ops", "").split(",")
+    assert len(claims) == 3, claims
+    assert {item["path"] for item in claims} == {"eager"}, claims
+    assert all("Add" in item["ops"].split(",") for item in claims), claims
+    assert len({item["partition_id"] for item in claims}) == 1, claims
+    regions = [
+        event for event in events
+        if event.get("cat") == "ep.region"
+        and event["args"]["partition_id"] == claims[0]["partition_id"]
     ]
-    assert len(add_paths) == (7 if case == "int64" else 6), add_paths
-    assert set(add_paths) == ({"eager"} if case == "double" else {"general"}), add_paths
+    if case == "double":
+        assert not regions, regions
+    else:
+        assert len(regions) == (7 if case == "int64" else 6), regions
+        assert {event["name"] for event in regions} == {"mlx.region[general]"}, regions
+        assert {event["args"]["region_id"] for event in regions} == {0, 1}, regions
+        assert any(event["args"]["cache"] == "HIT" for event in regions), regions
 
 
 def _shape_consumer_replay(case):
@@ -409,10 +417,20 @@ def _shape_consumer_replay(case):
 def test_mod_actual_route_with_live_shape_consumer(case, tmp_path):
     events = _route_events("_shape_consumer_replay", case, tmp_path)
     paths = [event["args"] for event in events if event.get("cat") == "ep.path"]
-    mod_paths = [item["path"] for item in paths if "Mod" in item["ops"].split(",")]
     operation = "Unsqueeze" if case == "float_unsqueeze" else case
-    consumer_paths = [
-        item["path"] for item in paths if operation in item["ops"].split(",")
+    claims = [
+        item for item in paths if {"Mod", operation} <= set(item["ops"].split(","))
     ]
-    assert mod_paths == ["eager"] * 3, mod_paths
-    assert consumer_paths == ["general"] * 3, consumer_paths
+    assert len(claims) == 3, paths
+    assert {item["path"] for item in claims} == {"eager"}, claims
+    assert len({item["partition_id"] for item in claims}) == 1, claims
+    regions = [
+        event for event in events
+        if event.get("cat") == "ep.region"
+        and event["args"]["partition_id"] == claims[0]["partition_id"]
+    ]
+    if case == "float_unsqueeze":
+        assert [event["name"] for event in regions] == ["mlx.region[general]"] * 3, regions
+        assert [event["args"]["cache"] for event in regions] == ["MISS", "HIT", "HIT"], regions
+    else:
+        assert not regions, regions

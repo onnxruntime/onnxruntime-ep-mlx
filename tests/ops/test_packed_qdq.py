@@ -580,18 +580,19 @@ def test_packed_decoder_partition_and_dispatch(tmp_path, vector):
         products = [event for event in paths
                     if "MatMul" in event["args"].get("ops", "").split(",")]
         assert products, paths
-        if vector:
-            assert all("DequantizeLinear" not in event["args"]["ops"].split(",")
-                       for event in products), products
-        else:
-            assert all(event["name"] == "mlx.compute[eager]" for event in products), products
-            assert all("DequantizeLinear" in event["args"]["ops"].split(",")
-                       for event in products), products
-        if not vector:
-            assert all("Attention" not in event["args"]["ops"].split(",")
-                       for event in products), products
+        assert all(event["name"] == "mlx.compute[eager]" for event in products), products
+        assert all(
+            {"DequantizeLinear", "MatMul", "Attention"} <= set(event["args"]["ops"].split(","))
+            for event in products
+        ), products
         assert len({event["args"]["partition_id"] for event in products}) == 1, products
-        assert any("Attention" in event["args"].get("ops", "").split(",") for event in paths), paths
+        regions = [
+            event for event in events
+            if event.get("cat") == "ep.region"
+            and event["args"]["partition_id"] == products[0]["args"]["partition_id"]
+        ]
+        assert regions and all(event["name"] == "mlx.region[general]" for event in regions), regions
+        assert any(event["args"]["cache"] == "HIT" for event in regions), regions
         kernels = {event.get("args", {}).get("kernel")
                    for event in events if event.get("cat") == "op.fast"}
         assert ("mlx_qdq_packed4_matmul" in kernels) is (not disabled and not vector), kernels
