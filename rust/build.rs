@@ -69,21 +69,17 @@ fn probe_metal4_nax() -> bool {
     child.wait().is_ok_and(|status| status.success())
 }
 
-fn compile_int8_nax_metallib(out: &Path) {
+fn compile_metallib(out: &Path, source: &str, stem: &str, std_flag: Option<&str>) {
     let sdk = metal_sdk();
-    let source = Path::new("src/ops/paged_attention_int8_nax.metal");
-    let air = out.join("int8_paged_nax.air");
-    let lib = out.join("int8_paged_nax.metallib");
+    let source = Path::new(source);
+    let air = out.join(format!("{stem}.air"));
+    let lib = out.join(format!("{stem}.metallib"));
     let mut compile_cmd = Command::new("xcrun");
-    compile_cmd.args([
-        "-sdk",
-        &sdk,
-        "metal",
-        "-c",
-        "-std=metal4.0",
-        "-O3",
-        "-fno-fast-math",
-    ]);
+    compile_cmd.args(["-sdk", &sdk, "metal", "-c"]);
+    if let Some(std_flag) = std_flag {
+        compile_cmd.arg(std_flag);
+    }
+    compile_cmd.args(["-O3", "-fno-fast-math"]);
     if let Some(flag) = macos_min_flag() {
         compile_cmd.arg(flag);
     }
@@ -93,15 +89,15 @@ fn compile_int8_nax_metallib(out: &Path) {
         .arg(source)
         .status()
         .expect("xcrun metal failed to launch");
-    assert!(compile.success(), "INT8 NAX Metal 4.0 compilation failed");
+    assert!(compile.success(), "{stem} Metal compilation failed");
     let link = Command::new("xcrun")
         .args(["-sdk", &sdk, "metallib", "-o"])
         .arg(&lib)
         .arg(&air)
         .status()
         .expect("xcrun metallib failed to launch");
-    assert!(link.success(), "INT8 NAX metallib link failed");
-    let bytes = std::fs::read(&lib).expect("read INT8 NAX metallib");
+    assert!(link.success(), "{stem} metallib link failed");
+    let bytes = std::fs::read(&lib).expect("read metallib");
     let mut table = String::with_capacity(bytes.len() * 5);
     for (i, b) in bytes.iter().enumerate() {
         if i % 16 == 0 {
@@ -109,7 +105,11 @@ fn compile_int8_nax_metallib(out: &Path) {
         }
         table.push_str(&format!("{b},"));
     }
-    std::fs::write(out.join("int8_paged_nax.inc"), table).expect("write INT8 NAX metallib include");
+    std::fs::write(out.join(format!("{stem}.inc")), table).expect("write metallib include");
+}
+
+fn compile_metal4_metallib(out: &Path, source: &str, stem: &str) {
+    compile_metallib(out, source, stem, Some("-std=metal4.0"));
 }
 
 fn dependency_prefix(env_name: &str) -> String {
@@ -270,12 +270,19 @@ fn main() {
     println!("cargo:rerun-if-changed=src/nax_support.hpp");
     println!("cargo:rerun-if-changed=src/int8_paged_nax.cpp");
     println!("cargo:rerun-if-changed=src/ops/paged_attention_int8_nax.metal");
+    println!("cargo:rerun-if-changed=src/nax_matmul.cpp");
+    println!("cargo:rerun-if-changed=src/ops/nax_matmul.metal");
     println!("cargo:rerun-if-env-changed=SDKROOT");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rustc-check-cfg=cfg(has_metal4_nax)");
     let has_metal4_nax = probe_metal4_nax();
     if has_metal4_nax {
-        compile_int8_nax_metallib(&out);
+        compile_metal4_metallib(
+            &out,
+            "src/ops/paged_attention_int8_nax.metal",
+            "int8_paged_nax",
+        );
+        compile_metal4_metallib(&out, "src/ops/nax_matmul.metal", "nax_matmul");
         println!("cargo:rustc-cfg=has_metal4_nax");
     }
     let mut cpp = cc::Build::new();
@@ -284,6 +291,7 @@ fn main() {
         .file("src/exact_qgemv.cpp")
         .file("src/decode_attention.cpp")
         .file("src/int8_paged_nax.cpp")
+        .file("src/nax_matmul.cpp")
         .include(&out)
         .include(format!("{mlx}/include"))
         .include(format!("{mlx}/include/metal_cpp"))

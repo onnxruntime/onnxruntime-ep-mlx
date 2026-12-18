@@ -26,6 +26,7 @@ pub struct MlxEpFactory {
     vendor: CString,
     version: CString,
     allocator_infos: std::sync::Mutex<Vec<usize>>,
+    packed_schema: Box<crate::packed_schema::Schema>,
 }
 
 impl MlxEpFactory {
@@ -33,7 +34,7 @@ impl MlxEpFactory {
         registration_name: *const c_char,
         ort_api: *const ort::OrtApi,
         ep_api: *const ort::OrtEpApi,
-    ) -> Box<MlxEpFactory> {
+    ) -> Result<Box<MlxEpFactory>, *mut ort::OrtStatus> {
         let name = unsafe {
             if registration_name.is_null() || *registration_name == 0 {
                 c"MLXExecutionProvider".to_owned()
@@ -55,8 +56,12 @@ impl MlxEpFactory {
         base.CreateDataTransfer = Some(create_data_transfer);
         base.CreateSyncStreamForDevice = Some(create_sync_stream_for_device);
         base.IsStreamAware = Some(is_stream_aware);
+        base.GetNumCustomOpDomains = Some(Self::custom_domain_count);
+        base.GetCustomOpDomains = Some(Self::custom_domains);
 
-        Box::new(MlxEpFactory {
+        let packed_schema = unsafe { crate::packed_schema::Schema::new(ort_api, name.clone())? };
+
+        Ok(Box::new(MlxEpFactory {
             base,
             ort_api,
             ep_api,
@@ -68,7 +73,40 @@ impl MlxEpFactory {
             version: CString::new(env!("CARGO_PKG_VERSION"))
                 .expect("CARGO_PKG_VERSION contains an interior nul"),
             allocator_infos: std::sync::Mutex::new(Vec::new()),
-        })
+            packed_schema,
+        }))
+    }
+
+    unsafe extern "C" fn custom_domain_count(
+        p: *mut ort::OrtEpFactory,
+        count: *mut usize,
+    ) -> *mut ort::OrtStatus {
+        if count.is_null() {
+            return crate::device::status(
+                unsafe { &*(*this(p)).ort_api },
+                "GetNumCustomOpDomains received null output pointer".into(),
+            );
+        }
+        unsafe { *count = 1 };
+        ptr::null_mut()
+    }
+
+    unsafe extern "C" fn custom_domains(
+        p: *mut ort::OrtEpFactory,
+        domains: *mut *mut ort::OrtCustomOpDomain,
+        count: usize,
+    ) -> *mut ort::OrtStatus {
+        unsafe {
+            let factory = &*this(p);
+            if domains.is_null() || count == 0 {
+                return crate::device::status(
+                    &*factory.ort_api,
+                    "GetCustomOpDomains received empty buffer".into(),
+                );
+            }
+            *domains = factory.packed_schema.domain;
+            ptr::null_mut()
+        }
     }
 
     pub fn as_ptr(self: Box<Self>) -> *mut ort::OrtEpFactory {

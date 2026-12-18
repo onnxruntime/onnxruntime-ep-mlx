@@ -18,6 +18,7 @@ pub mod norm;
 pub mod onnx_ml_linear;
 pub mod onnx_ml_preprocess;
 pub(crate) mod packed;
+pub mod packed_matmul;
 mod paged_attention;
 pub mod paged_ssm;
 pub(crate) mod qdq;
