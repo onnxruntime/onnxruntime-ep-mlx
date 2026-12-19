@@ -23,6 +23,7 @@ mod paged_attention;
 pub mod paged_ssm;
 pub(crate) mod qdq;
 pub mod quant;
+pub mod qwen4_fusion;
 pub mod reduction;
 pub mod shape;
 // signal/random/recurrent/ssm/misc/controlflow

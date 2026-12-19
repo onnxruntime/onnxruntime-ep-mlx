@@ -57,7 +57,7 @@ pub(crate) unsafe fn build_plan(
     let ctx_input_names = boundary_names(&ctx_inputs, &snapshot);
     let ctx_output_names = boundary_names(&ctx_outputs, &snapshot);
     let no_enclosing_initializers = HashMap::new();
-    let nodes = build_graph(
+    let mut nodes = build_graph(
         api,
         &snapshot,
         &sidecars,
@@ -70,17 +70,21 @@ pub(crate) unsafe fn build_plan(
         immutable_sources,
     )?;
 
-    let has_control_flow = any_control_flow(&nodes);
-    let has_compile_barrier = has_compile_barrier(&nodes);
-    let mut plan = Plan::new(nodes);
-    fence_live_shape_values(&mut plan);
-    if snapshot
+    let requires_cpu_stream = snapshot
         .ir
         .topological_order()
         .map_err(|error| format!("optimized graph IR has no topological order: {error}"))?
         .into_iter()
-        .any(|id| crate::registry::node_uses_float64(&NodeView::new(api, sidecars.nodes[&id])))
-    {
+        .any(|id| crate::registry::node_uses_float64(&NodeView::new(api, sidecars.nodes[&id])));
+    if !requires_cpu_stream {
+        crate::ops::qwen4_fusion::fuse_plan_nodes(&mut nodes);
+    }
+
+    let has_control_flow = any_control_flow(&nodes);
+    let has_compile_barrier = has_compile_barrier(&nodes);
+    let mut plan = Plan::new(nodes);
+    fence_live_shape_values(&mut plan);
+    if requires_cpu_stream {
         plan.requires_cpu_stream = true;
         plan.dedicated_decode_stream = false;
     }

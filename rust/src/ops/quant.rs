@@ -26,7 +26,7 @@
 
 use std::os::raw::c_void;
 
-use crate::engine::{MlxError, NodeDesc, Src, TranslationContext, packed4_signed};
+use crate::engine::{MlxError, NodeDesc, Src, TensorRef, TranslationContext, packed4_signed};
 use crate::mlx::metal::{self, Kernel};
 use crate::mlx::{Array, VectorArray};
 use crate::registry::{
@@ -753,12 +753,22 @@ fn matmulnbits_repack(
     block: i64,
     bits: i64,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let wref = &n.inputs[1];
+    matmulnbits_repack_ref(ctx, &n.inputs[1], big_n, k, block, bits)
+}
+
+pub(crate) fn matmulnbits_repack_ref(
+    ctx: &mut TranslationContext,
+    wref: &TensorRef,
+    big_n: i64,
+    k: i64,
+    block: i64,
+    bits: i64,
+) -> Result<mlx::mlx_array, MlxError> {
     if wref.constant || wref.source == Src::Initializer {
         ctx.build_cached(
             format!("{}#qw", wref.cache_key()),
             crate::resources::Class::Weights,
-            |ctx| matmulnbits_repacked_array(ctx, n, big_n, k, block, bits),
+            |ctx| matmulnbits_repacked_array_ref(ctx, wref, big_n, k, block, bits),
         )
     } else {
         if !cfg!(target_endian = "little") {
@@ -774,15 +784,14 @@ fn matmulnbits_repack(
     }
 }
 
-fn matmulnbits_repacked_array(
+fn matmulnbits_repacked_array_ref(
     ctx: &mut TranslationContext,
-    n: &NodeDesc,
+    wref: &TensorRef,
     big_n: i64,
     k: i64,
     block: i64,
     bits: i64,
 ) -> Result<Array, MlxError> {
-    let wref = &n.inputs[1];
     let host = ctx.raw_host(wref)?;
     let values_per_word = 32 / bits;
     let nblocks = (k + block - 1) / block;
@@ -907,7 +916,15 @@ fn matmulnbits_scales(
     big_n: i32,
     nblocks: i32,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let scales_ref = &n.inputs[2];
+    matmulnbits_scales_ref(ctx, &n.inputs[2], big_n, nblocks)
+}
+
+pub(crate) fn matmulnbits_scales_ref(
+    ctx: &mut TranslationContext,
+    scales_ref: &TensorRef,
+    big_n: i32,
+    nblocks: i32,
+) -> Result<mlx::mlx_array, MlxError> {
     let key = format!("{}#qs#{big_n}x{nblocks}", scales_ref.cache_key());
     if (scales_ref.constant || scales_ref.source == Src::Initializer)
         && let Some(scales) = ctx.cache_get(&key)
@@ -960,7 +977,45 @@ fn matmulnbits_symmetric_biases(
     bits: i64,
     scales2d: mlx::mlx_array,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let scales_ref = &n.inputs[2];
+    matmulnbits_symmetric_biases_ref(ctx, &n.inputs[2], big_n, nblocks, bits, scales2d)
+}
+
+pub(crate) fn matmulnbits_qmm_std_int4(
+    ctx: &mut TranslationContext,
+    a2: mlx::mlx_array,
+    w: mlx::mlx_array,
+    scales2d: mlx::mlx_array,
+    scales_ref: &TensorRef,
+    big_n: i32,
+    nblocks: i32,
+) -> Result<mlx::mlx_array, MlxError> {
+    if ctx.dtype_of(scales2d) == mlx::mlx_dtype__MLX_FLOAT16
+        && !qmoe_gather_scales_safe(ctx, scales_ref, 4, 32, nblocks * 32, 65504.0, "fp16")?
+    {
+        let out_dt = ctx.dtype_of(a2);
+        let a_f32 = ctx.astype(a2, mlx::mlx_dtype__MLX_FLOAT32)?;
+        let s_f32 = ctx.astype(scales2d, mlx::mlx_dtype__MLX_FLOAT32)?;
+        let neg8 = ctx.scalar_f32(-8.0);
+        let b_f32 = mul(ctx, s_f32, neg8)?;
+        let y_f32 = quantized_matmul(ctx, a_f32, w, s_f32, b_f32, [32, 4], true)?;
+        return if out_dt == mlx::mlx_dtype__MLX_FLOAT32 {
+            Ok(y_f32)
+        } else {
+            ctx.astype(y_f32, out_dt)
+        };
+    }
+    let biases = matmulnbits_symmetric_biases_ref(ctx, scales_ref, big_n, nblocks, 4, scales2d)?;
+    quantized_matmul(ctx, a2, w, scales2d, biases, [32, 4], true)
+}
+
+fn matmulnbits_symmetric_biases_ref(
+    ctx: &mut TranslationContext,
+    scales_ref: &TensorRef,
+    big_n: i32,
+    nblocks: i32,
+    bits: i64,
+    scales2d: mlx::mlx_array,
+) -> Result<mlx::mlx_array, MlxError> {
     let key = format!("{}#qb#{big_n}x{nblocks}b{bits}", scales_ref.cache_key());
     if (scales_ref.constant || scales_ref.source == Src::Initializer)
         && let Some(biases) = ctx.cache_get(&key)
@@ -3754,7 +3809,7 @@ fn qmoe_activation(
     }
 }
 
-fn qmoe_gather_scales_safe(
+pub(crate) fn qmoe_gather_scales_safe(
     ctx: &mut TranslationContext,
     scale_ref: &crate::engine::TensorRef,
     bits: i64,
@@ -4510,7 +4565,7 @@ pub(crate) fn align_nax_qmoe_u32_weight(
     Ok(viewed)
 }
 
-fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
+pub(crate) fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let k_top = *n.ints.get("k").unwrap_or(&1) as i32;
     let bits = *n.ints.get("expert_weight_bits").unwrap_or(&4);
     let bits1 = n
