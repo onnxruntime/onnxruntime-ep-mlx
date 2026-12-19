@@ -51,6 +51,13 @@ struct NaxMatMulParams {
   uint32_t Groups;
 };
 
+struct NaxQwen4QMoEParams {
+  uint32_t T;
+  uint32_t max_tiles;
+  uint32_t bm;
+  uint32_t _pad;
+};
+
 struct NaxMatMulPipelines {
   MTL::ComputePipelineState* copy_bytes = nullptr;
   // Cooperative threadgroup-staged standard-INT4 NAX decode (KS=8, double-buffered):
@@ -58,6 +65,8 @@ struct NaxMatMulPipelines {
   //   ks8_k16v2: K_BLK=16 (18 KB smem, 32B dual-uint4 loads; optimal for wide N >= 32768)
   MTL::ComputePipelineState* std_int4_ks8p_m8 = nullptr;
   MTL::ComputePipelineState* std_int4_ks8p_m16 = nullptr;
+  MTL::ComputePipelineState* std_int4_ks8p_unaligned_m8 = nullptr;
+  MTL::ComputePipelineState* std_int4_ks8p_unaligned_m16 = nullptr;
   MTL::ComputePipelineState* std_int4_ks8_k16_v2_m8 = nullptr;
   MTL::ComputePipelineState* std_int4_ks8_k16_v2_m16 = nullptr;
 
@@ -79,6 +88,19 @@ struct NaxMatMulPipelines {
   MTL::ComputePipelineState* prefill_int4_sm64 = nullptr;
   MTL::ComputePipelineState* prefill_int3_sm32 = nullptr;
   MTL::ComputePipelineState* prefill_int3_sm64 = nullptr;
+
+  MTL::ComputePipelineState* qmoe_route = nullptr;
+  MTL::ComputePipelineState* qmoe_build_tiles = nullptr;
+  MTL::ComputePipelineState* qmoe_route_and_build_tiles = nullptr;
+  MTL::ComputePipelineState* qmoe_smallm_fc1 = nullptr;
+  MTL::ComputePipelineState* qmoe_smallm_fc2 = nullptr;
+  MTL::ComputePipelineState* qmoe_fc1_bm8 = nullptr;
+  MTL::ComputePipelineState* qmoe_fc1_bm16 = nullptr;
+  MTL::ComputePipelineState* qmoe_fc1_bm32 = nullptr;
+  MTL::ComputePipelineState* qmoe_fc2_bm8 = nullptr;
+  MTL::ComputePipelineState* qmoe_fc2_bm16 = nullptr;
+  MTL::ComputePipelineState* qmoe_fc2_bm32 = nullptr;
+  MTL::ComputePipelineState* qmoe_reduce8 = nullptr;
 };
 
 MTL::Library* load_nax_matmul_library(mx::metal::Device& device) {
@@ -112,6 +134,8 @@ const NaxMatMulPipelines& load_nax_matmul_pipelines(mx::metal::Device& device) {
     p.copy_bytes = req("ort_mlx_nax_copy_bytes");
     p.std_int4_ks8p_m8 = req("ort_mlx_nax_std_int4_coop_ks8_k8p_m8");
     p.std_int4_ks8p_m16 = req("ort_mlx_nax_std_int4_coop_ks8_k8p_m16");
+    p.std_int4_ks8p_unaligned_m8 = req("ort_mlx_nax_std_int4_coop_ks8_k8p_unaligned_m8");
+    p.std_int4_ks8p_unaligned_m16 = req("ort_mlx_nax_std_int4_coop_ks8_k8p_unaligned_m16");
     p.std_int4_ks8_k16_v2_m8 = req("ort_mlx_nax_std_int4_coop_ks8_k16_v2_m8");
     p.std_int4_ks8_k16_v2_m16 = req("ort_mlx_nax_std_int4_coop_ks8_k16_v2_m16");
 
@@ -133,6 +157,19 @@ const NaxMatMulPipelines& load_nax_matmul_pipelines(mx::metal::Device& device) {
     p.prefill_int4_sm64 = req("ort_mlx_nax_packed_prefill_int4_sm64");
     p.prefill_int3_sm32 = req("ort_mlx_nax_packed_prefill_int3_sm32");
     p.prefill_int3_sm64 = req("ort_mlx_nax_packed_prefill_int3_sm64");
+
+    p.qmoe_route = req("ort_qwen4_qmoe_route");
+    p.qmoe_build_tiles = req("ort_qwen4_qmoe_build_tiles");
+    p.qmoe_route_and_build_tiles = req("ort_qwen4_qmoe_route_and_build_tiles");
+    p.qmoe_smallm_fc1 = req("ort_qwen4_qmoe_smallm_fc1_swiglu");
+    p.qmoe_smallm_fc2 = req("ort_qwen4_qmoe_smallm_fc2_weighted");
+    p.qmoe_fc1_bm8 = req("ort_qwen4_qmoe_nax_fc1_swiglu_bm8");
+    p.qmoe_fc1_bm16 = req("ort_qwen4_qmoe_nax_fc1_swiglu_bm16");
+    p.qmoe_fc1_bm32 = req("ort_qwen4_qmoe_nax_fc1_swiglu_bm32");
+    p.qmoe_fc2_bm8 = req("ort_qwen4_qmoe_nax_fc2_weighted_bm8");
+    p.qmoe_fc2_bm16 = req("ort_qwen4_qmoe_nax_fc2_weighted_bm16");
+    p.qmoe_fc2_bm32 = req("ort_qwen4_qmoe_nax_fc2_weighted_bm32");
+    p.qmoe_reduce8 = req("ort_qwen4_qmoe_reduce8");
     return p;
   }();
   return pipelines;
@@ -142,13 +179,11 @@ bool is_aligned(const mx::array& a, size_t alignment) {
   if ((a.offset() % alignment) != 0) {
     return false;
   }
-  if (a.is_available()) {
-    const auto addr = reinterpret_cast<uintptr_t>(a.data<void>());
-    if ((addr % alignment) != 0) {
-      return false;
-    }
+  if (!a.data_shared_ptr()) {
+    return false;
   }
-  return true;
+  const auto addr = reinterpret_cast<uintptr_t>(a.data<void>());
+  return (addr % alignment) == 0;
 }
 
 mx::array materialize_aligned(
@@ -200,6 +235,10 @@ class NaxStdInt4MatMul : public mx::Primitive {
     if (inputs.size() != 3) {
       throw std::runtime_error("OrtMlxNaxStdInt4MatMul expects 3 inputs");
     }
+    if (n_ <= 0 || (n_ % 4) != 0 || k_ <= 0 || (k_ % 32) != 0) {
+      throw std::runtime_error(
+          "OrtMlxNaxStdInt4MatMul requires n > 0 (n % 4 == 0) and k > 0 (k % 32 == 0)");
+    }
     const auto& a = inputs[0];
     const auto& w = inputs[1];
     const auto& s = inputs[2];
@@ -237,13 +276,16 @@ class NaxStdInt4MatMul : public mx::Primitive {
         groups};
 
     const bool m_gt_8 = (m > 8);
-    const bool use_vec2 = (n_ >= 32768 && groups >= 16);
+    const bool aligned_n = (n_ % 32) == 0;
+    const bool use_vec2 = (aligned_n && n_ >= 32768 && groups >= 16);
     constexpr size_t ks = 8u;
-    MTL::ComputePipelineState* pipe = use_vec2
-        ? (m_gt_8 ? pipelines.std_int4_ks8_k16_v2_m16 : pipelines.std_int4_ks8_k16_v2_m8)
-        : (m_gt_8 ? pipelines.std_int4_ks8p_m16 : pipelines.std_int4_ks8p_m8);
+    MTL::ComputePipelineState* pipe = !aligned_n
+        ? (m_gt_8 ? pipelines.std_int4_ks8p_unaligned_m16 : pipelines.std_int4_ks8p_unaligned_m8)
+        : (use_vec2
+               ? (m_gt_8 ? pipelines.std_int4_ks8_k16_v2_m16 : pipelines.std_int4_ks8_k16_v2_m8)
+               : (m_gt_8 ? pipelines.std_int4_ks8p_m16 : pipelines.std_int4_ks8p_m8));
 
-    const size_t grid_x = static_cast<size_t>(n_ / 32);
+    const size_t grid_x = static_cast<size_t>((n_ + 31) / 32);
     const size_t grid_y = m_gt_8 ? static_cast<size_t>((m + 15) / 16) : 1;
 
     encoder.set_compute_pipeline_state(pipe);
@@ -418,9 +460,279 @@ class NaxPackedMatMul : public mx::Primitive {
   bool is_int3_;
 };
 
+
+class NaxQwen4QMoE : public mx::Primitive {
+ public:
+  explicit NaxQwen4QMoE(mx::Stream stream) : Primitive(stream) {}
+
+  const char* name() const override { return "OrtMlxNaxQwen4QMoE"; }
+
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return dynamic_cast<const NaxQwen4QMoE*>(&other) != nullptr;
+  }
+
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {{inputs[0].shape(0), 2048}};
+  }
+
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("OrtMlxNaxQwen4QMoE is GPU-only");
+  }
+
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    if (inputs.size() != 6) {
+      throw std::runtime_error("OrtMlxNaxQwen4QMoE expects 6 inputs");
+    }
+    const auto& x = inputs[0];
+    const auto& router = inputs[1];
+    const auto& fc1_w = inputs[2];
+    const auto& fc1_s = inputs[3];
+    const auto& fc2_w = inputs[4];
+    const auto& fc2_s = inputs[5];
+    const int t = x.shape(0);
+    if (x.ndim() != 2 || x.dtype() != mx::float16 || x.shape(1) != 2048 ||
+        !x.flags().row_contiguous || router.ndim() != 2 || router.dtype() != mx::float16 ||
+        router.shape(0) != t || router.shape(1) != 256 || !router.flags().row_contiguous ||
+        fc1_w.ndim() != 3 || fc1_w.dtype() != mx::uint32 || fc1_w.shape(0) != 256 ||
+        fc1_w.shape(1) != 1024 || fc1_w.shape(2) != 256 || !fc1_w.flags().row_contiguous ||
+        fc1_s.ndim() != 3 || fc1_s.dtype() != mx::float16 || fc1_s.shape(0) != 256 ||
+        fc1_s.shape(1) != 1024 || fc1_s.shape(2) != 64 || !fc1_s.flags().row_contiguous ||
+        fc2_w.ndim() != 3 || fc2_w.dtype() != mx::uint32 || fc2_w.shape(0) != 256 ||
+        fc2_w.shape(1) != 2048 || fc2_w.shape(2) != 64 || !fc2_w.flags().row_contiguous ||
+        fc2_s.ndim() != 3 || fc2_s.dtype() != mx::float16 || fc2_s.shape(0) != 256 ||
+        fc2_s.shape(1) != 2048 || fc2_s.shape(2) != 16 || !fc2_s.flags().row_contiguous) {
+      throw std::runtime_error("OrtMlxNaxQwen4QMoE invalid input tensor contract");
+    }
+
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    if (t == 0) {
+      return;
+    }
+
+    auto& st = stream();
+    auto& device = mx::metal::device(st.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(st);
+
+    bool copied = false;
+    mx::array x_al = materialize_aligned(encoder, pipelines, x, 8, copied);
+    mx::array fc1_w_al = materialize_aligned(encoder, pipelines, fc1_w, 16, copied);
+    mx::array fc2_w_al = materialize_aligned(encoder, pipelines, fc2_w, 16, copied);
+    if (copied) {
+      encoder.barrier();
+    }
+
+    const uint32_t tu = static_cast<uint32_t>(t);
+    const uint32_t routes = tu * 8u;
+    const uint32_t bm = (tu <= 8u) ? 8u : ((tu <= 16u) ? 16u : 32u);
+    const uint32_t max_tiles =
+        (tu <= bm) ? routes : (std::min<uint32_t>(256u, routes) + routes / bm);
+
+    const NaxQwen4QMoEParams params{tu, max_tiles, bm, 0u};
+
+    static const bool use_smallm = [] {
+      const char* v = std::getenv("ORT_MLX_QMOE_SMALLM");
+      return (v && v[0] == '1' && v[1] == '\0');
+    }();
+
+    if (tu <= 8u) {
+      // Single packed 256-byte-aligned scratch buffer (replaces 9 separate GPU mallocs)
+      // + fused top-8 router/histogram/tile-builder for both smallm and NAX bm8 paths.
+      auto align256 = [](int64_t n) -> int64_t { return (n + 255) & ~int64_t(255); };
+      int64_t off = 0;
+      const int64_t off_route_exp = off;
+      off = align256(off + int64_t(routes) * 4);
+      const int64_t off_tile_cnt = off;
+      off = align256(off + 4);
+      const int64_t off_tile_meta = off;
+      off = align256(off + int64_t(max_tiles) * 16);
+      const int64_t off_sorted_tok = off;
+      off = align256(off + int64_t(routes) * 4);
+      const int64_t off_sorted_slot = off;
+      off = align256(off + int64_t(routes) * 4);
+      const int64_t off_sorted_gate = off;
+      off = align256(off + int64_t(routes) * 2);
+      const int64_t off_a2 = off;
+      off = align256(off + int64_t(routes) * 512 * 2);
+      const int64_t off_c2 = off;
+      off = align256(off + int64_t(routes) * 2048 * 2);
+
+      mx::array scratch({static_cast<int>(off)}, mx::uint8, nullptr, {});
+      scratch.set_data(mx::allocator::malloc(static_cast<size_t>(off)));
+      encoder.add_temporary(scratch);
+
+      // 1. Fused exact top-8 routing + FP32 softmax + expert histogram + tile metadata + scatter
+      encoder.set_compute_pipeline_state(pipelines.qmoe_route_and_build_tiles);
+      encoder.set_input_array(router, 0);
+      encoder.set_output_array(scratch, 1, off_route_exp);
+      encoder.set_output_array(scratch, 2, off_tile_cnt);
+      encoder.set_output_array(scratch, 3, off_tile_meta);
+      encoder.set_output_array(scratch, 4, off_sorted_tok);
+      encoder.set_output_array(scratch, 5, off_sorted_slot);
+      encoder.set_output_array(scratch, 6, off_sorted_gate);
+      encoder.set_bytes(params, 7);
+      encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1});
+      encoder.barrier();
+
+      if (use_smallm) {
+        // 2. Zero-barrier SIMD-register FC1 + fused SwiGLU
+        encoder.set_compute_pipeline_state(pipelines.qmoe_smallm_fc1);
+        encoder.set_input_array(x_al, 0);
+        encoder.set_input_array(fc1_w_al, 1);
+        encoder.set_input_array(fc1_s, 2);
+        encoder.set_input_array(scratch, 3, off_tile_cnt);
+        encoder.set_input_array(scratch, 4, off_tile_meta);
+        encoder.set_input_array(scratch, 5, off_sorted_tok);
+        encoder.set_output_array(scratch, 6, off_a2);
+        encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {128, 1, 1});
+        encoder.barrier();
+
+        // 3. Zero-barrier 16-lane half-warp SIMD-register FC2 + weighted scatter
+        encoder.set_compute_pipeline_state(pipelines.qmoe_smallm_fc2);
+        encoder.set_input_array(scratch, 0, off_a2);
+        encoder.set_input_array(fc2_w_al, 1);
+        encoder.set_input_array(fc2_s, 2);
+        encoder.set_input_array(scratch, 3, off_tile_cnt);
+        encoder.set_input_array(scratch, 4, off_tile_meta);
+        encoder.set_input_array(scratch, 5, off_sorted_slot);
+        encoder.set_input_array(scratch, 6, off_sorted_gate);
+        encoder.set_output_array(scratch, 7, off_c2);
+        encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {128, 1, 1});
+        encoder.barrier();
+      } else {
+        // 2. Grouped NAX FC1 + fused SwiGLU (bm=8)
+        encoder.set_compute_pipeline_state(pipelines.qmoe_fc1_bm8);
+        encoder.set_input_array(x_al, 0);
+        encoder.set_input_array(fc1_w_al, 1);
+        encoder.set_input_array(fc1_s, 2);
+        encoder.set_input_array(scratch, 3, off_tile_cnt);
+        encoder.set_input_array(scratch, 4, off_tile_meta);
+        encoder.set_input_array(scratch, 5, off_sorted_tok);
+        encoder.set_output_array(scratch, 6, off_a2);
+        encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
+        encoder.barrier();
+
+        // 3. Grouped NAX FC2 + weighted scatter (bm=8)
+        encoder.set_compute_pipeline_state(pipelines.qmoe_fc2_bm8);
+        encoder.set_input_array(scratch, 0, off_a2);
+        encoder.set_input_array(fc2_w_al, 1);
+        encoder.set_input_array(fc2_s, 2);
+        encoder.set_input_array(scratch, 3, off_tile_cnt);
+        encoder.set_input_array(scratch, 4, off_tile_meta);
+        encoder.set_input_array(scratch, 5, off_sorted_slot);
+        encoder.set_input_array(scratch, 6, off_sorted_gate);
+        encoder.set_output_array(scratch, 7, off_c2);
+        encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
+        encoder.barrier();
+      }
+
+      // 4. Reduce k=0..7 weighted expert outputs
+      encoder.set_compute_pipeline_state(pipelines.qmoe_reduce8);
+      encoder.set_input_array(scratch, 0, off_route_exp);
+      encoder.set_input_array(scratch, 1, off_c2);
+      encoder.set_output_array(out, 2);
+      encoder.dispatch_threadgroups({2, static_cast<size_t>(t), 1}, {256, 1, 1});
+      return;
+    }
+
+    auto make_tmp = [&](mx::Shape shape, mx::Dtype dt) {
+      mx::array arr(std::move(shape), dt, nullptr, {});
+      arr.set_data(mx::allocator::malloc(arr.nbytes()));
+      encoder.add_temporary(arr);
+      return arr;
+    };
+
+    const int ri = static_cast<int>(routes);
+    const int mti = static_cast<int>(max_tiles);
+    mx::array route_expert = make_tmp({ri}, mx::int32);
+    mx::array route_gate = make_tmp({ri}, mx::float16);
+    mx::array tile_count = make_tmp({1}, mx::uint32);
+    mx::array tile_meta = make_tmp({mti, 4}, mx::uint32);
+    mx::array sorted_token = make_tmp({ri}, mx::uint32);
+    mx::array sorted_slot = make_tmp({ri}, mx::uint32);
+    mx::array sorted_gate = make_tmp({ri}, mx::float16);
+    mx::array a2 = make_tmp({ri, 512}, mx::float16);
+    mx::array c2 = make_tmp({ri, 2048}, mx::float16);
+
+    // 1. Exact top-8 routing + FP32 softmax
+    encoder.set_compute_pipeline_state(pipelines.qmoe_route);
+    encoder.set_input_array(router, 0);
+    encoder.set_output_array(route_expert, 1);
+    encoder.set_output_array(route_gate, 2);
+    encoder.dispatch_threadgroups({1, static_cast<size_t>(t), 1}, {32, 1, 1});
+    encoder.barrier();
+
+    // 2. Expert-major histogram + tile metadata + route scatter
+    encoder.set_compute_pipeline_state(pipelines.qmoe_build_tiles);
+    encoder.set_input_array(route_expert, 0);
+    encoder.set_input_array(route_gate, 1);
+    encoder.set_output_array(tile_count, 2);
+    encoder.set_output_array(tile_meta, 3);
+    encoder.set_output_array(sorted_token, 4);
+    encoder.set_output_array(sorted_slot, 5);
+    encoder.set_output_array(sorted_gate, 6);
+    encoder.set_bytes(params, 7);
+    encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1});
+    encoder.barrier();
+
+    // 3. Grouped NAX FC1 + fused SwiGLU
+    MTL::ComputePipelineState* fc1_pipe =
+        (bm == 8u) ? pipelines.qmoe_fc1_bm8
+                   : ((bm == 16u) ? pipelines.qmoe_fc1_bm16 : pipelines.qmoe_fc1_bm32);
+    encoder.set_compute_pipeline_state(fc1_pipe);
+    encoder.set_input_array(x_al, 0);
+    encoder.set_input_array(fc1_w_al, 1);
+    encoder.set_input_array(fc1_s, 2);
+    encoder.set_input_array(tile_count, 3);
+    encoder.set_input_array(tile_meta, 4);
+    encoder.set_input_array(sorted_token, 5);
+    encoder.set_output_array(a2, 6);
+    encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
+    encoder.barrier();
+
+    // 4. Grouped NAX FC2 + weighted scatter
+    MTL::ComputePipelineState* fc2_pipe =
+        (bm == 8u) ? pipelines.qmoe_fc2_bm8
+                   : ((bm == 16u) ? pipelines.qmoe_fc2_bm16 : pipelines.qmoe_fc2_bm32);
+    encoder.set_compute_pipeline_state(fc2_pipe);
+    encoder.set_input_array(a2, 0);
+    encoder.set_input_array(fc2_w_al, 1);
+    encoder.set_input_array(fc2_s, 2);
+    encoder.set_input_array(tile_count, 3);
+    encoder.set_input_array(tile_meta, 4);
+    encoder.set_input_array(sorted_slot, 5);
+    encoder.set_input_array(sorted_gate, 6);
+    encoder.set_output_array(c2, 7);
+    encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
+    encoder.barrier();
+
+    // 5. Reduce k=0..7 weighted expert outputs
+    encoder.set_compute_pipeline_state(pipelines.qmoe_reduce8);
+    encoder.set_input_array(route_expert, 0);
+    encoder.set_input_array(c2, 1);
+    encoder.set_output_array(out, 2);
+    encoder.dispatch_threadgroups({2, static_cast<size_t>(t), 1}, {256, 1, 1});
+  }
+};
+
 #endif  // ORT_MLX_HAS_METAL4_NAX
 
 }  // namespace
+
+extern "C" int onnxrt_mlx_array_is_aligned(mlx_array a_in, size_t alignment) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  if (!a_in.ctx || alignment == 0) {
+    return 0;
+  }
+  const auto& a = *static_cast<const mx::array*>(a_in.ctx);
+  return is_aligned(a, alignment) ? 1 : 0;
+#else
+  (void)a_in;
+  (void)alignment;
+  return 1;
+#endif
+}
 
 extern "C" int onnxrt_mlx_supports_nax_matmul(mlx_stream stream) {
 #ifdef ORT_MLX_HAS_METAL4_NAX
@@ -456,10 +768,19 @@ extern "C" int onnxrt_mlx_nax_std_int4_matmul(
     size_t error_len) {
 #ifdef ORT_MLX_HAS_METAL4_NAX
   try {
+    if (n <= 0 || (n % 4) != 0 || k <= 0 || (k % 32) != 0) {
+      throw std::invalid_argument(
+          "OrtMlxNaxStdInt4MatMul requires n > 0 (n % 4 == 0) and k > 0 (k % 32 == 0)");
+    }
     const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
     auto a = mx::contiguous(*static_cast<const mx::array*>(a_in.ctx), false, execution);
     auto w = mx::contiguous(*static_cast<const mx::array*>(w_in.ctx), false, execution);
     auto s = mx::contiguous(*static_cast<const mx::array*>(s_in.ctx), false, execution);
+    if (a.ndim() != 2 || a.dtype() != mx::float16 || a.shape(1) != k || w.ndim() != 2 ||
+        w.dtype() != mx::uint32 || w.shape(0) != n || w.shape(1) != k / 8 || s.ndim() != 2 ||
+        s.dtype() != mx::float16 || s.shape(0) != n || s.shape(1) != k / 32) {
+      throw std::invalid_argument("OrtMlxNaxStdInt4MatMul invalid input tensor contract");
+    }
     const mx::Shape out_shape{a.shape(0), n};
     mx::array out(
         out_shape,
@@ -536,6 +857,72 @@ extern "C" int onnxrt_mlx_nax_packed_matmul(
   (void)is_int3;
   (void)stream;
   write_error(error, error_len, "Metal 4.0 NAX packed MatMul was not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_nax_qwen4_qmoe(
+    mlx_array* result,
+    mlx_array x_in,
+    mlx_array router_in,
+    mlx_array fc1_w_in,
+    mlx_array fc1_s_in,
+    mlx_array fc2_w_in,
+    mlx_array fc2_s_in,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    auto x = mx::contiguous(*static_cast<const mx::array*>(x_in.ctx), false, execution);
+    auto router = mx::contiguous(*static_cast<const mx::array*>(router_in.ctx), false, execution);
+    auto fc1_w = mx::contiguous(*static_cast<const mx::array*>(fc1_w_in.ctx), false, execution);
+    auto fc1_s = mx::contiguous(*static_cast<const mx::array*>(fc1_s_in.ctx), false, execution);
+    auto fc2_w = mx::contiguous(*static_cast<const mx::array*>(fc2_w_in.ctx), false, execution);
+    auto fc2_s = mx::contiguous(*static_cast<const mx::array*>(fc2_s_in.ctx), false, execution);
+    if (x.ndim() != 2 || x.dtype() != mx::float16 || x.shape(1) != 2048 || router.ndim() != 2 ||
+        router.dtype() != mx::float16 || router.shape(0) != x.shape(0) || router.shape(1) != 256 ||
+        fc1_w.ndim() != 3 || fc1_w.dtype() != mx::uint32 || fc1_w.shape(0) != 256 ||
+        fc1_w.shape(1) != 1024 || fc1_w.shape(2) != 256 || fc1_s.ndim() != 3 ||
+        fc1_s.dtype() != mx::float16 || fc1_s.shape(0) != 256 || fc1_s.shape(1) != 1024 ||
+        fc1_s.shape(2) != 64 || fc2_w.ndim() != 3 || fc2_w.dtype() != mx::uint32 ||
+        fc2_w.shape(0) != 256 || fc2_w.shape(1) != 2048 || fc2_w.shape(2) != 64 ||
+        fc2_s.ndim() != 3 || fc2_s.dtype() != mx::float16 || fc2_s.shape(0) != 256 ||
+        fc2_s.shape(1) != 2048 || fc2_s.shape(2) != 16) {
+      throw std::invalid_argument("OrtMlxNaxQwen4QMoE invalid input tensor contract");
+    }
+    const mx::Shape out_shape{x.shape(0), 2048};
+    mx::array out(
+        out_shape,
+        mx::float16,
+        std::make_shared<NaxQwen4QMoE>(execution),
+        {std::move(x),
+         std::move(router),
+         std::move(fc1_w),
+         std::move(fc1_s),
+         std::move(fc2_w),
+         std::move(fc2_s)});
+    if (result->ctx) {
+      *static_cast<mx::array*>(result->ctx) = std::move(out);
+    } else {
+      result->ctx = new mx::array(std::move(out));
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result;
+  (void)x_in;
+  (void)router_in;
+  (void)fc1_w_in;
+  (void)fc1_s_in;
+  (void)fc2_w_in;
+  (void)fc2_s_in;
+  (void)stream;
+  write_error(error, error_len, "Metal 4.0 NAX Qwen4 QMoE was not compiled into this build");
   return 1;
 #endif
 }

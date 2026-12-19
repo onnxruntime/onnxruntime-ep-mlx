@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import platform
+import re
 
 import ml_dtypes
 import numpy as np
@@ -812,7 +814,387 @@ def test_qmoe_fp16_inf_scale_centered_fallback(monkeypatch, eager) -> None:
     assert np.all(np.isposinf(out)), f"Expected +Inf for FP16 +Inf scale, got {out[0, :4]}"
 
 
+def _make_matmul_nbits_with_inits(M: int, K: int, N: int, block: int, packed: np.ndarray, scales: np.ndarray) -> bytes:
+    a_val = m.tensor("a", DT.FLOAT16, [M, K])
+    b_val = ir.val("b", const_value=ir.tensor(packed))
+    s_val = ir.val("s", const_value=ir.tensor(scales))
+    y_val = m.tensor("y", DT.FLOAT16, [M, N])
+    node = ir.node(
+        "MatMulNBits",
+        [a_val, b_val, s_val],
+        attributes={"K": K, "N": N, "bits": 4, "block_size": block},
+        domain="com.microsoft",
+        outputs=[y_val],
+    )
+    graph = ir.Graph(
+        [a_val],
+        [y_val],
+        nodes=[node],
+        initializers=[b_val, s_val],
+        name="mlx_MatMulNBits_init",
+        opset_imports={"": 17, "com.microsoft": 1},
+    )
+    return ir.to_proto(ir.Model(graph, ir_version=11)).SerializeToString()
 
 
+@pytest.mark.parametrize("N", [4, 12, 28, 36, 100])
+@pytest.mark.parametrize("M", [1, 8, 9, 17])
+def test_nax_std_int4_matmul_unaligned_n(N: int, M: int) -> None:
+    K, block = 64, 32
+    rng = np.random.default_rng(1000 + N * 31 + M)
+    a = (rng.normal(size=(M, K)) * 0.25).astype(np.float16)
+    codes = rng.integers(0, 16, size=(N, K), dtype=np.uint8)
+    packed = _pack_int4_last(codes).reshape(N, K // block, block // 2)
+    scales = (rng.random((N, K // block)).astype(np.float16) * np.float16(0.2) + np.float16(0.02))
+    model = _make_matmul_nbits_with_inits(M, K, N, block, packed, scales)
+    got = m.run_mlx(model, {"a": a})[0]
+    deq = (codes.astype(np.float32) - 8.0) * np.repeat(scales.astype(np.float32), block, axis=-1)
+    want = (a.astype(np.float32) @ deq.T).astype(np.float16)
+    np.testing.assert_allclose(got, want, rtol=2e-2, atol=2e-2)
 
 
+def _qwen4_qmoe_model_and_weights():
+    E, H, I, block = 256, 2048, 512, 32
+    rng = np.random.default_rng(4242)
+    # Construct compactly via tiling small random slices so allocation stays fast while every
+    # expert has distinct non-trivial weights/scales.
+    e_pat1 = rng.integers(0, 256, size=(E, 8, 8), dtype=np.uint8)
+    fc1_w = np.ascontiguousarray(np.broadcast_to(
+        np.tile(e_pat1, (1, (2 * I) // 8, (H // 2) // 8)), (E, 2 * I, H // 2)
+    ))
+    e_pat2 = rng.integers(0, 256, size=(E, 8, 8), dtype=np.uint8)
+    fc2_w = np.ascontiguousarray(np.broadcast_to(
+        np.tile(e_pat2, (1, H // 8, (I // 2) // 8)), (E, H, I // 2)
+    ))
+    fc1_s = (rng.random((E, 2 * I, H // block)).astype(np.float16) * np.float16(0.01) + np.float16(0.002))
+    fc2_s = (rng.random((E, H, I // block)).astype(np.float16) * np.float16(0.01) + np.float16(0.002))
+    return fc1_w, fc1_s, fc2_w, fc2_s
+
+
+def _save_qwen4_qmoe_init_model(
+    path: str,
+    fc1_w: np.ndarray,
+    fc1_s: np.ndarray,
+    fc2_w: np.ndarray,
+    fc2_s: np.ndarray,
+) -> str:
+    """Save a dynamic-T Qwen4 QMoE model with constant initializer weights (external data)."""
+    E, H = 256, 2048
+    x_val = m.tensor("input", DT.FLOAT16, ["T", H])
+    r_val = m.tensor("router", DT.FLOAT16, ["T", E])
+    w1_val = ir.val("fc1w", const_value=ir.tensor(fc1_w))
+    s1_val = ir.val("fc1s", const_value=ir.tensor(fc1_s))
+    w2_val = ir.val("fc2w", const_value=ir.tensor(fc2_w))
+    s2_val = ir.val("fc2s", const_value=ir.tensor(fc2_s))
+    y_val = m.tensor("output", DT.FLOAT16, ["T", H])
+    node = ir.node(
+        "QMoE",
+        [x_val, r_val, w1_val, s1_val, _absent(), w2_val, s2_val],
+        attributes={
+            "k": 8,
+            "activation_type": "swiglu",
+            "expert_weight_bits": 4,
+            "normalize_routing_weights": 0,
+            "swiglu_fusion": 1,
+            "activation_alpha": 1.0,
+            "activation_beta": 0.0,
+            "block_size": 32,
+        },
+        domain="com.microsoft",
+        outputs=[y_val],
+    )
+    graph = ir.Graph(
+        [x_val, r_val],
+        [y_val],
+        nodes=[node],
+        initializers=[w1_val, s1_val, w2_val, s2_val],
+        name="mlx_QMoE_qwen4_init",
+        opset_imports={"": 17, "com.microsoft": 1},
+    )
+    ir.save(ir.Model(graph, ir_version=11), path, external_data=os.path.basename(path) + ".data")
+    return path
+
+
+def _run_mlx_file(model_path: str, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    sess = ort.InferenceSession(model_path, sess_options=opts, providers=["MLXExecutionProvider"])
+    return sess.run(None, feeds)
+
+
+def test_qwen4_nax_qmoe_parity_ties_nan_and_boundaries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    import subprocess
+    import sys
+
+    E, H = 256, 2048
+    fc1_w, fc1_s, fc2_w, fc2_s = _qwen4_qmoe_model_and_weights()
+    model_path = _save_qwen4_qmoe_init_model(
+        str(tmp_path / "qwen4_qmoe.onnx"), fc1_w, fc1_s, fc2_w, fc2_s
+    )
+    rng = np.random.default_rng(777)
+
+    # Check tile boundaries T=1 (len=1), T=3 (ties + NaN + FP16 overflow),
+    # T=9 (all tokens share top-8 -> len=9 hits bm16), T=17 (all tokens share top-8 -> len=17 hits bm32).
+    for T in (1, 3, 9, 17):
+        x = (rng.normal(size=(T, H)) * 0.1).astype(np.float16)
+        if T in (9, 17):
+            # Force all tokens to share the same top-8 experts across bm16/bm32 tile boundaries.
+            base_r = (rng.normal(size=(1, E)) * 0.5).astype(np.float16)
+            router = np.tile(base_r, (T, 1))
+        else:
+            router = (rng.normal(size=(T, E)) * 0.5).astype(np.float16)
+        if T == 3:
+            # Row 0: exact ties including -0.0 and +0.0 across >8 experts
+            router[0] = np.float16(-1.0)
+            router[0, :12] = np.float16(0.0)
+            router[0, 1::2] = np.float16(-0.0)
+            # Row 1: NaN router row -> must output all NaN without OOB
+            router[1, 17] = np.float16(np.nan)
+            # Row 2: large activation to stress FP16 boundary rounding/overflow in SwiGLU/FC2
+            x[2] = np.float16(120.0)
+        feeds = {"input": x, "router": router}
+
+        monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "0")
+        monkeypatch.setenv("ORT_MLX_QWEN4_TOP8_ROUTER", "0")
+        monkeypatch.setenv("ORT_MLX_QWEN4_NARROW_QMOE", "0")
+        monkeypatch.setenv("ORT_MLX_QWEN4_GROUPED_QMOE", "0")
+        ref = _run_mlx_file(model_path, feeds)[0]
+
+        monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "1")
+        got = _run_mlx_file(model_path, feeds)[0]
+
+        if T == 3:
+            np.testing.assert_allclose(got[0], ref[0], rtol=5e-2, atol=5e-2)
+            assert np.all(np.isnan(got[1])) and np.all(np.isnan(ref[1]))
+            assert np.array_equal(np.isnan(got[2]), np.isnan(ref[2]))
+            assert np.array_equal(np.isposinf(got[2]), np.isposinf(ref[2]))
+            assert np.array_equal(np.isneginf(got[2]), np.isneginf(ref[2]))
+            fin = np.isfinite(ref[2]) & np.isfinite(got[2])
+            if np.any(fin):
+                np.testing.assert_allclose(got[2][fin], ref[2][fin], rtol=5e-2, atol=1e-1)
+        else:
+            np.testing.assert_allclose(got, ref, rtol=5e-2, atol=5e-2)
+
+    # Exercise top-8 Metal router + narrow path (T=3, including NaN row)
+    x3 = (rng.normal(size=(3, H)) * 0.1).astype(np.float16)
+    r3 = (rng.normal(size=(3, E)) * 0.5).astype(np.float16)
+    r3[1, 3] = np.float16(np.nan)
+    feeds3 = {"input": x3, "router": r3}
+    monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_TOP8_ROUTER", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_NARROW_QMOE", "0")
+    ref3 = _run_mlx_file(model_path, feeds3)[0]
+    monkeypatch.setenv("ORT_MLX_QWEN4_TOP8_ROUTER", "1")
+    monkeypatch.setenv("ORT_MLX_QWEN4_NARROW_QMOE", "1")
+    got_narrow = _run_mlx_file(model_path, feeds3)[0]
+    np.testing.assert_allclose(got_narrow[0], ref3[0], rtol=5e-2, atol=5e-2)
+    assert np.all(np.isnan(got_narrow[1]))
+    np.testing.assert_allclose(got_narrow[2], ref3[2], rtol=5e-2, atol=5e-2)
+
+    # Exercise grouped QMoE path (T=128) with a NaN router row (verifies -1 clamp before argsort)
+    x128 = (rng.normal(size=(128, H)) * 0.05).astype(np.float16)
+    r128 = (rng.normal(size=(128, E)) * 0.5).astype(np.float16)
+    r128[5, 0] = np.float16(np.nan)
+    feeds128 = {"input": x128, "router": r128}
+    monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_TOP8_ROUTER", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_NARROW_QMOE", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_GROUPED_QMOE", "0")
+    ref128 = _run_mlx_file(model_path, feeds128)[0]
+    monkeypatch.setenv("ORT_MLX_QWEN4_GROUPED_QMOE", "1")
+    got128 = _run_mlx_file(model_path, feeds128)[0]
+    assert np.all(np.isnan(got128[5]))
+    valid = np.ones(128, dtype=bool)
+    valid[5] = False
+    np.testing.assert_allclose(got128[valid], ref128[valid], rtol=5e-2, atol=5e-2)
+
+    # Verify kernel dispatch (mlx_nax_qwen4_qmoe + mlx_nax_std_int4_matmul) and ORT_MLX_QMOE_SMALLM=1
+    # in an isolated subprocess with ONNXRUNTIME_EP_MLX_TRACE enabled.
+    trace_path = str(tmp_path / "nax_dispatch_trace.json")
+    code = (
+        "import os, sys, numpy as np, onnxruntime as ort; "
+        f"sys.path.insert(0, {os.path.dirname(__file__)!r}); "
+        "import _models as m, test_qmoe as t; "
+        "ort.register_execution_provider_library('MLXExecutionProvider', os.environ['ONNXRUNTIME_MLX_EP_LIB']); "
+        "rng = np.random.default_rng(99); "
+        "x = (rng.normal(size=(3, 2048)) * 0.1).astype(np.float16); "
+        "r = np.tile((rng.normal(size=(1, 256)) * 0.5).astype(np.float16), (3, 1)); "
+        "r[2, 10] = np.float16(np.nan); "
+        f"model_path = {model_path!r}; "
+        "feeds = {'input': x, 'router': r}; "
+        "os.environ['ORT_MLX_QWEN4_NAX_QMOE'] = '0'; ref = t._run_mlx_file(model_path, feeds)[0]; "
+        "os.environ['ORT_MLX_QWEN4_NAX_QMOE'] = '1'; got = t._run_mlx_file(model_path, feeds)[0]; "
+        "np.testing.assert_allclose(got[:2], ref[:2], rtol=5e-2, atol=5e-2); "
+        "assert np.all(np.isnan(got[2])); "
+        "a = (rng.normal(size=(9, 64)) * 0.25).astype(np.float16); "
+        "codes = rng.integers(0, 16, size=(36, 64), dtype=np.uint8); "
+        "packed = t._pack_int4_last(codes).reshape(36, 2, 16); "
+        "scales = (rng.random((36, 2)).astype(np.float16) * np.float16(0.2) + np.float16(0.02)); "
+        "mm = t._make_matmul_nbits_with_inits(9, 64, 36, 32, packed, scales); "
+        "got_mm = m.run_mlx(mm, {'a': a})[0]; "
+        "deq = (codes.astype(np.float32) - 8.0) * np.repeat(scales.astype(np.float32), 32, axis=-1); "
+        "want_mm = (a.astype(np.float32) @ deq.T).astype(np.float16); "
+        "np.testing.assert_allclose(got_mm, want_mm, rtol=2e-2, atol=2e-2)"
+    )
+    env = {
+        **os.environ,
+        "ORT_MLX_QMOE_SMALLM": "1",
+        "ONNXRUNTIME_EP_MLX_TRACE": trace_path,
+    }
+    res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, f"smallm/dispatch subprocess failed:\n{res.stdout}\n{res.stderr}"
+    if _ep_and_host_support_metal4_nax():
+        trace_text = open(trace_path, encoding="utf-8").read()
+        assert "mlx_nax_qwen4_qmoe" in trace_text, "expected NAX QMoE fast path to dispatch"
+        assert "mlx_nax_std_int4_matmul" in trace_text, "expected unaligned NAX MatMulNBits to dispatch"
+
+
+def _ep_and_host_support_metal4_nax() -> bool:
+    """Return True iff the host OS/GPU and built EP binary support Metal 4.0 NAX."""
+    ver_str = platform.mac_ver()[0]
+    try:
+        parts = tuple(int(p) for p in ver_str.split(".")[:2])
+    except ValueError:
+        return False
+    if parts < (26, 2):
+        return False
+    ep_lib = os.environ.get("ONNXRUNTIME_MLX_EP_LIB")
+    if not ep_lib or not os.path.isfile(ep_lib):
+        return False
+    with open(ep_lib, "rb") as fh:
+        if b"ort_qwen4_qmoe_nax_fc1_swiglu" not in fh.read():
+            return False
+    try:
+        import mlx.core as mx  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    arch = str(mx.metal.device_info().get("architecture", ""))
+    match = re.search(r"(?:^|_)g(\d+)([A-Za-z])$", arch)
+    if not match:
+        return False
+    gen = int(match.group(1))
+    tier = match.group(2).lower()
+    return gen >= (18 if tier == "p" else 17)
+
+
+@pytest.mark.parametrize("N", [12, 36])
+@pytest.mark.parametrize("M", [1, 9])
+def test_nax_std_int4_matmul_unaligned_n_weight_cancellation(N: int, M: int) -> None:
+    """Post-group FP32 scaling must avoid FP16 `(q - 8) * sc` rounding errors on cancelling sums."""
+    K, block = 64, 32
+    # Scale 1025.0 is exact in FP16, while 5*1025=5125->5124 and 7*1025=7175->7176 round in FP16.
+    # Centered codes (+5, +2, -7) sum to 0 with unit activations; pre-scaling in FP16 gives -2/group.
+    a = np.ones((M, K), dtype=np.float16)
+    group = np.full(block, 8, dtype=np.uint8)
+    group[0], group[1], group[2] = 13, 10, 1  # +5, +2, -7 -> sum = 0
+    codes = np.tile(group, (N, K // block))
+    packed = _pack_int4_last(codes).reshape(N, K // block, block // 2)
+    scales = np.full((N, K // block), 1025.0, dtype=np.float16)
+    model = _make_matmul_nbits_with_inits(M, K, N, block, packed, scales)
+    got = m.run_mlx(model, {"a": a})[0]
+    np.testing.assert_allclose(got, np.zeros((M, N), dtype=np.float16), atol=1e-3)
+
+
+def test_qwen4_nax_qmoe_weight_cancellation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Fused NAX QMoE (smallm, BM=8, and BM=32) must cancel exact integer sums before FP32 scaling."""
+    E, H, I, block = 256, 2048, 512, 32
+    cancel_group = np.full(block, 8, dtype=np.uint8)
+    cancel_group[0], cancel_group[1], cancel_group[2] = 13, 10, 1  # +5, +2, -7 -> exact 0 dot
+    packed_cancel = _pack_int4_last(cancel_group)
+
+    unit_group = np.full(block, 8, dtype=np.uint8)
+    unit_group[0] = 9  # +1 -> non-zero activation propagation
+    packed_unit = _pack_int4_last(unit_group)
+
+    # Case 1: FC1 cancels to 0 while FC2 is non-zero (catches FC1 FP16 pre-scaling errors).
+    fc1_cancel_w = np.ascontiguousarray(
+        np.broadcast_to(np.tile(packed_cancel, (1, 1, H // block)), (E, 2 * I, H // 2))
+    )
+    fc2_unit_w = np.ascontiguousarray(
+        np.broadcast_to(np.tile(packed_unit, (1, 1, I // block)), (E, H, I // 2))
+    )
+    p_fc1 = _save_qwen4_qmoe_init_model(
+        str(tmp_path / "qwen4_cancel_fc1.onnx"),
+        fc1_cancel_w,
+        np.full((E, 2 * I, H // block), 1025.0, dtype=np.float16),
+        fc2_unit_w,
+        np.full((E, H, I // block), 1.0, dtype=np.float16),
+    )
+
+    # Case 2: FC1 produces uniform non-zero SwiGLU outputs while FC2 cancels to 0 (catches FC2).
+    fc1_unit_w = np.ascontiguousarray(
+        np.broadcast_to(np.tile(packed_unit, (1, 1, H // block)), (E, 2 * I, H // 2))
+    )
+    fc2_cancel_w = np.ascontiguousarray(
+        np.broadcast_to(np.tile(packed_cancel, (1, 1, I // block)), (E, H, I // 2))
+    )
+    p_fc2 = _save_qwen4_qmoe_init_model(
+        str(tmp_path / "qwen4_cancel_fc2.onnx"),
+        fc1_unit_w,
+        np.full((E, 2 * I, H // block), 0.0625, dtype=np.float16),
+        fc2_cancel_w,
+        np.full((E, H, I // block), 1025.0, dtype=np.float16),
+    )
+
+    monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "1")
+    for model_path in (p_fc1, p_fc2):
+        for T, smallm in [(3, "0"), (3, "1"), (32, "0")]:
+            monkeypatch.setenv("ORT_MLX_QMOE_SMALLM", smallm)
+            x = np.ones((T, H), dtype=np.float16)
+            router = np.zeros((T, E), dtype=np.float16)
+            router[:, :8] = np.float16(1.0)
+            got = _run_mlx_file(model_path, {"input": x, "router": router})[0]
+            np.testing.assert_allclose(got, np.zeros((T, H), dtype=np.float16), atol=1e-3)
+
+
+def test_qwen4_nax_and_narrow_qmoe_scale_overflow_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Large FP16 scales (>8188) and FP32 scales (>65504) must bypass NAX/narrow and stay exact."""
+    E, H, I, block = 256, 2048, 512, 32
+    # Pack nibbles = 8 (0x88 per byte) so centered weights (q - 8) == 0 everywhere.
+    fc1_w = np.full((E, 2 * I, H // 2), 0x88, dtype=np.uint8)
+    fc2_w = np.full((E, H, I // 2), 0x88, dtype=np.uint8)
+    x = np.ones((2, H), dtype=np.float16)
+    router = np.zeros((2, E), dtype=np.float16)
+    router[:, :8] = np.float16(1.0)
+
+    # Case 1: FP16 scales = 10000.0 (|8 * scale| = 80000 > 65504 overflows FP16 dequant/offsets).
+    p_fp16 = _save_qwen4_qmoe_init_model(
+        str(tmp_path / "qwen4_scale_fp16.onnx"),
+        fc1_w,
+        np.full((E, 2 * I, H // block), 10000.0, dtype=np.float16),
+        fc2_w,
+        np.full((E, H, I // block), 10000.0, dtype=np.float16),
+    )
+    monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "1")
+    monkeypatch.setenv("ORT_MLX_QWEN4_NARROW_QMOE", "0")
+    out_nax_fp16 = _run_mlx_file(p_fp16, {"input": x, "router": router})[0]
+    np.testing.assert_allclose(out_nax_fp16, np.zeros((2, H), dtype=np.float16), atol=1e-3)
+
+    monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_NARROW_QMOE", "1")
+    out_narrow_fp16 = _run_mlx_file(p_fp16, {"input": x, "router": router})[0]
+    np.testing.assert_allclose(out_narrow_fp16, np.zeros((2, H), dtype=np.float16), atol=1e-3)
+
+    # Case 2: FP32 scales = 1e5 (overflows FP16 cast if NAX or narrow blindly casts scales to FP16).
+    p_fp32 = _save_qwen4_qmoe_init_model(
+        str(tmp_path / "qwen4_scale_fp32.onnx"),
+        fc1_w,
+        np.full((E, 2 * I, H // block), 1e5, dtype=np.float32),
+        fc2_w,
+        np.full((E, H, I // block), 1e5, dtype=np.float32),
+    )
+    monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "1")
+    monkeypatch.setenv("ORT_MLX_QWEN4_NARROW_QMOE", "0")
+    out_nax_fp32 = _run_mlx_file(p_fp32, {"input": x, "router": router})[0]
+    np.testing.assert_allclose(out_nax_fp32, np.zeros((2, H), dtype=np.float16), atol=1e-3)
+
+    monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_NARROW_QMOE", "1")
+    out_narrow_fp32 = _run_mlx_file(p_fp32, {"input": x, "router": router})[0]
+    np.testing.assert_allclose(out_narrow_fp32, np.zeros((2, H), dtype=np.float16), atol=1e-3)

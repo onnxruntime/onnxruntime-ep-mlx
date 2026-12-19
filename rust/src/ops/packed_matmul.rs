@@ -19,6 +19,7 @@ use crate::sys::mlx;
 use crate::{deny, require};
 
 unsafe extern "C" {
+    fn onnxrt_mlx_array_is_aligned(a: mlx::mlx_array, alignment: usize) -> c_int;
     fn onnxrt_mlx_supports_nax_matmul(stream: mlx::mlx_stream) -> c_int;
     fn onnxrt_mlx_nax_std_int4_matmul(
         result: *mut mlx::mlx_array,
@@ -43,6 +44,22 @@ unsafe extern "C" {
         error: *mut c_char,
         error_len: usize,
     ) -> c_int;
+    fn onnxrt_mlx_nax_qwen4_qmoe(
+        result: *mut mlx::mlx_array,
+        x: mlx::mlx_array,
+        router: mlx::mlx_array,
+        fc1_w: mlx::mlx_array,
+        fc1_s: mlx::mlx_array,
+        fc2_w: mlx::mlx_array,
+        fc2_s: mlx::mlx_array,
+        stream: mlx::mlx_stream,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+}
+
+pub(crate) fn array_is_aligned(a: mlx::mlx_array, alignment: usize) -> bool {
+    unsafe { onnxrt_mlx_array_is_aligned(a, alignment) != 0 }
 }
 
 pub(crate) fn supports_nax_matmul(ctx: &TranslationContext) -> bool {
@@ -64,6 +81,36 @@ pub(crate) fn nax_std_int4_matmul(
     .map_err(|_| {
         let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
         format!("MatMulNBits: Metal 4.0 NAX split-K decode failed: {detail}")
+    })
+}
+
+pub(crate) fn nax_qwen4_qmoe(
+    ctx: &mut TranslationContext,
+    x: mlx::mlx_array,
+    router: mlx::mlx_array,
+    fc1_w: mlx::mlx_array,
+    fc1_s: mlx::mlx_array,
+    fc2_w: mlx::mlx_array,
+    fc2_s: mlx::mlx_array,
+) -> Result<mlx::mlx_array, MlxError> {
+    let mut error = [0 as c_char; 256];
+    ctx.emit(|res, stream| unsafe {
+        onnxrt_mlx_nax_qwen4_qmoe(
+            res,
+            x,
+            router,
+            fc1_w,
+            fc1_s,
+            fc2_w,
+            fc2_s,
+            stream,
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    })
+    .map_err(|_| {
+        let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+        format!("QMoE: Metal 4.0 NAX fused Qwen4 QMoE failed: {detail}")
     })
 }
 
