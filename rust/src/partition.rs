@@ -350,8 +350,20 @@ pub(crate) fn split_annotated_layer_clusters(
 ) -> Vec<Vec<NodeId>> {
     let mut split = Vec::with_capacity(clusters.len());
     for cluster in clusters {
+        let total_layer_ends = cluster
+            .iter()
+            .filter(|&&node| {
+                graph
+                    .node(node)
+                    .outputs
+                    .iter()
+                    .flatten()
+                    .any(|output| layer_boundary_outputs.contains(output))
+            })
+            .count();
         let mut part = Vec::new();
         let mut layers_in_part = 0usize;
+        let mut seen_layer_ends = 0usize;
         for node in cluster {
             part.push(node);
             let layer_end = graph
@@ -362,7 +374,8 @@ pub(crate) fn split_annotated_layer_clusters(
                 .any(|output| layer_boundary_outputs.contains(output));
             if layer_end {
                 layers_in_part += 1;
-                if layers_in_part == layers_per_partition {
+                seen_layer_ends += 1;
+                if layers_in_part == layers_per_partition && seen_layer_ends < total_layer_ends {
                     split.push(std::mem::take(&mut part));
                     layers_in_part = 0;
                 }
@@ -544,6 +557,58 @@ fn cluster_edges(
         .collect::<Vec<_>>();
 
     clusters.sort_by_key(|cluster| cluster[0]);
+
+    // When every node in a large eager graph is supported under one float64
+    // colour (e.g. Qwen4 target with an isolated 24-node ple_tokens state
+    // component), merge small truly disconnected clusters into the main eager
+    // cluster so they don't pay an extra ORT subgraph + mlx_eval round-trip.
+    if clusters.len() > 1
+        && supported.iter().all(|&s| s)
+        && float64.iter().all(|&f| f == float64[0])
+    {
+        let mut main_idx = 0usize;
+        for (ci, cluster) in clusters.iter().enumerate() {
+            if cluster.len() > clusters[main_idx].len() {
+                main_idx = ci;
+            }
+        }
+        let main_is_large_eager = clusters[main_idx].len() > 64
+            && clusters[main_idx]
+                .iter()
+                .any(|&node| compile_class[node] == CompilePartitionClass::Eager);
+        let mut isolated_small = Vec::new();
+        if main_is_large_eager {
+            for (ci, cluster) in clusters.iter().enumerate() {
+                if ci != main_idx && cluster.len() <= 64 {
+                    let members: HashSet<usize> = cluster.iter().copied().collect();
+                    let disconnected = cluster.iter().all(|&node| {
+                        succ[node].iter().all(|s| members.contains(s))
+                            && pred[node].iter().all(|p| members.contains(p))
+                    });
+                    if disconnected {
+                        isolated_small.push(ci);
+                    }
+                }
+            }
+        }
+        if !isolated_small.is_empty() {
+            let mut merged_into_target = Vec::new();
+            for &ci in &isolated_small {
+                merged_into_target.extend_from_slice(&clusters[ci]);
+            }
+            clusters[main_idx].extend_from_slice(&merged_into_target);
+            clusters[main_idx].sort_unstable();
+            let drop_set: HashSet<usize> = isolated_small.into_iter().collect();
+            let mut kept = Vec::with_capacity(clusters.len() - drop_set.len());
+            for (ci, c) in clusters.into_iter().enumerate() {
+                if !drop_set.contains(&ci) {
+                    kept.push(c);
+                }
+            }
+            clusters = kept;
+            clusters.sort_by_key(|cluster| cluster[0]);
+        }
+    }
 
     let mut qid = vec![usize::MAX; n];
     for (cluster_id, cluster) in clusters.iter().enumerate() {

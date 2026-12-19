@@ -587,6 +587,11 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let retrieve = rule == "delta" || rule == "gated_delta";
     let beta = present(n, 5);
     let softplus = matches!(attr("gate_activation", "none"), "softplus" | "qwen");
+    let dtype = ctx.dtype_of(qkv);
+    let direct_gate_f16 = !ctx.shapeless_compile()
+        && (1..=8).contains(&qs[0])
+        && k == 128
+        && dtype == mlx::mlx_dtype__MLX_FLOAT16;
     let mut inputs = vec![qkv, offsets, state];
     for (index, needed, shape) in [
         (4, decay, vec![qs[0], h]),
@@ -601,7 +606,14 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
                     "GatedDeltaNet: input {index} must have shape {shape:?}"
                 ));
             }
-            ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT32)?
+            if direct_gate_f16
+                && (index == 4 || index == 5)
+                && ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16
+            {
+                a
+            } else {
+                ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT32)?
+            }
         } else {
             state
         };
@@ -618,7 +630,6 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         .and_then(|x| x.checked_mul(v))
         .and_then(|x| x.checked_mul(32))
         .ok_or("GatedDeltaNet: dispatch size exceeds int32")?;
-    let dtype = ctx.dtype_of(qkv);
     let capacity = n.ints.get("state_update_capacity").copied().unwrap_or(0) as i32;
     let (counts_raw, active_raw) = if capacity > 0 {
         let counts = ctx.resolve(&n.inputs[9])?;
@@ -753,6 +764,12 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
             });
             return Ok(());
         }
+    }
+    if decay && ctx.dtype_of(inputs[3]) != mlx::mlx_dtype__MLX_FLOAT32 {
+        inputs[3] = ctx.astype(inputs[3], mlx::mlx_dtype__MLX_FLOAT32)?;
+    }
+    if beta && ctx.dtype_of(inputs[4]) != mlx::mlx_dtype__MLX_FLOAT32 {
+        inputs[4] = ctx.astype(inputs[4], mlx::mlx_dtype__MLX_FLOAT32)?;
     }
     let mut names = vec![
         "qkv", "offsets", "initial", "decay", "beta", "a_log", "dt_bias",

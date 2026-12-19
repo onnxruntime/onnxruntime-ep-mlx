@@ -1546,7 +1546,174 @@ fn mean_variance_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
     }
 }
 
+fn engram_gate_claim(node: &NodeView) -> ClaimResult {
+    require!(
+        (1..=2).contains(&node.num_outputs()) && node.output_present(0),
+        "EngramGate requires 1 or 2 outputs with output 0 present"
+    );
+    let Some(key) = node.input_info(0) else {
+        deny!("EngramGate requires key metadata");
+    };
+    require!(
+        key.shape.len() == 4 && is_mlx_float(key.dtype),
+        "EngramGate requires rank-four floating point keys"
+    );
+    require!(
+        (1..=4).all(|i| node.input_present(i))
+            && (!node.output_present(1) || node.input_present(5)),
+        "EngramGate requires query, value, and normalization scales"
+    );
+    for i in 1..=4 {
+        require!(
+            node.input_info(i).is_some_and(|v| is_mlx_float(v.dtype)),
+            "EngramGate input {i} must be an MLX float dtype"
+        );
+    }
+    require!(
+        node.output_info(0).is_some_and(|v| is_mlx_float(v.dtype)),
+        "EngramGate output 0 must be an MLX float dtype"
+    );
+    if node.output_present(1) {
+        require!(
+            node.input_info(5).is_some_and(|v| is_mlx_float(v.dtype))
+                && node.output_info(1).is_some_and(|v| is_mlx_float(v.dtype)),
+            "EngramGate output 1 and scale input 5 must be MLX float dtypes"
+        );
+    }
+    Ok(())
+}
+
+fn engram_gate_compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
+    if node
+        .input_info(0)
+        .is_some_and(|k| k.shape.len() == 4 && k.shape[2] > 0 && k.shape[3] > 0)
+    {
+        CompileShapeSafety::Shapeless
+    } else {
+        CompileShapeSafety::ShapeKeyedOnly {
+            reason: "EngramGate bakes 1/sqrt(hidden) and validates branches/hidden at trace time",
+        }
+    }
+}
+
+fn engram_gate_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
+    let key = ctx.resolve(&n.inputs[0])?;
+    let query = ctx.resolve(&n.inputs[1])?;
+    let value = ctx.resolve(&n.inputs[2])?;
+    let shape = ctx.shape_of(key);
+    let [batch, rows, branches, hidden] = shape.as_slice() else {
+        return Err("EngramGate keys must be rank four".into());
+    };
+    if *batch < 0
+        || *rows < 0
+        || *branches < 0
+        || *hidden < 0
+        || ctx.shape_of(query) != shape
+        || ctx.shape_of(value) != [*batch, *rows, *hidden]
+    {
+        return Err("EngramGate has incompatible key, query or value geometry".into());
+    }
+    let has_normed_out = n
+        .outputs
+        .get(1)
+        .is_some_and(|output| !output.name.is_empty());
+    let key_scale = ctx.resolve(&n.inputs[3])?;
+    let query_scale = ctx.resolve(&n.inputs[4])?;
+    if ctx.shape_of(key_scale) != [*branches, *hidden]
+        || ctx.shape_of(query_scale) != [*branches, *hidden]
+    {
+        return Err("EngramGate scales must have shape [branches, hidden]".into());
+    }
+    let conv_scale = if has_normed_out {
+        let s = ctx.resolve(&n.inputs[5])?;
+        if ctx.shape_of(s) != [*branches, *hidden] {
+            return Err("EngramGate scales must have shape [branches, hidden]".into());
+        }
+        Some(s)
+    } else {
+        None
+    };
+
+    let dtype = ctx.dtype_of(key);
+    if *batch == 0 || *rows == 0 || *branches == 0 || *hidden == 0 {
+        let empty = ctx.zeros(&shape, dtype)?;
+        ctx.bind(&n.outputs[0], empty);
+        if has_normed_out {
+            ctx.bind(&n.outputs[1], empty);
+        }
+        return Ok(());
+    }
+
+    let fp32 = mlx::mlx_dtype__MLX_FLOAT32;
+    let eps = epsilon(n, 1e-5);
+    let norm = |ctx: &mut TranslationContext, x: mlx::mlx_array, scale: mlx::mlx_array| {
+        let scale = ctx.astype(scale, fp32)?;
+        let x_dt = ctx.dtype_of(x);
+        let x = ctx.astype(x, fp32)?;
+        let fast =
+            ctx.emit(|out, s| unsafe { mlx::mlx_fast_rms_norm(out, x, empty_array(), eps, s) })?;
+        let normalized = if x_dt == mlx::mlx_dtype__MLX_FLOAT16 {
+            // FP16 values have |x| <= 65504 so x^2 <= 4.3e9 cannot overflow FP32.
+            fast
+        } else {
+            let x_abs = abs(ctx, x)?;
+            let max_abs =
+                ctx.emit(|out, s| unsafe { mlx::mlx_max_axis(out, x_abs, -1, true, s) })?;
+            let finite_max = ctx.unary(mlx::mlx_isfinite, max_abs)?;
+            let thresh = ctx.scalar_f32(1e18);
+            let large_max = ctx.binary(mlx::mlx_greater, max_abs, thresh)?;
+            let need_rescale = ctx.binary(mlx::mlx_logical_and, finite_max, large_max)?;
+            let one = ctx.scalar_f32(1.0);
+            let row_scale = ctx.where_(need_rescale, max_abs, one)?;
+            let x_scaled = divide(ctx, x, row_scale)?;
+            let sq = mul(ctx, x_scaled, x_scaled)?;
+            let mean_sq = ctx.emit(|out, s| unsafe { mlx::mlx_mean_axis(out, sq, -1, true, s) })?;
+            let denom = sqrt(ctx, mean_sq)?;
+            let safe_norm = divide(ctx, x_scaled, denom)?;
+            ctx.where_(need_rescale, safe_norm, fast)?
+        };
+        mul(ctx, normalized, scale)
+    };
+    let key = norm(ctx, key, key_scale)?;
+    let query = norm(ctx, query, query_scale)?;
+    let product = mul(ctx, key, query)?;
+    let dot = sum_axis(ctx, product, -1, true)?;
+    let scale = ctx.scalar_f32((*hidden as f32).sqrt().recip());
+    let dot = mul(ctx, dot, scale)?;
+    let magnitude = abs(ctx, dot)?;
+    let floor = ctx.scalar_f32(1e-6);
+    let magnitude = ctx.binary(mlx::mlx_maximum, magnitude, floor)?;
+    let magnitude = sqrt(ctx, magnitude)?;
+    let sign = ctx.unary(mlx::mlx_sign, dot)?;
+    let arg = mul(ctx, sign, magnitude)?;
+    let gate = ctx.unary(mlx::mlx_sigmoid, arg)?;
+    let value = ctx.astype(value, fp32)?;
+    let value = ctx.expand_dims(value, 2)?;
+    let gated = mul(ctx, gate, value)?;
+    let gated = ctx.astype(gated, dtype)?;
+    ctx.bind(&n.outputs[0], gated);
+    if let Some(conv_scale) = conv_scale {
+        // The convolution norm sees the rounded value published by the first output.
+        let normalized = norm(ctx, gated, conv_scale)?;
+        let normalized = ctx.astype(normalized, dtype)?;
+        ctx.bind(&n.outputs[1], normalized);
+    }
+    Ok(())
+}
+
 pub fn register_norm(registry: &mut OpRegistry) {
+    registry.register_shape_classified(
+        OpRegistration {
+            semantic_state: crate::registry::SemanticState::Stateless,
+            domain: "com.microsoft",
+            op_type: "EngramGate",
+            min_opset: K_ANY_OPSET,
+            max_opset: K_ANY_OPSET,
+            handler: engram_gate_op,
+            claim: engram_gate_claim,
+        },
+        engram_gate_compile_shape_safety,
+    );
     registry.register_shape_classified(
         OpRegistration {
             semantic_state: crate::registry::SemanticState::Stateless,

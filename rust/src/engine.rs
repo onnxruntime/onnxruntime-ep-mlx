@@ -698,7 +698,10 @@ impl ScatterPlanStats {
     fn from_nodes(nodes: &[NodeDesc]) -> Self {
         fn collect(nodes: &[NodeDesc], stats: &mut ScatterPlanStats, ctx_set: &mut HashSet<usize>) {
             for node in nodes {
-                if node.op_type == "PagedAttention" {
+                if matches!(
+                    node.op_type.as_str(),
+                    "PagedAttention" | "SparsePagedAttention"
+                ) {
                     stats.has_paged_attention = true;
                 }
                 if node.op_type == "GatedDeltaNet" {
@@ -1327,6 +1330,11 @@ pub struct TranslationContext<'a> {
     used_fast_topk: bool,
     /// True once external ORT outputs have been published or mutated during this execution.
     outputs_mutated: bool,
+    /// True once mid-translation `mlx_async_eval` has submitted work on `self.stream` that must
+    /// be synchronized before returning an error and releasing unowned caller buffers.
+    has_in_flight_async_eval: bool,
+    /// Roots submitted to mid-translation `mlx_async_eval`, kept alive until synchronized.
+    async_eval_batches: Vec<VectorArray>,
     /// Optional session-scoped cross-subgraph GPU shadow pipeline.
     shadow: Option<&'a crate::shadow::ShadowPipeline>,
     /// Shadowed host input tokens consumed during this translation.
@@ -1396,6 +1404,8 @@ impl<'a> TranslationContext<'a> {
             empty_scan_template: false,
             used_fast_topk: false,
             outputs_mutated: false,
+            has_in_flight_async_eval: false,
+            async_eval_batches: Vec::new(),
             shadow: None,
             consumed_shadow_tokens: Vec::new(),
             consumed_shadow_ctx_indices: HashSet::new(),
@@ -2190,15 +2200,20 @@ impl<'a> TranslationContext<'a> {
         let (data, shape, dtype) = self.read_ctx_input(input.ctx_index)?;
         let patches = self.contiguous(patches)?;
         let array = std::mem::ManuallyDrop::new(Array::from_raw(patches));
-        if shape.len() != 4 || array.dtype() != mlx_dtype_from_onnx(dtype) {
+        if !(shape.len() == 3 || shape.len() == 4) || array.dtype() != mlx_dtype_from_onnx(dtype) {
             return Err(
-                "MLX: cache patches must preserve the rank-4 input dtype and geometry".into(),
+                "MLX: cache patches must preserve the rank-3/rank-4 input dtype and geometry"
+                    .into(),
             );
         }
-        let row_bytes = (shape[2] as usize)
-            .checked_mul(shape[3] as usize)
-            .and_then(|v| v.checked_mul(array.itemsize()))
-            .ok_or("MLX: cache patch row size exceeds address space")?;
+        let row_bytes = if shape.len() == 4 {
+            (shape[2] as usize)
+                .checked_mul(shape[3] as usize)
+                .and_then(|v| v.checked_mul(array.itemsize()))
+        } else {
+            (shape[2] as usize).checked_mul(array.itemsize())
+        }
+        .ok_or("MLX: cache patch row size exceeds address space")?;
         if rows.len().checked_mul(row_bytes) != Some(array.size() * array.itemsize()) {
             return Err("MLX: cache patch storage must contain one complete row per slot".into());
         }
@@ -2239,16 +2254,18 @@ impl<'a> TranslationContext<'a> {
                 self.patched_alias_outputs.insert(output.name.clone());
             }
         }
-        let copies = rows
+        let copies: Vec<_> = rows
             .iter()
             .enumerate()
             .map(|(i, &row)| (i * row_bytes..(i + 1) * row_bytes, row * row_bytes))
             .collect();
-        self.input_writebacks.push(InputWriteback {
-            destination: data as *mut c_void,
-            array: patches,
-            copies,
-        });
+        if !copies.is_empty() {
+            self.input_writebacks.push(InputWriteback {
+                destination: data as *mut c_void,
+                array: patches,
+                copies,
+            });
+        }
         Ok(updated)
     }
 
@@ -2301,7 +2318,7 @@ impl<'a> TranslationContext<'a> {
             return Ok(false);
         }
         let (data, shape, dtype) = self.read_ctx_input(input.ctx_index)?;
-        if data.is_null() || shape.len() != 4 {
+        if data.is_null() || !(shape.len() == 3 || shape.len() == 4) {
             return Ok(false);
         }
         let mut out_val = std::ptr::null_mut();
@@ -4164,10 +4181,122 @@ impl<'a> TranslationContext<'a> {
     }
 
     pub(crate) fn translate_nodes(&mut self, nodes: &[NodeDesc]) -> Result<(), MlxError> {
-        for node in nodes {
+        static STREAM_QMOE_EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let stream_every = *STREAM_QMOE_EVERY.get_or_init(|| {
+            std::env::var("ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(20)
+        });
+        // Only stream during eager small-T decode (never while tracing compiled closures) so
+        // mid-translation `mlx_async_eval` overlaps CPU translation behind GPU work without
+        // pinning large prefill activations or passing tracer arrays to `mlx_async_eval`.
+        let mut stream_enabled = !self.is_capturing() && stream_every > 0 && nodes.len() >= 128;
+        let mut stream_checked_t = false;
+        let mut qmoe_seen: usize = 0;
+        let mut chunk_start: usize = 0;
+        let mut scatter_flushed: usize = self.gpu_scatter_roots.len();
+        let mut invalidated_direct_ptrs: Vec<(usize, usize)> = Vec::new();
+
+        for (idx, node) in nodes.iter().enumerate() {
             crate::registry::translate(self, node)?;
+            if stream_enabled && node.op_type == "QMoE" {
+                if !stream_checked_t {
+                    stream_checked_t = true;
+                    let is_decode = node
+                        .outputs
+                        .first()
+                        .and_then(|o| self.env.get(&o.name))
+                        .is_some_and(|&a| {
+                            let ndim = unsafe { mlxsys::mlx_array_ndim(a) };
+                            if ndim < 2 {
+                                return false;
+                            }
+                            let shape = unsafe {
+                                std::slice::from_raw_parts(mlxsys::mlx_array_shape(a), ndim)
+                            };
+                            shape[..ndim - 1]
+                                .iter()
+                                .try_fold(1i64, |acc, &d| acc.checked_mul(d as i64))
+                                .is_some_and(|tokens| tokens <= 16)
+                        });
+                    if !is_decode {
+                        stream_enabled = false;
+                        continue;
+                    }
+                }
+                qmoe_seen += 1;
+                if qmoe_seen.is_multiple_of(stream_every) && idx + 32 < nodes.len() {
+                    if let Some(shadow) = self.shadow {
+                        for &(dst_ptr, dst_bytes) in self.direct_written_outputs.values() {
+                            if dst_ptr != 0
+                                && dst_bytes > 0
+                                && !invalidated_direct_ptrs.contains(&(dst_ptr, dst_bytes))
+                            {
+                                shadow.invalidate_overlap(dst_ptr, dst_bytes)?;
+                                invalidated_direct_ptrs.push((dst_ptr, dst_bytes));
+                            }
+                        }
+                    }
+                    let mut chunk_outs = VectorArray::new();
+                    for o in &node.outputs {
+                        if let Some(&a) = self.env.get(&o.name) {
+                            chunk_outs.append(a);
+                        }
+                    }
+                    for prev in &nodes[chunk_start..=idx] {
+                        for o in &prev.outputs {
+                            if o.external
+                                && !self.patched_alias_outputs.contains(&o.name)
+                                && let Some(&a) = self.env.get(&o.name)
+                            {
+                                chunk_outs.append(a);
+                            }
+                        }
+                    }
+                    let has_new_scatters = scatter_flushed < self.gpu_scatter_roots.len();
+                    for root in &self.gpu_scatter_roots[scatter_flushed..] {
+                        chunk_outs.append(*root);
+                    }
+                    scatter_flushed = self.gpu_scatter_roots.len();
+                    chunk_start = idx + 1;
+                    if chunk_outs.size() > 0 {
+                        if !self.direct_written_outputs.is_empty() || has_new_scatters {
+                            self.outputs_mutated = true;
+                        }
+                        let status = unsafe { mlxsys::mlx_async_eval(chunk_outs.as_raw()) };
+                        if status != 0 {
+                            let mut failed = self.take_in_flight_async_eval_roots();
+                            for i in 0..chunk_outs.size() {
+                                failed.append(chunk_outs.get(i).as_raw());
+                            }
+                            self.handle_failed_eval(
+                                self.stream,
+                                failed,
+                                "intra-partition asynchronous evaluation",
+                            );
+                            return Err(
+                                "MLX: intra-partition asynchronous evaluation failed".into()
+                            );
+                        }
+                        self.has_in_flight_async_eval = true;
+                        self.async_eval_batches.push(chunk_outs);
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    fn take_in_flight_async_eval_roots(&mut self) -> VectorArray {
+        self.has_in_flight_async_eval = false;
+        let mut combined = VectorArray::new();
+        for batch in self.async_eval_batches.drain(..) {
+            for i in 0..batch.size() {
+                combined.append(batch.get(i).as_raw());
+            }
+        }
+        combined
     }
 
     pub(crate) fn region_call_context(
@@ -4299,6 +4428,14 @@ impl<'a> TranslationContext<'a> {
         if result.is_ok() {
             result = self.finish_boundary(&nodes);
         }
+        if result.is_err() && self.has_in_flight_async_eval {
+            let pending = self.take_in_flight_async_eval_roots();
+            self.handle_failed_eval(
+                self.stream,
+                pending,
+                "post-async-eval error synchronization",
+            );
+        }
         // Restore the plan's node list (we only borrowed it).
         self.plan.nodes = nodes;
         result
@@ -4378,6 +4515,12 @@ impl<'a> TranslationContext<'a> {
                 );
             }
             if capture.is_some() {
+                if self.has_in_flight_async_eval {
+                    let prior = self.take_in_flight_async_eval_roots();
+                    for i in 0..prior.size() {
+                        outs.append(prior.get(i).as_raw());
+                    }
+                }
                 let _eval = tr.eval_region();
                 if let Err(err) = mlx::eval(&outs) {
                     self.handle_failed_eval(self.stream, outs, "captured device evaluation");
@@ -4387,6 +4530,12 @@ impl<'a> TranslationContext<'a> {
             }
             let result = unsafe { mlxsys::mlx_async_eval(outs.as_raw()) };
             if result != 0 {
+                if self.has_in_flight_async_eval {
+                    let prior = self.take_in_flight_async_eval_roots();
+                    for i in 0..prior.size() {
+                        outs.append(prior.get(i).as_raw());
+                    }
+                }
                 self.handle_failed_eval(self.stream, outs, "asynchronous device evaluation");
                 return Err(
                     "MLX: asynchronous device output evaluation failed; inspect GPU availability"
@@ -4458,6 +4607,12 @@ impl<'a> TranslationContext<'a> {
                 if dst_ptr != 0 && dst_bytes > 0 {
                     shadow.invalidate_overlap(dst_ptr, dst_bytes)?;
                 }
+            }
+        }
+        if self.has_in_flight_async_eval {
+            let prior = self.take_in_flight_async_eval_roots();
+            for i in 0..prior.size() {
+                eval_outs.append(prior.get(i).as_raw());
             }
         }
         // The single synchronous `mlx_eval` boundary: with tracing on this is wrapped

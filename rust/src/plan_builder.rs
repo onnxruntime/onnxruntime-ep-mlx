@@ -870,7 +870,15 @@ unsafe fn map_external(
     if bytes != expected || bytes < 4096 || !offset.is_multiple_of(element_align as u64) {
         return None;
     }
-    match crate::host_bytes::map_file_range(&path, offset, bytes) {
+    let shared_min_bytes = std::env::var("ONNXRUNTIME_EP_MLX_SHARED_MMAP_MIN_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0);
+    let shared = shared_min_bytes.is_some_and(|min_bytes| bytes >= min_bytes);
+    if shared {
+        log::debug!("MLX: shared read-only initializer {name} ({bytes} bytes)");
+    }
+    match crate::host_bytes::map_file_range(&path, offset, bytes, shared) {
         Ok(mapped) => mapped,
         Err(error) => {
             log::debug!("MLX: initializer {name} uses ORT loading: {error}");
