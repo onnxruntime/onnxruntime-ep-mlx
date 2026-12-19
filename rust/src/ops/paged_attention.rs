@@ -33,7 +33,10 @@ thread_local! {
     static TEST_INT8_NAX_PREFILL_DISPATCHES: Cell<usize> = const { Cell::new(0) };
 }
 
+use std::ffi::{c_char, c_int};
+
 use crate::engine::{MlxError, TranslationContext};
+use crate::mlx::Array;
 use crate::mlx::VectorArray;
 use crate::sys::mlx;
 
@@ -277,6 +280,147 @@ pub(super) fn vector(
         "position",
     ];
     let shape = vec![1, heads, queries, head];
+    if head == 128
+        && kv_heads > 0
+        && heads % kv_heads == 0
+        && matches!(heads / kv_heads, 4 | 8)
+        && (4..=16).contains(&queries)
+        && effective_len <= 4096
+        && [arrays[0], arrays[1], arrays[2], arrays[4], arrays[5]]
+            .iter()
+            .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)
+    {
+        const FUSED_GQA4_D128: &str = r#"
+    constexpr int H_GROUP = 4;
+    constexpr int PARTITIONS = 8;
+    const uint hg = threadgroup_position_in_grid.x;
+    const uint h_base = hg * H_GROUP;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint partition = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint kh = h_base / (H / KV);
+    const int past = position[0], nq = position[1], max_blocks = position[2], batch = position[3];
+    const int total = past + (CAUSAL ? int(row) + 1 : nq);
+    const int start = WINDOW > 0 ? max(0, past + int(row) - (WINDOW - 1)) : 0;
+    const int n_patches = clamp(position[4], 0, 16);
+    int patch_slots[16];
+    bool has_patches = false;
+    for (int j = 0; j < n_patches; ++j) {
+        int ps = position[j + 5];
+        patch_slots[j] = ps;
+        if (ps >= 0) has_patches = true;
+    }
+    const uint d = lane * 4;
+    const float scale = as_type<float>(SCALE_BITS);
+    float4 q[H_GROUP], o[H_GROUP];
+    float maximum[H_GROUP], sum[H_GROUP];
+#pragma unroll
+    for (int g = 0; g < H_GROUP; ++g) {
+        q[g] = float4(*reinterpret_cast<const device half4*>(
+            query + ((h_base + g) * nq + row) * 128 + d));
+        o[g] = float4(0.0f);
+        maximum[g] = -INFINITY;
+        sum[g] = 0.0f;
+    }
+    for (int i = start + int(partition); i < total; i += PARTITIONS) {
+        size_t offset = 0;
+        int slot = -1;
+        if (i < past) {
+            int physical = table[batch * max_blocks + i / BLOCK];
+            slot = physical * BLOCK + i % BLOCK;
+            offset = (size_t(slot) * KV + kh) * 128 + d;
+        }
+        int source_row = i - past;
+        if (i < past && has_patches) {
+            for (int j = 0; j < n_patches; ++j) {
+                if (patch_slots[j] >= 0 && slot == patch_slots[j]) source_row = j;
+            }
+        }
+        const bool patched = source_row >= 0;
+        const size_t n_off = patched ? ((kh * nq + source_row) * 128 + d) : 0;
+        const float4 kv_k = float4(*reinterpret_cast<const device half4*>(
+            !patched ? (keys + offset) : (new_key + n_off)));
+        const float4 kv_v = float4(*reinterpret_cast<const device half4*>(
+            !patched ? (values + offset) : (new_value + n_off)));
+#pragma unroll
+        for (int g = 0; g < H_GROUP; ++g) {
+            const float score = simd_sum(dot(q[g], kv_k)) * scale;
+            if (isnan(score) || isnan(maximum[g])) {
+                maximum[g] = NAN;
+                sum[g] = NAN;
+                o[g] = float4(NAN);
+            } else if (score == -INFINITY) {
+                o[g] += 0.0f * kv_v;
+            } else if (sum[g] == 0.0f) {
+                maximum[g] = score;
+                sum[g] = 1.0f;
+                o[g] += kv_v;
+            } else if (score > maximum[g]) {
+                const float factor = fast::exp(maximum[g] - score);
+                maximum[g] = score;
+                sum[g] = sum[g] * factor + 1.0f;
+                o[g] = o[g] * factor + kv_v;
+            } else {
+                const float weight = fast::exp(score - maximum[g]);
+                sum[g] += weight;
+                o[g] += weight * kv_v;
+            }
+        }
+    }
+    threadgroup float4 states[PARTITIONS][32];
+    threadgroup float maxima[PARTITIONS], sums[PARTITIONS], factors[PARTITIONS], mass;
+#pragma unroll
+    for (int g = 0; g < H_GROUP; ++g) {
+        if (g > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) {
+            maxima[partition] = maximum[g];
+            sums[partition] = sum[g];
+        }
+        states[partition][d >> 2] = o[g];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (partition == 0) {
+            const bool active = lane < PARTITIONS && sums[lane] != 0.0f;
+            const bool any_nan = simd_any(active && (isnan(sums[lane]) || isnan(maxima[lane])));
+            const float part_max = active ? maxima[lane] : -FLT_MAX;
+            const float peak = any_nan ? NAN : simd_max(part_max);
+            const float factor = active ? fast::exp(part_max - peak) : 0.0f;
+            const float total_s = simd_sum(active ? sums[lane] * factor : 0.0f);
+            if (lane < PARTITIONS) factors[lane] = factor;
+            if (lane == 0) mass = total_s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (partition < 4) {
+            const uint col = partition * 32 + lane;
+            float value = 0.0f;
+#pragma unroll
+            for (int p = 0; p < PARTITIONS; ++p) value += factors[p] * states[p][col >> 2][col & 3];
+            output[((h_base + g) * nq + row) * 128 + col] =
+                half(mass == 0.0f ? 0.0f : value / mass);
+        }
+    }
+"#;
+        let templates = [
+            (c"H", heads),
+            (c"KV", kv_heads),
+            (c"BLOCK", block),
+            (c"CAUSAL", i32::from(causal)),
+            (c"WINDOW", window.max(0)),
+            (c"SCALE_BITS", scale.to_bits() as i32),
+        ];
+        let results = dispatch(
+            ctx,
+            c"onnxrt_mlx_paged_gqa4_d128_fused",
+            FUSED_GQA4_D128,
+            &names,
+            arrays,
+            &templates,
+            &[("output", shape, mlx::mlx_dtype__MLX_FLOAT16)],
+            [(heads / 4) * 256, queries, 1],
+            [256, 1, 1],
+        )?;
+        let _ = (max_blocks, batch);
+        return Ok(results[0]);
+    }
     let mut specs = vec![("output", shape.clone(), mlx::mlx_dtype__MLX_FLOAT16)];
     if two_pass {
         specs = vec![
@@ -340,6 +484,275 @@ pub(super) fn vector(
     )?;
     let _ = (max_blocks, batch);
     Ok(reduced[0])
+}
+
+pub(super) fn sparse_qwen4(
+    ctx: &mut TranslationContext,
+    arrays: &[mlx::mlx_array; 9],
+    queries: i32,
+    block: i32,
+    capacity: i32,
+    scale: f32,
+    fused: bool,
+) -> Result<mlx::mlx_array, MlxError> {
+    let (heads, head, partitions) = (16, 256, if fused { 8 } else { 32 });
+    let h_group = 1;
+    let part_shape = vec![heads, queries, partitions];
+    let templates = [
+        (c"D", head),
+        (c"BLOCK", block),
+        (c"CAPACITY", capacity),
+        (c"PARTITIONS", partitions),
+        (c"FUSED", i32::from(fused)),
+        (c"H_GROUP", h_group),
+        (c"SCALE_BITS", scale.to_bits() as i32),
+    ];
+    let inputs = [
+        "query",
+        "keys",
+        "values",
+        "table",
+        "new_key",
+        "new_value",
+        "position",
+        "ids",
+        "counts",
+    ];
+    if fused {
+        const FUSED_BODY: &str = concat!(
+            include_str!("qwen4_sparse_attention.metal"),
+            include_str!("qwen4_sparse_attention_merge.metal")
+        );
+        let threads = partitions * 32;
+        return Ok(dispatch(
+            ctx,
+            c"onnxrt_mlx_qwen4_sparse_fused",
+            FUSED_BODY,
+            &inputs,
+            arrays,
+            &templates,
+            &[(
+                "output",
+                vec![1, heads, queries, head],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            )],
+            [(heads / h_group) * threads, queries, 1],
+            [threads, 1, 1],
+        )?[0]);
+    }
+
+    const PARTIALS_BODY: &str = concat!(
+        include_str!("qwen4_sparse_attention.metal"),
+        r#"
+    const size_t index = (h_base * nq + row) * PARTITIONS + partition;
+    if (lane == 0) {
+        partial_sums[index] = sum[0];
+        partial_maxima[index] = maximum[0];
+    }
+    *reinterpret_cast<device float4*>(output + index * D + d) = o0[0];
+    *reinterpret_cast<device float4*>(output + index * D + d + 4) = o1[0];
+    "#
+    );
+    let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+    let partials = dispatch(
+        ctx,
+        c"onnxrt_mlx_qwen4_sparse_partials",
+        PARTIALS_BODY,
+        &inputs,
+        arrays,
+        &templates,
+        &[
+            ("output", vec![heads, queries, partitions, head], f32t),
+            ("partial_sums", part_shape.clone(), f32t),
+            ("partial_maxima", part_shape, f32t),
+        ],
+        [heads * 32, queries, partitions],
+        [32, 1, 1],
+    )?;
+    let reduced = dispatch(
+        ctx,
+        c"onnxrt_mlx_qwen4_sparse_reduce",
+        PARTIALS_REDUCE,
+        &["partials", "sums", "maxima", "position"],
+        &[partials[0], partials[1], partials[2], arrays[6]],
+        &templates,
+        &[(
+            "output",
+            vec![1, heads, queries, head],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        )],
+        [heads * 1024, queries, 1],
+        [1024, 1, 1],
+    )?;
+    Ok(reduced[0])
+}
+
+unsafe extern "C" {
+    fn onnxrt_mlx_qwen4_sparse_attn_gqa8(
+        result: *mut mlx::mlx_array,
+        q: mlx::mlx_array,
+        k_cache: mlx::mlx_array,
+        v_cache: mlx::mlx_array,
+        block_table: mlx::mlx_array,
+        new_k: mlx::mlx_array,
+        new_v: mlx::mlx_array,
+        ids: mlx::mlx_array,
+        counts: mlx::mlx_array,
+        past: i32,
+        nq: u32,
+        block_size: u32,
+        capacity: u32,
+        scale: f32,
+        stream: mlx::mlx_stream,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+    fn onnxrt_mlx_qwen4_qsa_indexer(
+        out_ids: *mut mlx::mlx_array,
+        out_counts: *mut mlx::mlx_array,
+        out_stored_keys: *mut mlx::mlx_array,
+        out_new_pending: *mut mlx::mlx_array,
+        out_updates: *mut mlx::mlx_array,
+        query: mlx::mlx_array,
+        key: mlx::mlx_array,
+        q_norm: mlx::mlx_array,
+        k_norm: mlx::mlx_array,
+        cos: mlx::mlx_array,
+        sin: mlx::mlx_array,
+        state: mlx::mlx_array,
+        pending: mlx::mlx_array,
+        rows: u32,
+        old_len: u32,
+        positions: u32,
+        budget_blocks: u32,
+        width: u32,
+        capture: u32,
+        capture_count: u32,
+        epsilon: f32,
+        scale: f32,
+        stream: mlx::mlx_stream,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+}
+
+fn c_err_string(buf: &[c_char]) -> String {
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qwen4_qsa_indexer(
+    ctx: &mut TranslationContext,
+    query: mlx::mlx_array,
+    key: mlx::mlx_array,
+    q_norm: mlx::mlx_array,
+    k_norm: mlx::mlx_array,
+    cos: mlx::mlx_array,
+    sin: mlx::mlx_array,
+    state: mlx::mlx_array,
+    pending: mlx::mlx_array,
+    rows: u32,
+    old_len: u32,
+    positions: u32,
+    budget_blocks: u32,
+    width: u32,
+    capture: u32,
+    capture_count: u32,
+    epsilon: f32,
+    scale: f32,
+) -> Result<[mlx::mlx_array; 5], MlxError> {
+    let mut err = [0 as c_char; 256];
+    let mut outs = [mlx::mlx_array {
+        ctx: std::ptr::null_mut(),
+    }; 5];
+    let rc = unsafe {
+        onnxrt_mlx_qwen4_qsa_indexer(
+            &mut outs[0],
+            &mut outs[1],
+            &mut outs[2],
+            &mut outs[3],
+            &mut outs[4],
+            query,
+            key,
+            q_norm,
+            k_norm,
+            cos,
+            sin,
+            state,
+            pending,
+            rows,
+            old_len,
+            positions,
+            budget_blocks,
+            width,
+            capture,
+            capture_count,
+            epsilon,
+            scale,
+            ctx.stream(),
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if rc != 0 {
+        for a in outs {
+            if !a.ctx.is_null() {
+                unsafe { mlx::mlx_array_free(a) };
+            }
+        }
+        return Err(format!("Qwen4QsaIndexer failed: {}", c_err_string(&err)));
+    }
+    Ok([
+        ctx.keep(Array::from_raw(outs[0])),
+        ctx.keep(Array::from_raw(outs[1])),
+        ctx.keep(Array::from_raw(outs[2])),
+        ctx.keep(Array::from_raw(outs[3])),
+        ctx.keep(Array::from_raw(outs[4])),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn qwen4_sparse_attn_gqa8(
+    ctx: &mut TranslationContext,
+    q: mlx::mlx_array,
+    k_cache: mlx::mlx_array,
+    v_cache: mlx::mlx_array,
+    block_table: mlx::mlx_array,
+    new_k: mlx::mlx_array,
+    new_v: mlx::mlx_array,
+    ids: mlx::mlx_array,
+    counts: mlx::mlx_array,
+    past: i32,
+    nq: u32,
+    block_size: u32,
+    capacity: u32,
+    scale: f32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let mut err = [0 as c_char; 256];
+    ctx.emit(|res, stream| unsafe {
+        onnxrt_mlx_qwen4_sparse_attn_gqa8(
+            res,
+            q,
+            k_cache,
+            v_cache,
+            block_table,
+            new_k,
+            new_v,
+            ids,
+            counts,
+            past,
+            nq,
+            block_size,
+            capacity,
+            scale,
+            stream,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    })
+    .map_err(|_| format!("Qwen4SparseAttnGqa8 failed: {}", c_err_string(&err)))
 }
 
 const INT8_DF_HEADER: &str = r#"
@@ -11031,5 +11444,357 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fused_gqa4_d128_unpatched_and_patched_match_fp32_reference() {
+        let Some(stream) = GpuStream::new() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        if !super::gpu_stream(&ctx).unwrap() {
+            return;
+        }
+        let heads = 16i32;
+        let head = 128i32;
+        let block = 16i32;
+        let num_pages = 6i32;
+        let past = 40i32;
+        let max_blocks = 4i32;
+        let scale = (head as f32).sqrt().recip();
+
+        let make_f16 = |ctx: &mut TranslationContext, shape: &[i32], seed: u32| -> mlx::mlx_array {
+            let n: usize = shape.iter().map(|&x| x as usize).product();
+            let mut s = seed;
+            let vals: Vec<f32> = (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (((s >> 16) & 0xFFFF) as f32 / 32768.0 - 1.0) * 0.5
+                })
+                .collect();
+            let f32_arr = f32_array(ctx, &vals, shape);
+            ctx.astype(f32_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap()
+        };
+
+        let table_host = [0i32, 3, 1, 2]; // physical page 0 holds logical tokens 0..16 (slot 0!)
+        let table = i32_array(&mut ctx, &table_host, &[1, max_blocks]);
+
+        for &kv_heads in &[2i32, 4] {
+            let keys = make_f16(
+                &mut ctx,
+                &[num_pages, block, kv_heads, head],
+                11 + kv_heads as u32,
+            );
+            let values = make_f16(
+                &mut ctx,
+                &[num_pages, block, kv_heads, head],
+                29 + kv_heads as u32,
+            );
+
+            for &nq in &[4i32, 8] {
+                let query = make_f16(&mut ctx, &[1, heads, nq, head], 101 + nq as u32);
+                let new_key = make_f16(&mut ctx, &[1, kv_heads, nq, head], 203 + nq as u32);
+                let new_value = make_f16(&mut ctx, &[1, kv_heads, nq, head], 307 + nq as u32);
+
+                for &causal in &[false, true] {
+                    for &patched in &[false, true] {
+                        // When patched == false, position[4] == 0 and position[5..] == -1:
+                        // the old off-by-one bug read position[4] as a patch slot (0) and
+                        // overwrote physical slot 0 with new_key[0]!
+                        let mut pos = vec![past, nq, max_blocks, 0, if patched { nq } else { 0 }];
+                        if patched {
+                            // Patch physical slot 0 and slot 17 with new_key[0] and new_key[1], etc.
+                            for j in 0..nq {
+                                pos.push(if j == 0 {
+                                    0
+                                } else if j == 1 {
+                                    17
+                                } else {
+                                    -1
+                                });
+                            }
+                        } else {
+                            pos.extend(std::iter::repeat_n(-1, nq as usize));
+                        }
+                        let position = i32_array(&mut ctx, &pos, &[pos.len() as i32]);
+                        let arrays = [query, keys, values, table, new_key, new_value, position];
+                        let out = super::vector(
+                            &mut ctx,
+                            &arrays,
+                            heads,
+                            kv_heads,
+                            head,
+                            block,
+                            max_blocks,
+                            0,
+                            nq,
+                            past + nq,
+                            causal,
+                            -1,
+                            scale,
+                        )
+                        .unwrap();
+
+                        // Reference: gather logical K/V on CPU-equivalent MLX ops with exact patch rule.
+                        let q_f32 = ctx.astype(query, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+                        let k_f32 = ctx.astype(keys, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+                        let v_f32 = ctx.astype(values, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+                        let nk_f32 = ctx.astype(new_key, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+                        let nv_f32 = ctx.astype(new_value, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+                        let out_f32 = ctx.astype(out, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+                        let out_c = ctx.contiguous(out_f32).unwrap();
+                        let q_c = ctx.contiguous(q_f32).unwrap();
+                        let k_c = ctx.contiguous(k_f32).unwrap();
+                        let v_c = ctx.contiguous(v_f32).unwrap();
+                        let nk_c = ctx.contiguous(nk_f32).unwrap();
+                        let nv_c = ctx.contiguous(nv_f32).unwrap();
+                        let mut all = VectorArray::new();
+                        for a in [out_c, q_c, k_c, v_c, nk_c, nv_c] {
+                            all.append(a);
+                        }
+                        crate::mlx::eval(&all).unwrap();
+
+                        let read = |a: mlx::mlx_array, len: usize| -> &[f32] {
+                            unsafe {
+                                std::slice::from_raw_parts(mlx::mlx_array_data_float32(a), len)
+                            }
+                        };
+                        let got = read(out_c, (heads * nq * head) as usize);
+                        let q_h = read(q_c, (heads * nq * head) as usize);
+                        let k_h = read(k_c, (num_pages * block * kv_heads * head) as usize);
+                        let v_h = read(v_c, (num_pages * block * kv_heads * head) as usize);
+                        let nk_h = read(nk_c, (kv_heads * nq * head) as usize);
+                        let nv_h = read(nv_c, (kv_heads * nq * head) as usize);
+
+                        let gqa = (heads / kv_heads) as usize;
+                        let total = (past + nq) as usize;
+                        let mut max_err = 0.0f32;
+                        for h in 0..heads as usize {
+                            let kh = h / gqa;
+                            for r in 0..nq as usize {
+                                let lim = if causal { past as usize + r + 1 } else { total };
+                                let mut scores = vec![0.0f64; lim];
+                                let mut max_s = f64::NEG_INFINITY;
+                                for (t, slot_score) in scores.iter_mut().enumerate() {
+                                    let mut src_row = t as i32 - past;
+                                    let mut phys_slot = -1i32;
+                                    if t < past as usize {
+                                        let p = table_host[t / block as usize];
+                                        phys_slot = p * block + (t as i32 % block);
+                                        if patched {
+                                            for j in 0..nq as usize {
+                                                if pos[5 + j] == phys_slot {
+                                                    src_row = j as i32;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let mut dot = 0.0f64;
+                                    for d_i in 0..head as usize {
+                                        let qv =
+                                            q_h[(h * nq as usize + r) * head as usize + d_i] as f64;
+                                        let kv = if src_row >= 0 {
+                                            nk_h[(kh * nq as usize + src_row as usize)
+                                                * head as usize
+                                                + d_i]
+                                                as f64
+                                        } else {
+                                            k_h[(phys_slot as usize * kv_heads as usize + kh)
+                                                * head as usize
+                                                + d_i]
+                                                as f64
+                                        };
+                                        dot += qv * kv;
+                                    }
+                                    let s = dot * scale as f64;
+                                    *slot_score = s;
+                                    if s > max_s {
+                                        max_s = s;
+                                    }
+                                }
+                                let mut denom = 0.0f64;
+                                for s in &mut scores {
+                                    *s = (*s - max_s).exp();
+                                    denom += *s;
+                                }
+                                for d_i in 0..head as usize {
+                                    let mut acc = 0.0f64;
+                                    for (t, &w) in scores.iter().enumerate() {
+                                        let mut src_row = t as i32 - past;
+                                        let mut phys_slot = -1i32;
+                                        if t < past as usize {
+                                            let p = table_host[t / block as usize];
+                                            phys_slot = p * block + (t as i32 % block);
+                                            if patched {
+                                                for j in 0..nq as usize {
+                                                    if pos[5 + j] == phys_slot {
+                                                        src_row = j as i32;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let vv = if src_row >= 0 {
+                                            nv_h[(kh * nq as usize + src_row as usize)
+                                                * head as usize
+                                                + d_i]
+                                                as f64
+                                        } else {
+                                            v_h[(phys_slot as usize * kv_heads as usize + kh)
+                                                * head as usize
+                                                + d_i]
+                                                as f64
+                                        };
+                                        acc += (w / denom) * vv;
+                                    }
+                                    let g = got[(h * nq as usize + r) * head as usize + d_i];
+                                    max_err = max_err.max((g - acc as f32).abs());
+                                }
+                            }
+                        }
+                        assert!(
+                            max_err < 3e-3,
+                            "FUSED_GQA4_D128 mismatch kv_heads={kv_heads} nq={nq} causal={causal} patched={patched}: max_err={max_err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_sparse_attn_gqa8_strided_lazy_views_match_contiguous() {
+        let Some(stream) = GpuStream::new() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        if !super::gpu_stream(&ctx).unwrap()
+            || !crate::ops::packed_matmul::supports_nax_matmul(&ctx)
+        {
+            return;
+        }
+        let nq = 3i32;
+        let past = 16i32;
+        let block = 256i32;
+        let capacity = 8i32;
+        let scale = (256.0f32).sqrt().recip();
+
+        let make_f16 = |ctx: &mut TranslationContext, shape: &[i32], seed: u32| -> mlx::mlx_array {
+            let n: usize = shape.iter().map(|&x| x as usize).product();
+            let mut s = seed;
+            let vals: Vec<f32> = (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (((s >> 16) & 0xFFFF) as f32 / 32768.0 - 1.0) * 0.4
+                })
+                .collect();
+            let f32_arr = f32_array(ctx, &vals, shape);
+            ctx.astype(f32_arr, mlx::mlx_dtype__MLX_FLOAT16).unwrap()
+        };
+
+        let kc = make_f16(&mut ctx, &[1, block, 2, 256], 5);
+        let vc = make_f16(&mut ctx, &[1, block, 2, 256], 7);
+        let table = i32_array(&mut ctx, &[0], &[1, 1]);
+        let ids = i32_array(
+            &mut ctx,
+            &[
+                0, 3, 7, 15, 16, -1, -1, -1, 1, 4, 16, 17, -1, -1, -1, -1, 2, 5, 16, 17, 18, -1,
+                -1, -1,
+            ],
+            &[nq, capacity],
+        );
+        let counts = i32_array(&mut ctx, &[5, 4, 5], &[nq]);
+
+        // Build lazy non-contiguous strided views (step-2 along nq + misaligned odd FP16 offset).
+        let q_big = make_f16(&mut ctx, &[1, 16, nq * 2, 257], 13);
+        let nk_big = make_f16(&mut ctx, &[1, 2, nq * 2, 257], 17);
+        let nv_big = make_f16(&mut ctx, &[1, 2, nq * 2, 257], 19);
+
+        let slice_misaligned_strided =
+            |ctx: &mut TranslationContext, a: mlx::mlx_array, h: i32| -> mlx::mlx_array {
+                // Slice last dim [1..257] (odd byte offset = 2, not 8-byte aligned) and stride 2 on nq.
+                let start = [0i32, 0, 0, 1];
+                let stop = [1i32, h, nq * 2, 257];
+                let stride = [1i32, 1, 2, 1];
+                ctx.emit(|res, s| unsafe {
+                    mlx::mlx_slice(
+                        res,
+                        a,
+                        start.as_ptr(),
+                        4,
+                        stop.as_ptr(),
+                        4,
+                        stride.as_ptr(),
+                        4,
+                        s,
+                    )
+                })
+                .unwrap()
+            };
+
+        let q_strided = slice_misaligned_strided(&mut ctx, q_big, 16);
+        let nk_strided = slice_misaligned_strided(&mut ctx, nk_big, 2);
+        let nv_strided = slice_misaligned_strided(&mut ctx, nv_big, 2);
+
+        let q_contig = ctx.contiguous(q_strided).unwrap();
+        let nk_contig = ctx.contiguous(nk_strided).unwrap();
+        let nv_contig = ctx.contiguous(nv_strided).unwrap();
+
+        let out_strided = super::qwen4_sparse_attn_gqa8(
+            &mut ctx,
+            q_strided,
+            kc,
+            vc,
+            table,
+            nk_strided,
+            nv_strided,
+            ids,
+            counts,
+            past,
+            nq as u32,
+            block as u32,
+            capacity as u32,
+            scale,
+        )
+        .unwrap();
+        let out_contig = super::qwen4_sparse_attn_gqa8(
+            &mut ctx,
+            q_contig,
+            kc,
+            vc,
+            table,
+            nk_contig,
+            nv_contig,
+            ids,
+            counts,
+            past,
+            nq as u32,
+            block as u32,
+            capacity as u32,
+            scale,
+        )
+        .unwrap();
+
+        let mut both = VectorArray::new();
+        both.append(out_strided);
+        both.append(out_contig);
+        crate::mlx::eval(&both).unwrap();
+        let a = unsafe {
+            std::slice::from_raw_parts(
+                mlx::mlx_array_data_float16(out_strided).cast::<u16>(),
+                (nq * 16 * 256) as usize,
+            )
+        };
+        let b = unsafe {
+            std::slice::from_raw_parts(
+                mlx::mlx_array_data_float16(out_contig).cast::<u16>(),
+                (nq * 16 * 256) as usize,
+            )
+        };
+        assert_eq!(
+            a, b,
+            "qwen4_sparse_attn_gqa8 lazy misaligned/strided views must match contiguous inputs bit-for-bit"
+        );
     }
 }

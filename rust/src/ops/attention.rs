@@ -4824,6 +4824,108 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
     let mut outs: Vec<mlx::mlx_array> = Vec::new();
     for (b, nq, pastb, qh, kh_new, vh_new) in prepared {
         let total = pastb + nq;
+        if sparse
+            && batch == 1
+            && causal
+            && window <= 0
+            && ((1..=16).contains(&nq)
+                || (nq > 16 && (total > 4096 || env_flag_set("ORT_MLX_QWEN4_SPARSE_PREFILL"))))
+            && (num_heads, kv_heads, head, v_head, block_size) == (16, 2, 256, 256, 256)
+            && cache_patches
+            && kquant.is_none()
+            && vquant.is_none()
+            && slot_mapping.is_none()
+            && head_sink.is_none()
+            && softcap == 0.0
+            && distinct_pages(b, total)
+            && [
+                qh,
+                kh_new,
+                vh_new,
+                original_kcache,
+                original_vcache.unwrap(),
+            ]
+            .iter()
+            .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)
+            && !no_paged_direct
+            && env_flag_set("ORT_MLX_QWEN4_SPARSE_DIRECT")
+            && super::paged_attention::gpu_stream(ctx)?
+        {
+            let ids = ctx.resolve(&n.inputs[9])?;
+            let counts = ctx.resolve(&n.inputs[10])?;
+            let shape = ctx.shape_of(ids);
+            let int32 = mlx::mlx_dtype__MLX_INT32;
+            if shape.len() == 2
+                && shape[0] == nq
+                && shape[1] > 0
+                && ctx.shape_of(counts) == [nq]
+                && ctx.dtype_of(ids) == int32
+                && ctx.dtype_of(counts) == int32
+            {
+                let use_gqa8 = std::env::var("ORT_MLX_QWEN4_SPARSE_GQA8")
+                    .map(|v| v != "0")
+                    .unwrap_or(true)
+                    && super::packed_matmul::supports_nax_matmul(ctx);
+                if use_gqa8 {
+                    let o = super::paged_attention::qwen4_sparse_attn_gqa8(
+                        ctx,
+                        qh,
+                        original_kcache,
+                        original_vcache.unwrap(),
+                        block_table,
+                        kh_new,
+                        vh_new,
+                        ids,
+                        counts,
+                        pastb,
+                        nq as u32,
+                        block_size as u32,
+                        shape[1] as u32,
+                        scale,
+                    )?;
+                    outs.push(ctx.astype(o, out_dt)?);
+                    ctx.mark_fast("paged_sparse_gqa8_direct_kv");
+                    continue;
+                }
+                if (1..=8).contains(&nq) && total <= 8192 && shape[1] == 2051 {
+                    let position = i32_host_array(ctx, &[pastb, nq]);
+                    let fused = env_flag_set("ORT_MLX_QWEN4_SPARSE_FUSED");
+                    let o = super::paged_attention::sparse_qwen4(
+                        ctx,
+                        &[
+                            qh,
+                            original_kcache,
+                            original_vcache.unwrap(),
+                            block_table,
+                            kh_new,
+                            vh_new,
+                            position,
+                            ids,
+                            counts,
+                        ],
+                        nq,
+                        block_size,
+                        shape[1],
+                        scale,
+                        fused,
+                    )?;
+                    let o = ctx.transpose(o, &[0, 2, 1, 3])?;
+                    let o = ctx.reshape(o, &[nq, out_hidden])?;
+                    outs.push(ctx.astype(o, out_dt)?);
+                    if crate::trace::tracer().active() {
+                        log::debug!(
+                            "Qwen4 sparse decode uses direct paged KV: {nq} rows, {total} keys, fused={fused}"
+                        );
+                    }
+                    ctx.mark_fast(if fused {
+                        "paged_sparse_decode_fused_kv"
+                    } else {
+                        "paged_sparse_decode_direct_kv"
+                    });
+                    continue;
+                }
+            }
+        }
         if direct_int8 && cache_patches {
             let (ks, vs) = int8_scales.unwrap();
             let position = i32_host_array(ctx, &[pastb, b as i32]);
