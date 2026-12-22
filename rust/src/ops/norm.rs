@@ -1660,7 +1660,11 @@ fn engram_gate_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
             let max_abs =
                 ctx.emit(|out, s| unsafe { mlx::mlx_max_axis(out, x_abs, -1, true, s) })?;
             let finite_max = ctx.unary(mlx::mlx_isfinite, max_abs)?;
-            let thresh = ctx.scalar_f32(1e18);
+            // `mlx_fast_rms_norm` accumulates sum(x^2) in FP32 before dividing by `hidden`,
+            // so `hidden * max_abs^2 + eps` can overflow even when `max_abs <= 1e18` on wide rows.
+            let safe_cutoff =
+                ((0.25 * f32::MAX - eps.max(0.0)).max(0.0) / ((*hidden).max(1) as f32)).sqrt();
+            let thresh = ctx.scalar_f32(safe_cutoff);
             let large_max = ctx.binary(mlx::mlx_greater, max_abs, thresh)?;
             let need_rescale = ctx.binary(mlx::mlx_logical_and, finite_max, large_max)?;
             let one = ctx.scalar_f32(1.0);

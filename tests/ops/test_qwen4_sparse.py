@@ -993,5 +993,173 @@ def test_sparse_indexer_rejects_rope_oob_and_aliases_state_in_place():
     np.testing.assert_array_equal(aliased_out[4], ref_out[4])
 
 
+def test_engram_gate_wide_fp32_1e18_no_overflow():
+    """512 FP32 entries of 1e18 overflow sum(x^2) = 5.12e38 > f32::MAX if not rescaled."""
+    branches, hidden, eps = 2, 512, 1e-6
+    shape = (1, 2, branches, hidden)
+    feeds = dict(
+        key=np.full(shape, 1e18, dtype=np.float32),
+        query=np.full(shape, 1e18, dtype=np.float32),
+        value=np.full((1, 2, hidden), 0.5, dtype=np.float32),
+        key_scale=np.ones((branches, hidden), dtype=np.float32),
+        query_scale=np.ones((branches, hidden), dtype=np.float32),
+        conv_scale=np.ones((branches, hidden), dtype=np.float32),
+    )
+    inputs = [_input(name, feeds[name]) for name in feeds]
+    outputs = [_input("gated", feeds["key"]), _input("normed", feeds["key"])]
+    session = _session("EngramGate", inputs, outputs, {"epsilon": eps})
+    gated, normed = session.run(None, feeds)
+    assert np.all(np.isfinite(gated)), f"Non-finite gated output on wide 1e18 FP32 row: {gated[0, 0, 0, :4]}"
+    assert np.all(np.isfinite(normed)), f"Non-finite normed output on wide 1e18 FP32 row: {normed[0, 0, 0, :4]}"
+    dot = hidden / math.sqrt(hidden)
+    expected_gate = 1.0 / (1.0 + math.exp(-math.sqrt(dot)))
+    np.testing.assert_allclose(gated, np.full(shape, expected_gate * 0.5, dtype=np.float32), rtol=1e-4)
+    np.testing.assert_allclose(normed, np.ones(shape, dtype=np.float32), rtol=1e-4)
+
+
+def test_sparse_indexer_rejects_mismatched_state_capacity():
+    """state_capacity attribute disagreeing with state tensor shape[1] must fail."""
+    rng = np.random.default_rng(413)
+    heads, head, ratio, budget, actual_cap = 2, 16, 4, 8, 8
+    feeds = dict(
+        query=rng.normal(size=(2, heads * head)).astype(np.float16),
+        key=rng.normal(size=(2, head)).astype(np.float16),
+        q_norm=np.ones(head, dtype=np.float16),
+        k_norm=np.ones(head, dtype=np.float16),
+        cos=np.ones((16, head // 2), dtype=np.float16),
+        sin=np.zeros((16, head // 2), dtype=np.float16),
+        cum=np.array([0, 2], dtype=np.int32),
+        past=np.array([0], dtype=np.int32),
+        state=np.zeros((1, actual_cap, head), dtype=np.float16),
+        pending=np.zeros((1, 2 * ratio - 1, head), dtype=np.float16),
+        lengths=np.array([[0, 0]], dtype=np.int32),
+    )
+    inputs = [
+        (
+            m.tensor("state", ir.DataType.FLOAT16, [1, "C", head])
+            if name == "state"
+            else (_input(name, feeds[name]) if name else ir.Value(name=""))
+        )
+        for name in (
+            "query",
+            "key",
+            "q_norm",
+            "k_norm",
+            "cos",
+            "sin",
+            "cum",
+            "past",
+            "",
+            "",
+            "",
+            "",
+            "state",
+            "pending",
+            "",
+            "lengths",
+        )
+    ]
+    outputs = [
+        m.tensor("indices", ir.DataType.INT32, [2, budget + ratio - 1]),
+        m.tensor("counts", ir.DataType.INT32, [2]),
+        m.tensor("out_state", ir.DataType.FLOAT16, [1, "C", head]),
+        _input("out_pending", feeds["pending"]),
+        ir.Value(name=""),
+        _input("out_lengths", feeds["lengths"]),
+    ]
+    attrs = dict(
+        policy_mode="qsa",
+        compress_ratio=ratio,
+        state_capacity=actual_cap + 4,
+        token_budget=budget,
+        epsilon=1e-6,
+    )
+    session = _session("PackedSparseAttentionIndexer", inputs, outputs, attrs)
+    with pytest.raises(Exception, match="state_capacity attribute"):
+        session.run(None, feeds)
+
+
+def test_sparse_paged_attention_nq1_softcap_and_sink_nonfinite():
+    """nq == 1 with softcap or head_sink must stay on the masked-nonfinite-safe path."""
+    head, heads, kv_heads, block = 32, 4, 2, 16
+    q = np.full((1, heads * head), 1.0, dtype=np.float16)
+    k = np.zeros((1, kv_heads * head), dtype=np.float16)
+    v = np.zeros((1, kv_heads * head), dtype=np.float16)
+    kc = np.zeros((2, block, kv_heads, head), dtype=np.float16)
+    vc = np.zeros_like(kc)
+    # Slot 0: allowed, finite k/v; Slot 1: -200 k, +Inf v;
+    # Slot 2: masked out (-1), NaN k/v -> must not contaminate finite query!
+    kc[0, 0] = np.float16(0.25)
+    vc[0, 0] = np.float16(2.0)
+    kc[0, 1] = np.float16(-200.0)
+    vc[0, 1] = np.float16(np.inf)
+    kc[0, 2] = np.float16(np.nan)
+    vc[0, 2] = np.float16(np.nan)
+    table = np.array([[0, 1]], dtype=np.int32)
+    feeds = dict(
+        q=q,
+        k=k,
+        v=v,
+        kc=kc.copy(),
+        vc=vc.copy(),
+        cum=np.array([0, 1], np.int32),
+        past=np.array([4], np.int32),
+        table=table,
+        ids=np.array([[0, -1, -1, -1]], dtype=np.int32),
+        counts=np.array([1], dtype=np.int32),
+        cos=np.ones((16, head // 2), dtype=np.float16),
+        sin=np.zeros((16, head // 2), dtype=np.float16),
+        sink=np.zeros((heads,), dtype=np.float16),
+        metadata=np.array([1, 0, 4, 0, 4], dtype=np.int32),
+    )
+    inputs = [
+        _input(name, feeds[name]) if name else ir.Value(name="")
+        for name in (
+            "q",
+            "k",
+            "v",
+            "kc",
+            "vc",
+            "cum",
+            "past",
+            "table",
+            "",
+            "ids",
+            "counts",
+            "",
+            "",
+            "",
+            "cos",
+            "sin",
+            "sink",
+            "",
+            "",
+            "",
+            "",
+            "metadata",
+        )
+    ]
+    outputs = [_input("out", q), _input("present_k", kc), _input("present_v", vc)]
+    attrs = dict(
+        num_heads=heads,
+        kv_num_heads=kv_heads,
+        attention_mode="selected_only",
+        selected_kv_source="main",
+        is_causal=1,
+        do_rotary=1,
+        softcap=10.0,
+    )
+    session = _session("SparsePagedAttention", inputs, outputs, attrs)
+    out = session.run(None, feeds)[0]
+    assert np.all(np.isfinite(out))
+    s0 = 10.0 * math.tanh((head * 0.25 / math.sqrt(head)) / 10.0)
+    # Softmax over [s0, sink=0.0]: weight on slot 0 is exp(s0) / (exp(s0) + 1)
+    expected = (math.exp(s0) / (math.exp(s0) + 1.0)) * 2.0
+    np.testing.assert_allclose(
+        out[0], np.full(heads * head, expected, dtype=np.float32), rtol=3e-3, atol=3e-3
+    )
+
+
+
 
 

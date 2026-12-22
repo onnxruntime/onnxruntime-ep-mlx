@@ -7,6 +7,7 @@ import ml_dtypes
 import numpy as np
 import onnx
 import onnx_ir as ir
+import onnxruntime as ort
 import pytest
 from test_ssm_contracts import strict_session
 from test_ssm_quant import build
@@ -891,8 +892,9 @@ def test_packed_delta(dtype, rule, geometry, fused, norm, with_gates, capacity, 
         (17, 0, np.float16, np.float16, False),
         # FP32 decay/beta control with FP16 qkv.
         (16, 0, np.float32, np.float32, False),
-        # Fallback path: feeding state output to Identity disables direct state output while
-        # v % 16 != 0 disables TG so the non-direct FP32-cast fallback executes.
+        # Fallback path: feeding state output to Identity with graph optimizations disabled
+        # preserves the Identity consumer, disabling direct state output while v % 16 != 0
+        # disables TG so the non-direct FP32-cast fallback executes.
         (18, 0, np.float16, np.float16, True),
     ],
 )
@@ -959,7 +961,23 @@ def test_gated_delta_fp16_decay_beta_routes(
         serialized = ir.to_proto(ir.Model(graph, ir_version=10)).SerializeToString()
     else:
         serialized = build("GatedDeltaNet", inputs, outputs, attrs=attrs, domain="com.microsoft")
-    session = strict_session(serialized)
+    options = ort.SessionOptions()
+    options.log_severity_level = 3
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    if force_fallback:
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    try:
+        session = ort.InferenceSession(serialized, options, providers=["MLXExecutionProvider"])
+        session.disable_fallback()
+    except ort.capi.onnxruntime_pybind11_state.InvalidGraph as exc:
+        if (decay_dtype == np.float16 or beta_dtype == np.float16) and (
+            "does not match expected type (tensor(float))" in str(exc)
+        ):
+            pytest.skip(
+                "Installed ONNX Runtime GatedDeltaNet schema requires FP32 decay/beta; "
+                "FP16 gate paths are covered by Rust unit tests in paged_ssm::gdn_direct_tests."
+            )
+        raise
     actual = session.run(None, runtime_feeds(feeds))
     expected = delta_reference(
         feeds, hq, h, k, v, "gated_delta", True, True, 0.0, capacity

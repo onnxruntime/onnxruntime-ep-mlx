@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 
+import ml_dtypes
 import numpy as np
 import onnx_ir as ir
 import onnxruntime as ort
@@ -623,6 +624,143 @@ def test_qmoe_dequant_fallback_prefill_bank_gather_mm() -> None:
     _assert_mlx_claims(model, feeds)
     out = m.run_mlx(model, feeds)[0]
     np.testing.assert_allclose(out, expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, ml_dtypes.bfloat16, np.float32])
+@pytest.mark.parametrize("eager", [True, False])
+def test_qmoe_nonfinite_activation_centered_inf(monkeypatch, dtype, eager) -> None:
+    """+Inf activation with centered +1 weights and unit scales must produce +Inf, not NaN."""
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "1" if eager else "0")
+    E, H, I, K, T, block = 2, 32, 32, 1, 2, 32
+    # All int4 codes = 9 -> centered weight = (9 - 8) * 1.0 = +1.0 for every coordinate.
+    fc1_w = np.full((E, I, H // 2), 0x99, dtype=np.uint8)
+    fc2_w = np.full((E, H, I // 2), 0x99, dtype=np.uint8)
+    fc1_s = np.ones((E, I, H // block), dtype=dtype)
+    fc2_s = np.ones((E, H, I // block), dtype=dtype)
+    dt = {np.float16: DT.FLOAT16, ml_dtypes.bfloat16: DT.BFLOAT16, np.float32: DT.FLOAT}[dtype]
+    inits = [
+        ir.Value(name="fc1w", type=ir.TensorType(DT.UINT8), shape=ir.Shape(fc1_w.shape), const_value=ir.tensor(fc1_w)),
+        ir.Value(name="fc1s", type=ir.TensorType(dt), shape=ir.Shape(fc1_s.shape), const_value=ir.tensor(fc1_s)),
+        ir.Value(name="fc2w", type=ir.TensorType(DT.UINT8), shape=ir.Shape(fc2_w.shape), const_value=ir.tensor(fc2_w)),
+        ir.Value(name="fc2s", type=ir.TensorType(dt), shape=ir.Shape(fc2_s.shape), const_value=ir.tensor(fc2_s)),
+    ]
+    attrs = {
+        "k": K,
+        "activation_type": "relu",
+        "expert_weight_bits": 4,
+        "normalize_routing_weights": 1,
+        "swiglu_fusion": 0,
+        "block_size": block,
+    }
+    if dtype is ml_dtypes.bfloat16:
+        x_in = m.tensor("input", DT.FLOAT, [T, H])
+        r_in = m.tensor("router", DT.FLOAT, [T, E])
+        x_bf = m.tensor("input_bf", DT.BFLOAT16, [T, H])
+        r_bf = m.tensor("router_bf", DT.BFLOAT16, [T, E])
+        y_bf = m.tensor("output_bf", DT.BFLOAT16, [T, H])
+        y_out = m.tensor("output", DT.FLOAT, [T, H])
+        nodes = [
+            ir.node("Cast", [x_in], attributes={"to": int(DT.BFLOAT16)}, outputs=[x_bf]),
+            ir.node("Cast", [r_in], attributes={"to": int(DT.BFLOAT16)}, outputs=[r_bf]),
+            ir.node(
+                "QMoE",
+                [x_bf, r_bf, inits[0], inits[1], _absent(), inits[2], inits[3]],
+                attributes=attrs,
+                domain="com.microsoft",
+                outputs=[y_bf],
+            ),
+            ir.node("Cast", [y_bf], attributes={"to": int(DT.FLOAT)}, outputs=[y_out]),
+        ]
+        outputs = [y_out]
+        feed_dtype = np.float32
+    else:
+        x_in = m.tensor("input", dt, [T, H])
+        r_in = m.tensor("router", dt, [T, E])
+        outputs = [m.tensor("output", dt, [T, H])]
+        nodes = [
+            ir.node(
+                "QMoE",
+                [x_in, r_in, inits[0], inits[1], _absent(), inits[2], inits[3]],
+                attributes=attrs,
+                domain="com.microsoft",
+                outputs=outputs,
+            )
+        ]
+        feed_dtype = dtype
+    graph = ir.Graph(
+        inputs=[x_in, r_in],
+        outputs=outputs,
+        nodes=nodes,
+        initializers=inits,
+        opset_imports={"": 17, "com.microsoft": 1},
+    )
+    model = ir.to_proto(ir.Model(graph, ir_version=10)).SerializeToString()
+    x = np.ones((T, H), dtype=np.float32)
+    x[0, :] = np.inf
+    router = np.array([[2.0, 0.0], [0.0, 2.0]], dtype=np.float32)
+    feeds = {
+        "input": x.astype(feed_dtype),
+        "router": router.astype(feed_dtype),
+    }
+    out = m.run_mlx(model, feeds)[0].astype(np.float32)
+    assert np.all(np.isposinf(out[0])), f"Expected +Inf on nonfinite row, got {out[0, :4]}"
+    assert np.all(np.isfinite(out[1])), f"Expected finite on normal row, got {out[1, :4]}"
+    # Row 1: x=1.0, FC1=+32, relu=+32, FC2=+1024, normalized K=1 routing weight = 1.0
+    np.testing.assert_allclose(out[1], np.full(H, 1024.0, dtype=np.float32), rtol=2e-2)
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_qmoe_fp32_cancellation_mixed_magnitude_below_cutoff(monkeypatch, eager) -> None:
+    """x=[2^19, 2^-34, 0, ...] with int4 [8, 9, 8, ...] and scale 2^34 must return 1.0, not 0.0."""
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "1" if eager else "0")
+    E, H, I, K, T, block = 2, 32, 32, 1, 1, 32
+    # FC1: code 0 = 8 (centered 0), code 1 = 9 (centered +1), rest = 8 (centered 0) -> byte 0 = 0x98, rest 0x88.
+    fc1_w = np.full((E, I, H // 2), 0x88, dtype=np.uint8)
+    fc1_w[:, :, 0] = 0x98
+    fc1_s = np.full((E, I, H // block), np.float32(2.0**34), dtype=np.float32)
+    # FC2: identity-like projection (weight[h, 0] = +1 with unit scale, rest 0) -> output == fc1_act[0].
+    fc2_w = np.full((E, H, I // 2), 0x88, dtype=np.uint8)
+    fc2_w[:, :, 0] = 0x89  # low nibble = 9 (+1), high nibble = 8 (0)
+    fc2_s = np.ones((E, H, I // block), dtype=np.float32)
+    inits = [
+        ir.Value(name="fc1w", type=ir.TensorType(DT.UINT8), shape=ir.Shape(fc1_w.shape), const_value=ir.tensor(fc1_w)),
+        ir.Value(name="fc1s", type=ir.TensorType(DT.FLOAT), shape=ir.Shape(fc1_s.shape), const_value=ir.tensor(fc1_s)),
+        ir.Value(name="fc2w", type=ir.TensorType(DT.UINT8), shape=ir.Shape(fc2_w.shape), const_value=ir.tensor(fc2_w)),
+        ir.Value(name="fc2s", type=ir.TensorType(DT.FLOAT), shape=ir.Shape(fc2_s.shape), const_value=ir.tensor(fc2_s)),
+    ]
+    x_in = m.tensor("input", DT.FLOAT, [T, H])
+    r_in = m.tensor("router", DT.FLOAT, [T, E])
+    outputs = [m.tensor("output", DT.FLOAT, [T, H])]
+    attrs = {
+        "k": K,
+        "activation_type": "relu",
+        "expert_weight_bits": 4,
+        "normalize_routing_weights": 1,
+        "swiglu_fusion": 0,
+        "block_size": block,
+    }
+    node = ir.node(
+        "QMoE",
+        [x_in, r_in, inits[0], inits[1], _absent(), inits[2], inits[3]],
+        attributes=attrs,
+        domain="com.microsoft",
+        outputs=outputs,
+    )
+    graph = ir.Graph(
+        inputs=[x_in, r_in],
+        outputs=outputs,
+        nodes=[node],
+        initializers=inits,
+        opset_imports={"": 17, "com.microsoft": 1},
+    )
+    model = ir.to_proto(ir.Model(graph, ir_version=10)).SerializeToString()
+    x = np.zeros((T, H), dtype=np.float32)
+    x[0, 0] = np.float32(2.0**19)
+    x[0, 1] = np.float32(2.0**-34)
+    router = np.array([[1.0, 0.0]], dtype=np.float32)
+    out = m.run_mlx(model, {"input": x, "router": router})[0]
+    np.testing.assert_allclose(out, np.ones((T, H), dtype=np.float32), rtol=1e-5, atol=1e-5)
+
 
 
 

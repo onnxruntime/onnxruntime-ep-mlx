@@ -4260,6 +4260,66 @@ impl<'a> TranslationContext<'a> {
                     }
                     scatter_flushed = self.gpu_scatter_roots.len();
                     chunk_start = idx + 1;
+                    // Prune dead intermediates from `env`, `astype_cache`, and `arena` BEFORE
+                    // submitting `mlx_async_eval` so MLX can immediately recycle GPU memory as
+                    // each chunk completes instead of pinning every intermediate until the end
+                    // of the partition.
+                    fn collect_live_node_deps<'b>(
+                        nodes: &'b [NodeDesc],
+                        live: &mut HashSet<&'b str>,
+                    ) {
+                        for rem in nodes {
+                            rem.visit_runtime_dependencies(&mut |dep| {
+                                if !dep.name.is_empty() {
+                                    live.insert(dep.name.as_str());
+                                }
+                            });
+                            for sg in &rem.subgraphs {
+                                for out_name in &sg.output_names {
+                                    if !out_name.is_empty() {
+                                        live.insert(out_name.as_str());
+                                    }
+                                }
+                                collect_live_node_deps(&sg.nodes, live);
+                            }
+                        }
+                    }
+                    let mut live_names: HashSet<&str> = HashSet::new();
+                    collect_live_node_deps(&nodes[idx + 1..], &mut live_names);
+                    for prev in &nodes[..=idx] {
+                        for o in &prev.outputs {
+                            if o.external && !self.patched_alias_outputs.contains(&o.name) {
+                                live_names.insert(o.name.as_str());
+                            }
+                        }
+                    }
+                    self.env
+                        .retain(|name, _| live_names.contains(name.as_str()));
+                    self.astype_cache.clear();
+                    let mut live_ptrs: HashSet<usize> = HashSet::with_capacity(
+                        self.env.len()
+                            + self.temporary_arrays.len()
+                            + self.input_writebacks.len()
+                            + self.gpu_scatter_roots.len()
+                            + self.compiled_workspace_guards.len(),
+                    );
+                    for &arr in self.env.values() {
+                        live_ptrs.insert(arr.ctx as usize);
+                    }
+                    for &arr in self.temporary_arrays.values() {
+                        live_ptrs.insert(arr.ctx as usize);
+                    }
+                    for wb in &self.input_writebacks {
+                        live_ptrs.insert(wb.array.ctx as usize);
+                    }
+                    for &root in &self.gpu_scatter_roots {
+                        live_ptrs.insert(root.ctx as usize);
+                    }
+                    for &guard in &self.compiled_workspace_guards {
+                        live_ptrs.insert(guard.ctx as usize);
+                    }
+                    self.arena
+                        .retain(|arr| live_ptrs.contains(&(arr.as_raw().ctx as usize)));
                     if chunk_outs.size() > 0 {
                         if !self.direct_written_outputs.is_empty() || has_new_scatters {
                             self.outputs_mutated = true;

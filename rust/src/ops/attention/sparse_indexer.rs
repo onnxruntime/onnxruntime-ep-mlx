@@ -224,6 +224,13 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         return Err("PackedSparseAttentionIndexer: invalid QSA input geometry".into());
     }
     let state_capacity = state_shape[1];
+    if let Some(&attr_capacity) = n.ints.get("state_capacity")
+        && attr_capacity != i64::from(state_capacity)
+    {
+        return Err(format!(
+            "PackedSparseAttentionIndexer: state_capacity attribute ({attr_capacity}) does not match state tensor capacity ({state_capacity})"
+        ));
+    }
     let heads = q_shape[1] / head;
     let scale = n
         .floats
