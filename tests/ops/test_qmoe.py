@@ -856,16 +856,12 @@ def test_nax_std_int4_matmul_unaligned_n(N: int, M: int) -> None:
 def _qwen4_qmoe_model_and_weights():
     E, H, I, block = 256, 2048, 512, 32
     rng = np.random.default_rng(4242)
-    # Construct compactly via tiling small random slices so allocation stays fast while every
-    # expert has distinct non-trivial weights/scales.
-    e_pat1 = rng.integers(0, 256, size=(E, 8, 8), dtype=np.uint8)
-    fc1_w = np.ascontiguousarray(np.broadcast_to(
-        np.tile(e_pat1, (1, (2 * I) // 8, (H // 2) // 8)), (E, 2 * I, H // 2)
-    ))
-    e_pat2 = rng.integers(0, 256, size=(E, 8, 8), dtype=np.uint8)
-    fc2_w = np.ascontiguousarray(np.broadcast_to(
-        np.tile(e_pat2, (1, H // 8, (I // 2) // 8)), (E, H, I // 2)
-    ))
+    # Generate distinct random INT4 codes across the entire K dimension (tiling only across output
+    # rows) so every K-group/K-step has independent weights rather than repeating every 16 values.
+    e_pat1 = rng.integers(0, 256, size=(E, 4, H // 2), dtype=np.uint8)
+    fc1_w = np.ascontiguousarray(np.tile(e_pat1, (1, (2 * I) // 4, 1)))
+    e_pat2 = rng.integers(0, 256, size=(E, 4, I // 2), dtype=np.uint8)
+    fc2_w = np.ascontiguousarray(np.tile(e_pat2, (1, H // 4, 1)))
     fc1_s = (rng.random((E, 2 * I, H // block)).astype(np.float16) * np.float16(0.01) + np.float16(0.002))
     fc2_s = (rng.random((E, H, I // block)).astype(np.float16) * np.float16(0.01) + np.float16(0.002))
     return fc1_w, fc1_s, fc2_w, fc2_s
@@ -915,11 +911,23 @@ def _save_qwen4_qmoe_init_model(
     return path
 
 
-def _run_mlx_file(model_path: str, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
+def _make_mlx_file_session(
+    model_path: str, *, enable_compile: bool | None = None
+) -> ort.InferenceSession:
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    sess = ort.InferenceSession(model_path, sess_options=opts, providers=["MLXExecutionProvider"])
-    return sess.run(None, feeds)
+    if enable_compile is not None:
+        opts.add_session_config_entry("ep.mlx.enable_compile", "1" if enable_compile else "0")
+    return ort.InferenceSession(
+        model_path,
+        sess_options=opts,
+        providers=["MLXExecutionProvider"],
+        enable_fallback=False,
+    )
+
+
+def _run_mlx_file(model_path: str, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
+    return _make_mlx_file_session(model_path).run(None, feeds)
 
 
 def test_qwen4_nax_qmoe_parity_ties_nan_and_boundaries(
@@ -936,10 +944,11 @@ def test_qwen4_nax_qmoe_parity_ties_nan_and_boundaries(
     rng = np.random.default_rng(777)
 
     # Check tile boundaries T=1 (len=1), T=3 (ties + NaN + FP16 overflow),
-    # T=9 (all tokens share top-8 -> len=9 hits bm16), T=17 (all tokens share top-8 -> len=17 hits bm32).
-    for T in (1, 3, 9, 17):
+    # T=9 (all tokens share top-8 -> len=9 hits bm16), T=17 (all tokens share top-8 -> len=17
+    # hits bm32), and T=40 (all tokens share top-8 -> full 32-row tile + partial 8-row tile).
+    for T in (1, 3, 9, 17, 40):
         x = (rng.normal(size=(T, H)) * 0.1).astype(np.float16)
-        if T in (9, 17):
+        if T in (9, 17, 40):
             # Force all tokens to share the same top-8 experts across bm16/bm32 tile boundaries.
             base_r = (rng.normal(size=(1, E)) * 0.5).astype(np.float16)
             router = np.tile(base_r, (T, 1))
@@ -1033,7 +1042,8 @@ def test_qwen4_nax_qmoe_parity_ties_nan_and_boundaries(
         "packed = t._pack_int4_last(codes).reshape(36, 2, 16); "
         "scales = (rng.random((36, 2)).astype(np.float16) * np.float16(0.2) + np.float16(0.02)); "
         "mm = t._make_matmul_nbits_with_inits(9, 64, 36, 32, packed, scales); "
-        "got_mm = m.run_mlx(mm, {'a': a})[0]; "
+        "mm_opts = ort.SessionOptions(); mm_opts.log_severity_level = 3; "
+        "got_mm = ort.InferenceSession(mm, mm_opts, providers=m.EP_PROVIDERS, enable_fallback=False).run(None, {'a': a})[0]; "
         "deq = (codes.astype(np.float32) - 8.0) * np.repeat(scales.astype(np.float32), 32, axis=-1); "
         "want_mm = (a.astype(np.float32) @ deq.T).astype(np.float16); "
         "np.testing.assert_allclose(got_mm, want_mm, rtol=2e-2, atol=2e-2)"
@@ -1051,8 +1061,45 @@ def test_qwen4_nax_qmoe_parity_ties_nan_and_boundaries(
         assert "mlx_nax_std_int4_matmul" in trace_text, "expected unaligned NAX MatMulNBits to dispatch"
 
 
+def test_qwen4_scoped_qmoe_matches_unscoped_repeated_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """ORT_MLX_QWEN4_SCOPED_QMOE=1 must match unscoped QMoE across decode and prefill repeats."""
+    E, H = 256, 2048
+    fc1_w, fc1_s, fc2_w, fc2_s = _qwen4_qmoe_model_and_weights()
+    model_path = _save_qwen4_qmoe_init_model(
+        str(tmp_path / "qwen4_qmoe_scoped.onnx"), fc1_w, fc1_s, fc2_w, fc2_s
+    )
+    rng = np.random.default_rng(1337)
+    cases = [
+        (
+            (rng.normal(size=(T, H)) * 0.1).astype(np.float16),
+            (rng.normal(size=(T, E)) * 0.5).astype(np.float16),
+        )
+        for T in (1, 8, 32, 1, 32)
+    ]
+
+    monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_TOP8_ROUTER", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_NARROW_QMOE", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_GROUPED_QMOE", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_SCOPED_QMOE", "0")
+    unscoped_sess = _make_mlx_file_session(model_path, enable_compile=False)
+    refs = [unscoped_sess.run(None, {"input": x, "router": r})[0] for x, r in cases]
+
+    monkeypatch.setenv("ORT_MLX_QWEN4_SCOPED_QMOE", "1")
+    scoped_sess = _make_mlx_file_session(model_path, enable_compile=False)
+    for idx, ((x, r), ref) in enumerate(zip(cases, refs, strict=True)):
+        got = scoped_sess.run(None, {"input": x, "router": r})[0]
+        np.testing.assert_allclose(
+            got, ref, rtol=5e-2, atol=5e-2, err_msg=f"scoped QMoE mismatch on run {idx} (T={len(x)})"
+        )
+
+
 def _ep_and_host_support_metal4_nax() -> bool:
     """Return True iff the host OS/GPU and built EP binary support Metal 4.0 NAX."""
+    import subprocess
+
     ver_str = platform.mac_ver()[0]
     try:
         parts = tuple(int(p) for p in ver_str.split(".")[:2])
@@ -1066,11 +1113,26 @@ def _ep_and_host_support_metal4_nax() -> bool:
     with open(ep_lib, "rb") as fh:
         if b"ort_qwen4_qmoe_nax_fc1_swiglu" not in fh.read():
             return False
+    arch = ""
     try:
-        import mlx.core as mx  # type: ignore[import-not-found]
+        out = subprocess.run(
+            ["ioreg", "-r", "-c", "AGXAccelerator", "-d", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        m_io = re.search(r'"MetalPluginClassName"\s*=\s*"AGXG(\d+)([A-Za-z])Device"', out)
+        if m_io:
+            arch = f"g{m_io.group(1)}{m_io.group(2)}"
     except Exception:
-        return False
-    arch = str(mx.metal.device_info().get("architecture", ""))
+        pass
+    if not arch:
+        try:
+            import mlx.core as mx  # type: ignore[import-not-found]
+
+            arch = str(mx.metal.device_info().get("architecture", ""))
+        except Exception:
+            return False
     match = re.search(r"(?:^|_)g(\d+)([A-Za-z])$", arch)
     if not match:
         return False

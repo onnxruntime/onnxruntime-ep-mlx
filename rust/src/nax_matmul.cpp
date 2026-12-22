@@ -88,7 +88,9 @@ struct NaxMatMulPipelines {
   MTL::ComputePipelineState* prefill_int4_sm64 = nullptr;
   MTL::ComputePipelineState* prefill_int3_sm32 = nullptr;
   MTL::ComputePipelineState* prefill_int3_sm64 = nullptr;
+};
 
+struct NaxQMoEPipelines {
   MTL::ComputePipelineState* qmoe_route = nullptr;
   MTL::ComputePipelineState* qmoe_build_tiles = nullptr;
   MTL::ComputePipelineState* qmoe_route_and_build_tiles = nullptr;
@@ -157,7 +159,24 @@ const NaxMatMulPipelines& load_nax_matmul_pipelines(mx::metal::Device& device) {
     p.prefill_int4_sm64 = req("ort_mlx_nax_packed_prefill_int4_sm64");
     p.prefill_int3_sm32 = req("ort_mlx_nax_packed_prefill_int3_sm32");
     p.prefill_int3_sm64 = req("ort_mlx_nax_packed_prefill_int3_sm64");
+    return p;
+  }();
+  return pipelines;
+}
 
+// QMoE pipelines are loaded lazily on first QMoE evaluation so models without
+// QMoE never pay the pipeline-compilation cost during supports_nax_matmul().
+const NaxQMoEPipelines& load_nax_qmoe_pipelines(mx::metal::Device& device) {
+  static const NaxQMoEPipelines pipelines = [&device] {
+    auto* lib = load_nax_matmul_library(device);
+    NaxQMoEPipelines p;
+    auto req = [&](const char* name) {
+      auto* k = device.get_kernel(name, lib);
+      if (!k) {
+        throw std::runtime_error(std::string("Failed to resolve NAX QMoE kernel: ") + name);
+      }
+      return k;
+    };
     p.qmoe_route = req("ort_qwen4_qmoe_route");
     p.qmoe_build_tiles = req("ort_qwen4_qmoe_build_tiles");
     p.qmoe_route_and_build_tiles = req("ort_qwen4_qmoe_route_and_build_tiles");
@@ -513,6 +532,7 @@ class NaxQwen4QMoE : public mx::Primitive {
     auto& st = stream();
     auto& device = mx::metal::device(st.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& qmoe_pipelines = load_nax_qmoe_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(st);
 
     bool copied = false;
@@ -531,10 +551,8 @@ class NaxQwen4QMoE : public mx::Primitive {
 
     const NaxQwen4QMoEParams params{tu, max_tiles, bm, 0u};
 
-    static const bool use_smallm = [] {
-      const char* v = std::getenv("ORT_MLX_QMOE_SMALLM");
-      return (v && v[0] == '1' && v[1] == '\0');
-    }();
+    const char* smallm_env = std::getenv("ORT_MLX_QMOE_SMALLM");
+    const bool use_smallm = (smallm_env && smallm_env[0] == '1' && smallm_env[1] == '\0');
 
     if (tu <= 8u) {
       // Single packed 256-byte-aligned scratch buffer (replaces 9 separate GPU mallocs)
@@ -563,7 +581,7 @@ class NaxQwen4QMoE : public mx::Primitive {
       encoder.add_temporary(scratch);
 
       // 1. Fused exact top-8 routing + FP32 softmax + expert histogram + tile metadata + scatter
-      encoder.set_compute_pipeline_state(pipelines.qmoe_route_and_build_tiles);
+      encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route_and_build_tiles);
       encoder.set_input_array(router, 0);
       encoder.set_output_array(scratch, 1, off_route_exp);
       encoder.set_output_array(scratch, 2, off_tile_cnt);
@@ -577,7 +595,7 @@ class NaxQwen4QMoE : public mx::Primitive {
 
       if (use_smallm) {
         // 2. Zero-barrier SIMD-register FC1 + fused SwiGLU
-        encoder.set_compute_pipeline_state(pipelines.qmoe_smallm_fc1);
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_smallm_fc1);
         encoder.set_input_array(x_al, 0);
         encoder.set_input_array(fc1_w_al, 1);
         encoder.set_input_array(fc1_s, 2);
@@ -589,7 +607,7 @@ class NaxQwen4QMoE : public mx::Primitive {
         encoder.barrier();
 
         // 3. Zero-barrier 16-lane half-warp SIMD-register FC2 + weighted scatter
-        encoder.set_compute_pipeline_state(pipelines.qmoe_smallm_fc2);
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_smallm_fc2);
         encoder.set_input_array(scratch, 0, off_a2);
         encoder.set_input_array(fc2_w_al, 1);
         encoder.set_input_array(fc2_s, 2);
@@ -602,7 +620,7 @@ class NaxQwen4QMoE : public mx::Primitive {
         encoder.barrier();
       } else {
         // 2. Grouped NAX FC1 + fused SwiGLU (bm=8)
-        encoder.set_compute_pipeline_state(pipelines.qmoe_fc1_bm8);
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_fc1_bm8);
         encoder.set_input_array(x_al, 0);
         encoder.set_input_array(fc1_w_al, 1);
         encoder.set_input_array(fc1_s, 2);
@@ -614,7 +632,7 @@ class NaxQwen4QMoE : public mx::Primitive {
         encoder.barrier();
 
         // 3. Grouped NAX FC2 + weighted scatter (bm=8)
-        encoder.set_compute_pipeline_state(pipelines.qmoe_fc2_bm8);
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_fc2_bm8);
         encoder.set_input_array(scratch, 0, off_a2);
         encoder.set_input_array(fc2_w_al, 1);
         encoder.set_input_array(fc2_s, 2);
@@ -628,7 +646,7 @@ class NaxQwen4QMoE : public mx::Primitive {
       }
 
       // 4. Reduce k=0..7 weighted expert outputs
-      encoder.set_compute_pipeline_state(pipelines.qmoe_reduce8);
+      encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_reduce8);
       encoder.set_input_array(scratch, 0, off_route_exp);
       encoder.set_input_array(scratch, 1, off_c2);
       encoder.set_output_array(out, 2);
@@ -656,7 +674,7 @@ class NaxQwen4QMoE : public mx::Primitive {
     mx::array c2 = make_tmp({ri, 2048}, mx::float16);
 
     // 1. Exact top-8 routing + FP32 softmax
-    encoder.set_compute_pipeline_state(pipelines.qmoe_route);
+    encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route);
     encoder.set_input_array(router, 0);
     encoder.set_output_array(route_expert, 1);
     encoder.set_output_array(route_gate, 2);
@@ -664,7 +682,7 @@ class NaxQwen4QMoE : public mx::Primitive {
     encoder.barrier();
 
     // 2. Expert-major histogram + tile metadata + route scatter
-    encoder.set_compute_pipeline_state(pipelines.qmoe_build_tiles);
+    encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_build_tiles);
     encoder.set_input_array(route_expert, 0);
     encoder.set_input_array(route_gate, 1);
     encoder.set_output_array(tile_count, 2);
@@ -678,8 +696,8 @@ class NaxQwen4QMoE : public mx::Primitive {
 
     // 3. Grouped NAX FC1 + fused SwiGLU
     MTL::ComputePipelineState* fc1_pipe =
-        (bm == 8u) ? pipelines.qmoe_fc1_bm8
-                   : ((bm == 16u) ? pipelines.qmoe_fc1_bm16 : pipelines.qmoe_fc1_bm32);
+        (bm == 8u) ? qmoe_pipelines.qmoe_fc1_bm8
+                   : ((bm == 16u) ? qmoe_pipelines.qmoe_fc1_bm16 : qmoe_pipelines.qmoe_fc1_bm32);
     encoder.set_compute_pipeline_state(fc1_pipe);
     encoder.set_input_array(x_al, 0);
     encoder.set_input_array(fc1_w_al, 1);
@@ -693,8 +711,8 @@ class NaxQwen4QMoE : public mx::Primitive {
 
     // 4. Grouped NAX FC2 + weighted scatter
     MTL::ComputePipelineState* fc2_pipe =
-        (bm == 8u) ? pipelines.qmoe_fc2_bm8
-                   : ((bm == 16u) ? pipelines.qmoe_fc2_bm16 : pipelines.qmoe_fc2_bm32);
+        (bm == 8u) ? qmoe_pipelines.qmoe_fc2_bm8
+                   : ((bm == 16u) ? qmoe_pipelines.qmoe_fc2_bm16 : qmoe_pipelines.qmoe_fc2_bm32);
     encoder.set_compute_pipeline_state(fc2_pipe);
     encoder.set_input_array(a2, 0);
     encoder.set_input_array(fc2_w_al, 1);
@@ -708,7 +726,7 @@ class NaxQwen4QMoE : public mx::Primitive {
     encoder.barrier();
 
     // 5. Reduce k=0..7 weighted expert outputs
-    encoder.set_compute_pipeline_state(pipelines.qmoe_reduce8);
+    encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_reduce8);
     encoder.set_input_array(route_expert, 0);
     encoder.set_input_array(c2, 1);
     encoder.set_output_array(out, 2);

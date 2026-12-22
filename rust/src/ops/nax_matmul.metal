@@ -1376,10 +1376,10 @@ kernel void ort_qwen4_qmoe_nax_fc2_weighted(
             v1 += smem.red[k][row * 8u + k4 + 4u];
         }
         const uint slot0 = sorted_slot[sorted_start + r0];
-        const float gate0 = float(sorted_gate[sorted_start + r0]);
+        const half gate0 = sorted_gate[sorted_start + r0];
         const size_t base0 = size_t(slot0) * N + tile0 * 32u + xcol;
-        *reinterpret_cast<device half4*>(c2 + base0) = half4(v0 * gate0);
-        *reinterpret_cast<device half4*>(c2 + base0 + 16u) = half4(v1 * gate0);
+        *reinterpret_cast<device half4*>(c2 + base0) = half4(v0) * gate0;
+        *reinterpret_cast<device half4*>(c2 + base0 + 16u) = half4(v1) * gate0;
         if (ok1) {
             float4 v2 = float4(cc0[4], cc0[5], cc0[6], cc0[7]);
             float4 v3 = float4(cc0[12], cc0[13], cc0[14], cc0[15]);
@@ -1389,10 +1389,10 @@ kernel void ort_qwen4_qmoe_nax_fc2_weighted(
                 v3 += smem.red[k][(row + 8u) * 8u + k4 + 4u];
             }
             const uint slot1 = sorted_slot[sorted_start + r1];
-            const float gate1 = float(sorted_gate[sorted_start + r1]);
+            const half gate1 = sorted_gate[sorted_start + r1];
             const size_t base1 = size_t(slot1) * N + tile0 * 32u + xcol;
-            *reinterpret_cast<device half4*>(c2 + base1) = half4(v2 * gate1);
-            *reinterpret_cast<device half4*>(c2 + base1 + 16u) = half4(v3 * gate1);
+            *reinterpret_cast<device half4*>(c2 + base1) = half4(v2) * gate1;
+            *reinterpret_cast<device half4*>(c2 + base1 + 16u) = half4(v3) * gate1;
         }
     }
 
@@ -1417,10 +1417,10 @@ kernel void ort_qwen4_qmoe_nax_fc2_weighted(
                 v1 += smem.red[k][row * 8u + k4 + 4u];
             }
             const uint slot2 = sorted_slot[sorted_start + r2];
-            const float gate2 = float(sorted_gate[sorted_start + r2]);
+            const half gate2 = sorted_gate[sorted_start + r2];
             const size_t base2 = size_t(slot2) * N + tile0 * 32u + xcol;
-            *reinterpret_cast<device half4*>(c2 + base2) = half4(v0 * gate2);
-            *reinterpret_cast<device half4*>(c2 + base2 + 16u) = half4(v1 * gate2);
+            *reinterpret_cast<device half4*>(c2 + base2) = half4(v0) * gate2;
+            *reinterpret_cast<device half4*>(c2 + base2 + 16u) = half4(v1) * gate2;
             if (ok3) {
                 float4 v2 = float4(cc1[4], cc1[5], cc1[6], cc1[7]);
                 float4 v3 = float4(cc1[12], cc1[13], cc1[14], cc1[15]);
@@ -1430,10 +1430,10 @@ kernel void ort_qwen4_qmoe_nax_fc2_weighted(
                     v3 += smem.red[k][(row + 8u) * 8u + k4 + 4u];
                 }
                 const uint slot3 = sorted_slot[sorted_start + r3];
-                const float gate3 = float(sorted_gate[sorted_start + r3]);
+                const half gate3 = sorted_gate[sorted_start + r3];
                 const size_t base3 = size_t(slot3) * N + tile0 * 32u + xcol;
-                *reinterpret_cast<device half4*>(c2 + base3) = half4(v2 * gate3);
-                *reinterpret_cast<device half4*>(c2 + base3 + 16u) = half4(v3 * gate3);
+                *reinterpret_cast<device half4*>(c2 + base3) = half4(v2) * gate3;
+                *reinterpret_cast<device half4*>(c2 + base3 + 16u) = half4(v3) * gate3;
             }
         }
     }
@@ -1874,9 +1874,9 @@ kernel void ort_qwen4_qmoe_smallm_fc2_weighted(
         float v3 = halfwarp_sum(dot32_q4_reg(w_u4[r3], s[r3], av));
         if (g == 0u) {
             const uint slot0 = sorted_slot[sorted_start];
-            const float gate0 = float(sorted_gate[sorted_start]);
+            const half gate0 = sorted_gate[sorted_start];
             *reinterpret_cast<device half4*>(c2 + size_t(slot0) * N + n0) =
-                half4(float4(v0, v1, v2, v3) * gate0);
+                half4(float4(v0, v1, v2, v3)) * gate0;
         }
         return;
     }
@@ -1905,13 +1905,13 @@ kernel void ort_qwen4_qmoe_smallm_fc2_weighted(
         float v3_1 = halfwarp_sum(dot32_preunpacked(qv, ap1, sc));
         if (g == 0u) {
             const uint slot0 = sorted_slot[sorted_start];
-            const float gate0 = float(sorted_gate[sorted_start]);
+            const half gate0 = sorted_gate[sorted_start];
             *reinterpret_cast<device half4*>(c2 + size_t(slot0) * N + n0) =
-                half4(float4(v0_0, v1_0, v2_0, v3_0) * gate0);
+                half4(float4(v0_0, v1_0, v2_0, v3_0)) * gate0;
             const uint slot1 = sorted_slot[sorted_start + 1u];
-            const float gate1 = float(sorted_gate[sorted_start + 1u]);
+            const half gate1 = sorted_gate[sorted_start + 1u];
             *reinterpret_cast<device half4*>(c2 + size_t(slot1) * N + n0) =
-                half4(float4(v0_1, v1_1, v2_1, v3_1) * gate1);
+                half4(float4(v0_1, v1_1, v2_1, v3_1)) * gate1;
         }
         return;
     }
@@ -1958,9 +1958,9 @@ kernel void ort_qwen4_qmoe_smallm_fc2_weighted(
         const float s3 = halfwarp_sum(v3[r]);
         if (g == 0u) {
             const uint slot_r = sorted_slot[sorted_start + r];
-            const float gate_r = float(sorted_gate[sorted_start + r]);
+            const half gate_r = sorted_gate[sorted_start + r];
             *reinterpret_cast<device half4*>(c2 + size_t(slot_r) * N + n0) =
-                half4(float4(s0, s1, s2, s3) * gate_r);
+                half4(float4(s0, s1, s2, s3)) * gate_r;
         }
     }
 }

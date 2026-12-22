@@ -3903,14 +3903,14 @@ fn qmoe_centered_row_patch_metal(
     block: i64,
     bits: i64,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let qs = ctx.shape_of(qmm_out); // [T, K, 1, OUT_DIM]
-    let xs = ctx.shape_of(x); // [T, X_K, 1, K_DIM]
+    let qs = ctx.shape_of(qmm_out); // [T, K, 1, OUT_DIM] or sorted [N, 1, OUT_DIM]
+    let xs = ctx.shape_of(x); // [T, X_K, 1, K_DIM] or sorted [N, 1, K_DIM]
     let ws = ctx.shape_of(raw); // [E, OUT_DIM, PACKED_K]
-    let t = qs[0];
-    let k_top = qs[1];
-    let out_dim = qs[3];
-    let x_k = xs[1];
-    let k_dim = xs[3];
+    let (t, k_top, out_dim, x_k, k_dim) = if qs.len() == 3 {
+        (qs[0], 1, qs[2], 1, xs[2])
+    } else {
+        (qs[0], qs[1], qs[3], xs[1], xs[3])
+    };
     let packed_k = ws[2];
     let blocks = k_dim / block as i32;
     let rows = t * k_top;
@@ -4017,17 +4017,17 @@ fn qmoe_centered_dequant_metal(
     block: i64,
     bits: i64,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let xs = ctx.shape_of(x); // [T, X_K, 1, K_DIM]
+    let xs = ctx.shape_of(x); // [T, X_K, 1, K_DIM] or sorted [N, 1, K_DIM]
     let ws = ctx.shape_of(raw); // [E, OUT_DIM, PACKED_K]
-    let is = ctx.shape_of(indices); // [T, K]
-    let t = xs[0];
-    let x_k = xs[1];
-    let k_dim = xs[3];
+    let is = ctx.shape_of(indices); // [T, K] or sorted [N]
     let out_dim = ws[1];
     let packed_k = ws[2];
-    let k_top = is[1];
+    let (t, x_k, k_dim, k_top, out_shape) = if xs.len() == 3 {
+        (xs[0], 1, xs[2], 1, vec![xs[0], 1, out_dim])
+    } else {
+        (xs[0], xs[1], xs[3], is[1], vec![xs[0], is[1], 1, out_dim])
+    };
     let blocks = k_dim / block as i32;
-    let out_shape = [t, k_top, 1, out_dim];
     let rows = t * k_top;
     if rows == 0 || out_dim == 0 {
         return ctx.zeros(&out_shape, mlx::mlx_dtype__MLX_FLOAT32);
@@ -4585,8 +4585,11 @@ fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let router = ctx.resolve(&n.inputs[QMOE_IN_ROUTER])?;
     let router = ctx.reshape(router, &[t as i32, e as i32])?;
 
-    // Single-primitive Metal 4.0 NAX fused grouped QMoE fast path for Qwen4-35B-A3B
-    // (E=256, k=8, H=2048, I=512, SwiGLU alpha=1/beta=0/no-limit, symmetric group-32 INT4).
+    // Single-primitive Metal 4.0 NAX fused grouped QMoE fast path intentionally specialized
+    // to Qwen4-35B-A3B geometry (E=256, k=8, H=2048, I=512, SwiGLU alpha=1/beta=0/no-limit,
+    // symmetric group-32 INT4): the Metal kernels hardcode the 256-expert threadgroup histogram,
+    // unrolled K=2048/512 and N=1024/2048 tile loops, and 8-way router reduction. All other
+    // geometries execute through the general `qmoe_gather_projection` path below.
     let use_nax_qmoe = std::env::var("ORT_MLX_QWEN4_NAX_QMOE").as_deref() != Ok("0")
         && !scoped
         && comp_dt == mlx::mlx_dtype__MLX_FLOAT16
