@@ -4159,6 +4159,62 @@ fn paged_sdpa(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn sparse_safe_paged_sdpa_chunk(
+    ctx: &mut TranslationContext,
+    q: mlx::mlx_array,
+    k: mlx::mlx_array,
+    v_clean: mlx::mlx_array,
+    v_nan_f: mlx::mlx_array,
+    v_nonfin_f: mlx::mlx_array,
+    v_pos_inf_f: mlx::mlx_array,
+    v_neg_inf_f: mlx::mlx_array,
+    scale: f32,
+    mask: mlx::mlx_array,
+    allowed: mlx::mlx_array,
+    head_sink: Option<mlx::mlx_array>,
+    softcap: f32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let score_dt = mlx::mlx_dtype__MLX_FLOAT32;
+    let q_f = ctx.astype(q, score_dt)?;
+    let scores = capped_attention_logits(ctx, q_f, k, scale, softcap)?;
+    let mask_f = ctx.astype(mask, score_dt)?;
+    let neg_inf_f = ctx.scalar_f32(f32::NEG_INFINITY);
+    let masked = add(ctx, scores, mask_f)?;
+    let scores = ctx.where_(allowed, masked, neg_inf_f)?;
+    let probs = attention_probs_with_sink(ctx, scores, head_sink)?;
+    let mut o = ctx.matmul(probs, v_clean)?;
+
+    let zero_f = ctx.scalar_f32(0.0);
+    let pos_inf_f = ctx.scalar_f32(f32::INFINITY);
+    let nan_f = ctx.scalar_f32(f32::NAN);
+    let prob_gt_zero = ctx.binary(mlx::mlx_greater, probs, zero_f)?;
+    let prob_pos = ctx.binary(mlx::mlx_logical_and, allowed, prob_gt_zero)?;
+    let prob_eq_zero = ctx.binary(mlx::mlx_equal, probs, zero_f)?;
+    let prob_zero_allowed = ctx.binary(mlx::mlx_logical_and, allowed, prob_eq_zero)?;
+    let allowed_f = ctx.astype(allowed, score_dt)?;
+    let prob_pos_f = ctx.astype(prob_pos, score_dt)?;
+    let prob_zero_allowed_f = ctx.astype(prob_zero_allowed, score_dt)?;
+    let allowed_v_nan = ctx.matmul(allowed_f, v_nan_f)?;
+    let zero_v_nonfin = ctx.matmul(prob_zero_allowed_f, v_nonfin_f)?;
+    let v_nan_hits = add(ctx, allowed_v_nan, zero_v_nonfin)?;
+    let v_pos_inf_hits = ctx.matmul(prob_pos_f, v_pos_inf_f)?;
+    let v_neg_inf_hits = ctx.matmul(prob_pos_f, v_neg_inf_f)?;
+    let sees_v_nan = ctx.binary(mlx::mlx_greater, v_nan_hits, zero_f)?;
+    let sees_v_pos_inf = ctx.binary(mlx::mlx_greater, v_pos_inf_hits, zero_f)?;
+    let sees_v_neg_inf = ctx.binary(mlx::mlx_greater, v_neg_inf_hits, zero_f)?;
+    let sees_both_inf = ctx.binary(mlx::mlx_logical_and, sees_v_pos_inf, sees_v_neg_inf)?;
+    let sees_nan = ctx.binary(mlx::mlx_logical_or, sees_v_nan, sees_both_inf)?;
+    let not_sees_nan = ctx.unary(mlx::mlx_logical_not, sees_nan)?;
+    let sees_pos_inf = ctx.binary(mlx::mlx_logical_and, sees_v_pos_inf, not_sees_nan)?;
+    let sees_neg_inf = ctx.binary(mlx::mlx_logical_and, sees_v_neg_inf, not_sees_nan)?;
+    let o_plus_pos_inf = add(ctx, o, pos_inf_f)?;
+    let o_plus_neg_inf = add(ctx, o, neg_inf_f)?;
+    o = ctx.where_(sees_pos_inf, o_plus_pos_inf, o)?;
+    o = ctx.where_(sees_neg_inf, o_plus_neg_inf, o)?;
+    ctx.where_(sees_nan, nan_f, o)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sparse_safe_paged_sdpa(
     ctx: &mut TranslationContext,
     q: mlx::mlx_array,
@@ -4187,64 +4243,88 @@ fn sparse_safe_paged_sdpa(
     if nq == 1 {
         return paged_sdpa(ctx, q, k, v, scale, Some(mask), head_sink, softcap);
     }
-    let k_finite = ctx.unary(mlx::mlx_isfinite, k)?;
-    let v_finite = ctx.unary(mlx::mlx_isfinite, v)?;
-    let k_clean = ctx.where_(k_finite, k, zero_k)?;
-    let v_clean = ctx.where_(v_finite, v, zero_v)?;
-    let o = paged_sdpa(
-        ctx,
-        q,
-        k_clean,
-        v_clean,
-        scale,
-        Some(mask),
-        head_sink,
-        softcap,
-    )?;
-    let allowed_dt = ctx.astype(allowed, ctx.dtype_of(k))?;
-    let k_nonfin = ctx.unary(mlx::mlx_logical_not, k_finite)?;
-    let k_row_nonfin =
-        ctx.emit(|res, st| unsafe { mlx::mlx_any_axis(res, k_nonfin, 3, true, st) })?;
-    let k_row_nonfin_dt = ctx.astype(k_row_nonfin, ctx.dtype_of(k))?;
-    let v_is_nan = ctx.unary(mlx::mlx_isnan, v)?;
-    let pos_inf_s = ctx.scalar_f32(f32::INFINITY);
-    let pos_inf_v = ctx.astype(pos_inf_s, ctx.dtype_of(v))?;
-    let neg_inf_v = ctx.astype(neg_inf_s, ctx.dtype_of(v))?;
-    let v_pos_inf = ctx.binary(mlx::mlx_equal, v, pos_inf_v)?;
-    let v_neg_inf = ctx.binary(mlx::mlx_equal, v, neg_inf_v)?;
-    let v_nan_dt = ctx.astype(v_is_nan, ctx.dtype_of(v))?;
-    let v_pos_inf_dt = ctx.astype(v_pos_inf, ctx.dtype_of(v))?;
-    let v_neg_inf_dt = ctx.astype(v_neg_inf, ctx.dtype_of(v))?;
-    let k_nonfin_hits = ctx.matmul(allowed_dt, k_row_nonfin_dt)?;
-    let v_nan_hits = ctx.matmul(allowed_dt, v_nan_dt)?;
-    let v_pos_inf_hits = ctx.matmul(allowed_dt, v_pos_inf_dt)?;
-    let v_neg_inf_hits = ctx.matmul(allowed_dt, v_neg_inf_dt)?;
-    let sees_k_nonfin = ctx.binary(mlx::mlx_greater, k_nonfin_hits, zero_k)?;
-    let sees_v_nan = ctx.binary(mlx::mlx_greater, v_nan_hits, zero_v)?;
-    let sees_v_pos_inf = ctx.binary(mlx::mlx_greater, v_pos_inf_hits, zero_v)?;
-    let sees_v_neg_inf = ctx.binary(mlx::mlx_greater, v_neg_inf_hits, zero_v)?;
-    let sees_both_inf = ctx.binary(mlx::mlx_logical_and, sees_v_pos_inf, sees_v_neg_inf)?;
-    let mut sees_nan = ctx.binary(mlx::mlx_logical_or, sees_k_nonfin, sees_v_nan)?;
-    sees_nan = ctx.binary(mlx::mlx_logical_or, sees_nan, sees_both_inf)?;
-    let not_sees_nan = ctx.unary(mlx::mlx_logical_not, sees_nan)?;
-    let mut sees_pos_inf = ctx.binary(mlx::mlx_logical_and, sees_v_pos_inf, not_sees_nan)?;
-    let mut sees_neg_inf = ctx.binary(mlx::mlx_logical_and, sees_v_neg_inf, not_sees_nan)?;
-    let kh_heads = ctx.shape_of(k)[1];
-    if kh_heads != num_heads {
+    let out_dt = ctx.dtype_of(q);
+    let score_dt = mlx::mlx_dtype__MLX_FLOAT32;
+    let ks = ctx.shape_of(k);
+    let kh_heads = ks[1];
+    let s_len = ks[2];
+    let k_head = ks[3];
+    let (k_rep, v_rep) = if kh_heads != num_heads {
         let g = num_heads / kv_heads;
-        sees_nan = gqa_repeat_heads(ctx, sees_nan, kv_heads, g, nq, v_head)?;
-        sees_pos_inf = gqa_repeat_heads(ctx, sees_pos_inf, kv_heads, g, nq, v_head)?;
-        sees_neg_inf = gqa_repeat_heads(ctx, sees_neg_inf, kv_heads, g, nq, v_head)?;
+        (
+            gqa_repeat_heads(ctx, k, kv_heads, g, s_len, k_head)?,
+            gqa_repeat_heads(ctx, v, kv_heads, g, s_len, v_head)?,
+        )
+    } else {
+        (k, v)
+    };
+    let k_f = ctx.astype(k_rep, score_dt)?;
+    let v_f = ctx.astype(v_rep, score_dt)?;
+    let zero_f = ctx.scalar_f32(0.0);
+    let pos_inf_f = ctx.scalar_f32(f32::INFINITY);
+    let neg_inf_f = ctx.scalar_f32(f32::NEG_INFINITY);
+    let v_finite = ctx.unary(mlx::mlx_isfinite, v_f)?;
+    let v_clean = ctx.where_(v_finite, v_f, zero_f)?;
+    let v_isnan = ctx.unary(mlx::mlx_isnan, v_f)?;
+    let v_nan_f = ctx.astype(v_isnan, score_dt)?;
+    let v_not_finite = ctx.unary(mlx::mlx_logical_not, v_finite)?;
+    let v_nonfin_f = ctx.astype(v_not_finite, score_dt)?;
+    let v_is_pos_inf = ctx.binary(mlx::mlx_equal, v_f, pos_inf_f)?;
+    let v_pos_inf_f = ctx.astype(v_is_pos_inf, score_dt)?;
+    let v_is_neg_inf = ctx.binary(mlx::mlx_equal, v_f, neg_inf_f)?;
+    let v_neg_inf_f = ctx.astype(v_is_neg_inf, score_dt)?;
+
+    const QUERY_CHUNK: i32 = 64;
+    let o = if nq <= QUERY_CHUNK {
+        sparse_safe_paged_sdpa_chunk(
+            ctx,
+            q,
+            k_f,
+            v_clean,
+            v_nan_f,
+            v_nonfin_f,
+            v_pos_inf_f,
+            v_neg_inf_f,
+            scale,
+            mask,
+            allowed,
+            head_sink,
+            softcap,
+        )?
+    } else {
+        let mask_heads = ctx.shape_of(mask)[1];
+        let mut chunks = VectorArray::new();
+        let mut q0 = 0;
+        while q0 < nq {
+            let q1 = (q0 + QUERY_CHUNK).min(nq);
+            let q_chunk = slice(ctx, q, &[0, 0, q0, 0], &[1, num_heads, q1, k_head])?;
+            let mask_chunk = slice(ctx, mask, &[0, 0, q0, 0], &[1, mask_heads, q1, s_len])?;
+            let allowed_chunk = slice(ctx, allowed, &[0, 0, q0, 0], &[1, mask_heads, q1, s_len])?;
+            let o_chunk = sparse_safe_paged_sdpa_chunk(
+                ctx,
+                q_chunk,
+                k_f,
+                v_clean,
+                v_nan_f,
+                v_nonfin_f,
+                v_pos_inf_f,
+                v_neg_inf_f,
+                scale,
+                mask_chunk,
+                allowed_chunk,
+                head_sink,
+                softcap,
+            )?;
+            chunks.append(o_chunk);
+            q0 = q1;
+        }
+        ctx.emit(|res, st| unsafe { mlx::mlx_concatenate_axis(res, chunks.as_raw(), 2, st) })?
+    };
+    if out_dt != score_dt {
+        ctx.astype(o, out_dt)
+    } else {
+        Ok(o)
     }
-    let nan_s = ctx.scalar_f32(f32::NAN);
-    let nan_o = ctx.astype(nan_s, ctx.dtype_of(o))?;
-    let pos_inf_o = ctx.astype(pos_inf_s, ctx.dtype_of(o))?;
-    let neg_inf_o = ctx.astype(neg_inf_s, ctx.dtype_of(o))?;
-    let o_plus_pos_inf = add(ctx, o, pos_inf_o)?;
-    let o_plus_neg_inf = add(ctx, o, neg_inf_o)?;
-    let o = ctx.where_(sees_pos_inf, o_plus_pos_inf, o)?;
-    let o = ctx.where_(sees_neg_inf, o_plus_neg_inf, o)?;
-    ctx.where_(sees_nan, nan_o, o)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -229,10 +229,10 @@ def test_sparse_paged_attention_mask_and_cache_across_page_boundary():
         do_rotary=1,
         local_window_size=2,
     )
+    expected_k, expected_v = kc.copy(), vc.copy()
     session = _session("SparsePagedAttention", inputs, outputs, attrs)
     output, present_k, present_v = session.run(None, feeds)
 
-    expected_k, expected_v = kc.copy(), vc.copy()
     for i, position in enumerate(range(15, 18)):
         page, slot = divmod(position, block)
         expected_k[1 - page, slot, 0] = k[i]
@@ -449,10 +449,10 @@ def test_sparse_paged_attention_sparse_gather_path():
         is_causal=1,
         do_rotary=1,
     )
+    expected_k, expected_v = kc.copy(), vc.copy()
     session = _session("SparsePagedAttention", inputs, outputs, attrs)
     output, present_k, present_v = session.run(None, feeds)
 
-    expected_k, expected_v = kc.copy(), vc.copy()
     for i, position in enumerate(range(48, 51)):
         page, slot = divmod(position, block)
         phys = table[0, page]
@@ -732,6 +732,266 @@ def test_engram_gate_large_finite_and_empty_geometry():
         egated, enormed = esession.run(None, efeeds)
         assert egated.shape == empty_shape
         assert enormed.shape == empty_shape
+
+
+def test_engram_gate_dynamic_empty_nonempty_and_large_epsilon():
+    """Verify shapeless dynamic (batch, rows) handles empty<->nonempty and preserves large epsilon."""
+    rng = np.random.default_rng(203)
+    branches, hidden = 2, 16
+    eps = 1e38
+    dyn_inputs = [
+        m.tensor("key", ir.DataType.FLOAT, ["B", "R", branches, hidden]),
+        m.tensor("query", ir.DataType.FLOAT, ["B", "R", branches, hidden]),
+        m.tensor("value", ir.DataType.FLOAT, ["B", "R", hidden]),
+        m.tensor("key_scale", ir.DataType.FLOAT, [branches, hidden]),
+        m.tensor("query_scale", ir.DataType.FLOAT, [branches, hidden]),
+        m.tensor("conv_scale", ir.DataType.FLOAT, [branches, hidden]),
+    ]
+    dyn_outputs = [
+        m.tensor("gated", ir.DataType.FLOAT, ["B", "R", branches, hidden]),
+        m.tensor("normed", ir.DataType.FLOAT, ["B", "R", branches, hidden]),
+    ]
+    session = _session("EngramGate", dyn_inputs, dyn_outputs, {"epsilon": eps})
+    key_scale = rng.normal(size=(branches, hidden)).astype(np.float32)
+    query_scale = rng.normal(size=(branches, hidden)).astype(np.float32)
+    conv_scale = rng.normal(size=(branches, hidden)).astype(np.float32)
+
+    # First run with empty rows (0), then non-empty large inputs (overflow-safe path with large eps),
+    # then back to empty batch (0) on the same session to exercise shapeless reuse.
+    for shape in ((1, 0, branches, hidden), (1, 2, branches, hidden), (0, 2, branches, hidden)):
+        b, r = shape[0], shape[1]
+        key = (rng.normal(size=shape) * 1e19).astype(np.float32)
+        query = (rng.normal(size=shape) * 1e19).astype(np.float32)
+        value = rng.normal(size=(b, r, hidden)).astype(np.float32)
+        feeds = dict(
+            key=key,
+            query=query,
+            value=value,
+            key_scale=key_scale,
+            query_scale=query_scale,
+            conv_scale=conv_scale,
+        )
+        gated, normed = session.run(None, feeds)
+        assert gated.shape == shape
+        assert normed.shape == shape
+        if b > 0 and r > 0:
+            def norm(x, scale):
+                x = x.astype(np.float64)
+                return x * scale / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)
+
+            dot = (
+                norm(key, key_scale) * norm(query, query_scale)
+            ).sum(axis=-1, keepdims=True) / math.sqrt(hidden)
+            gate = 1 / (1 + np.exp(-np.sign(dot) * np.sqrt(np.maximum(np.abs(dot), 1e-6))))
+            expected_gated = (gate * value[:, :, None]).astype(np.float32)
+            expected_normed = norm(expected_gated, conv_scale).astype(np.float32)
+            assert np.all(np.isfinite(gated))
+            assert np.all(np.isfinite(normed))
+            np.testing.assert_allclose(gated, expected_gated, rtol=1e-4, atol=1e-5)
+            np.testing.assert_allclose(normed, expected_normed, rtol=1e-4, atol=1e-5)
+
+
+def test_sparse_paged_attention_multi_query_softcap_and_neg_inf_logits():
+    """nq > 1 matches nq == 1 semantics for softcap on +/-Inf keys, query-specific -Inf scores, and 0*Inf."""
+    rng = np.random.default_rng(311)
+    head, heads, kv_heads, block = 32, 4, 2, 16
+    past_len = 8
+    # Build 2 queries:
+    # - Slot 0: k = -Inf (with q[0] > 0 -> score = -Inf; with softcap=0 and finite slot 1, q[0] attends to slot 1!)
+    # - Slot 1: finite k, finite v
+    # - Slot 2: finite k = -200, v = +Inf (gives prob == 0 on finite slot 1 dominance -> 0 * +Inf = NaN!)
+    q = np.full((2, heads * head), 1.0, dtype=np.float16)
+    k = rng.normal(size=(2, kv_heads * head)).astype(np.float16)
+    v = rng.normal(size=(2, kv_heads * head)).astype(np.float16)
+    kc = np.zeros((2, block, kv_heads, head), dtype=np.float16)
+    vc = np.zeros_like(kc)
+    kc[0, 0] = np.float16(-np.inf)
+    vc[0, 0] = np.float16(5.0)
+    kc[0, 1] = np.float16(0.25)
+    vc[0, 1] = np.float16(2.0)
+    kc[0, 2] = np.float16(-200.0)
+    vc[0, 2] = np.float16(np.inf)
+    table = np.array([[0, 1]], dtype=np.int32)
+    ids = np.array([[0, 1, -1, -1], [1, 2, -1, -1]], dtype=np.int32)
+    counts = np.array([2, 2], dtype=np.int32)
+
+    def run_case(softcap: float):
+        feeds = dict(
+            q=q,
+            k=k,
+            v=v,
+            kc=kc.copy(),
+            vc=vc.copy(),
+            cum=np.array([0, 2], np.int32),
+            past=np.array([past_len], np.int32),
+            table=table,
+            ids=ids,
+            counts=counts,
+            cos=np.ones((32, head // 2), dtype=np.float16),
+            sin=np.zeros((32, head // 2), dtype=np.float16),
+            metadata=np.array([2, 0, 4, 0, 4], dtype=np.int32),
+        )
+        inputs = [
+            _input(name, feeds[name]) if name else ir.Value(name="")
+            for name in (
+                "q",
+                "k",
+                "v",
+                "kc",
+                "vc",
+                "cum",
+                "past",
+                "table",
+                "",
+                "ids",
+                "counts",
+                "",
+                "",
+                "",
+                "cos",
+                "sin",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "metadata",
+            )
+        ]
+        outputs = [_input("out", q), _input("present_k", kc), _input("present_v", vc)]
+        attrs = dict(
+            num_heads=heads,
+            kv_num_heads=kv_heads,
+            attention_mode="selected_only",
+            selected_kv_source="main",
+            is_causal=1,
+            do_rotary=1,
+            softcap=softcap,
+        )
+        session = _session("SparsePagedAttention", inputs, outputs, attrs)
+        return session.run(None, feeds)[0]
+
+    # softcap = 0.0:
+    # Query 0 selects slot 0 (score = -inf) and slot 1 (finite score) -> softmax gives [0, 1] -> v[1] = 2.0.
+    # Query 1 selects slot 1 (score > 0) and slot 2 (score << -100 -> prob == 0.0, v = +inf) -> 0 * +inf = NaN.
+    out_uncapped = run_case(0.0)
+    np.testing.assert_allclose(
+        out_uncapped[0], np.full(heads * head, 2.0, dtype=np.float16), rtol=2e-3, atol=2e-3
+    )
+    assert np.all(np.isnan(out_uncapped[1]))
+
+    # softcap = 10.0:
+    # Query 0 selects slot 0 (score = -inf -> softcap(-inf) = -10.0) and slot 1 (finite score) -> finite blend!
+    out_capped = run_case(10.0)
+    assert np.all(np.isfinite(out_capped[0]))
+    s0 = -10.0
+    s1 = 10.0 * math.tanh((head * 0.25 / math.sqrt(head)) / 10.0)
+    w0 = math.exp(s0 - max(s0, s1))
+    w1 = math.exp(s1 - max(s0, s1))
+    expected_q0 = (w0 * 5.0 + w1 * 2.0) / (w0 + w1)
+    np.testing.assert_allclose(
+        out_capped[0],
+        np.full(heads * head, expected_q0, dtype=np.float16),
+        rtol=2e-3,
+        atol=2e-3,
+    )
+
+
+def test_sparse_indexer_rejects_rope_oob_and_aliases_state_in_place():
+    rng = np.random.default_rng(409)
+    heads, head, ratio, budget, cap = 2, 16, 4, 8, 8
+
+    def _io(feeds):
+        inputs = [
+            _input(name, feeds[name]) if name else ir.Value(name="")
+            for name in (
+                "query",
+                "key",
+                "q_norm",
+                "k_norm",
+                "cos",
+                "sin",
+                "cum",
+                "past",
+                "",
+                "",
+                "",
+                "",
+                "state",
+                "pending",
+                "",
+                "lengths",
+            )
+        ]
+        outputs = [
+            m.tensor("indices", ir.DataType.INT32, [4, budget + ratio - 1]),
+            m.tensor("counts", ir.DataType.INT32, [4]),
+            _input("out_state", feeds["state"]),
+            _input("out_pending", feeds["pending"]),
+            ir.Value(name=""),
+            _input("out_lengths", feeds["lengths"]),
+        ]
+        return inputs, outputs
+
+    attrs = dict(
+        policy_mode="qsa",
+        compress_ratio=ratio,
+        state_capacity=cap,
+        token_budget=budget,
+        epsilon=1e-6,
+    )
+
+    # 1) OOB RoPE cache length (total = 8 > positions = 6) must fail instead of clamping.
+    feeds_oob = dict(
+        query=rng.normal(size=(4, heads * head)).astype(np.float16),
+        key=rng.normal(size=(4, head)).astype(np.float16),
+        q_norm=np.ones(head, dtype=np.float16),
+        k_norm=np.ones(head, dtype=np.float16),
+        cos=np.ones((6, head // 2), dtype=np.float16),
+        sin=np.zeros((6, head // 2), dtype=np.float16),
+        cum=np.array([0, 4], dtype=np.int32),
+        past=np.array([4], dtype=np.int32),
+        state=np.zeros((1, cap, head), dtype=np.float16),
+        pending=np.zeros((1, 2 * ratio - 1, head), dtype=np.float16),
+        lengths=np.array([[1, 0]], dtype=np.int32),
+    )
+    session_oob = _session("PackedSparseAttentionIndexer", *_io(feeds_oob), attrs)
+    with pytest.raises(Exception, match="exceeds RoPE cache positions"):
+        session_oob.run(None, feeds_oob)
+
+    # 2) Aliased IOBinding on state (in-place patch writeback) matches non-aliased reference.
+    feeds = dict(feeds_oob)
+    feeds["cos"] = np.ones((16, head // 2), dtype=np.float16)
+    feeds["sin"] = np.zeros((16, head // 2), dtype=np.float16)
+    feeds["state"] = rng.normal(size=(1, cap, head)).astype(np.float16)
+    ref_state = feeds["state"].copy()
+    session = _session("PackedSparseAttentionIndexer", *_io(feeds), attrs)
+    ref_out = session.run(None, {**feeds, "state": ref_state.copy()})
+
+    aliased_state = ref_state.copy()
+    binding = session.io_binding()
+    for name, arr in feeds.items():
+        binding.bind_cpu_input(name, aliased_state if name == "state" else arr)
+    binding.bind_output("indices", "cpu")
+    binding.bind_output("counts", "cpu")
+    binding.bind_output(
+        "out_state",
+        "cpu",
+        0,
+        np.float16,
+        aliased_state.shape,
+        aliased_state.ctypes.data,
+    )
+    binding.bind_output("out_pending", "cpu")
+    binding.bind_output("out_lengths", "cpu")
+    session.run_with_iobinding(binding)
+    aliased_out = binding.copy_outputs_to_cpu()
+    np.testing.assert_array_equal(aliased_state, ref_out[2])
+    np.testing.assert_array_equal(aliased_out[0], ref_out[0])
+    np.testing.assert_array_equal(aliased_out[1], ref_out[1])
+    np.testing.assert_array_equal(aliased_out[3], ref_out[3])
+    np.testing.assert_array_equal(aliased_out[4], ref_out[4])
+
 
 
 

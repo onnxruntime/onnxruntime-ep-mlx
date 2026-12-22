@@ -365,4 +365,265 @@ def test_qmoe_fp32_large_activation_offset_overflow_safety() -> None:
     np.testing.assert_allclose(out, np.zeros((T, H), dtype=np.float32), atol=1e-5)
 
 
+def _qmoe_initializer_model(
+    *,
+    E: int,
+    H: int,
+    I: int,
+    K: int,
+    T: int,
+    bits: int,
+    block: int,
+    dtype: np.dtype,
+    fc1_w: np.ndarray,
+    fc1_s: np.ndarray,
+    fc2_w: np.ndarray,
+    fc2_s: np.ndarray,
+    fc1_b: np.ndarray | None = None,
+    fc2_b: np.ndarray | None = None,
+    fusion: int = 1,
+    act: str = "swiglu",
+    normalize: int = 0,
+):
+    ort_dt = DT.FLOAT16 if dtype == np.float16 else DT.FLOAT
+    inits = [
+        ir.val("fc1w", const_value=ir.tensor(fc1_w)),
+        ir.val("fc1s", const_value=ir.tensor(fc1_s)),
+        ir.val("fc2w", const_value=ir.tensor(fc2_w)),
+        ir.val("fc2s", const_value=ir.tensor(fc2_s)),
+    ]
+    inputs = [
+        m.tensor("input", ort_dt, [T, H]),
+        m.tensor("router", ort_dt, [T, E]),
+        inits[0],
+        inits[1],
+        _absent(),
+        inits[2],
+        inits[3],
+    ]
+    if fc1_b is not None:
+        b1 = ir.val("fc1b", const_value=ir.tensor(fc1_b))
+        inits.append(b1)
+        inputs[4] = b1
+    if fc2_b is not None:
+        b2 = ir.val("fc2b", const_value=ir.tensor(fc2_b))
+        inits.append(b2)
+        inputs.append(b2)
+    outputs = [m.tensor("output", ort_dt, [T, H])]
+    attrs = {
+        "k": K,
+        "activation_type": act,
+        "expert_weight_bits": bits,
+        "normalize_routing_weights": normalize,
+        "swiglu_fusion": fusion,
+        "swiglu_limit": 7.0,
+        "activation_alpha": 1.702,
+        "activation_beta": 1.0,
+        "block_size": block,
+    }
+    node = ir.node("QMoE", inputs, attributes=attrs, domain="com.microsoft", outputs=outputs)
+    graph = ir.Graph(
+        inputs=[inputs[0], inputs[1]],
+        outputs=outputs,
+        nodes=[node],
+        initializers=inits,
+        opset_imports={"": 17, "com.microsoft": 1},
+    )
+    return ir.to_proto(ir.Model(graph, ir_version=10)).SerializeToString()
+
+
+def _qmoe_reference_swiglu(
+    x: np.ndarray,
+    router: np.ndarray,
+    fc1_w: np.ndarray,
+    fc1_s: np.ndarray,
+    fc2_w: np.ndarray,
+    fc2_s: np.ndarray,
+    *,
+    K: int,
+    bits: int,
+    block: int,
+    fc1_b: np.ndarray | None = None,
+    fc2_b: np.ndarray | None = None,
+    fusion: int = 1,
+    alpha: float = 1.702,
+    beta: float = 1.0,
+    limit: float = 7.0,
+) -> np.ndarray:
+    def unpack(packed: np.ndarray, scales: np.ndarray) -> np.ndarray:
+        if bits == 4:
+            codes = np.stack((packed & 15, packed >> 4), axis=-1).reshape(*packed.shape[:-1], -1)
+            mid = 8.0
+        else:
+            codes = packed
+            mid = 128.0
+        return (codes.astype(np.float64) - mid) * scales.astype(np.float64).repeat(block, axis=-1)
+
+    w1 = unpack(fc1_w, fc1_s)
+    w2 = unpack(fc2_w, fc2_s)
+    x64 = x.astype(np.float64)
+    r64 = router.astype(np.float64)
+    out = []
+    for row, logits in zip(x64, r64, strict=True):
+        experts = np.argsort(logits, kind="stable")[-K:][::-1]
+        probs = np.exp(logits[experts] - np.max(logits))
+        probs /= np.sum(probs)
+        h = w1[experts] @ row
+        if fc1_b is not None:
+            h = h + fc1_b[experts].astype(np.float64)
+        if fusion:
+            gate, up = np.minimum(h[:, ::2], limit), np.clip(h[:, 1::2], -limit, limit)
+            y = gate / (1.0 + np.exp(-alpha * gate)) * (up + beta)
+        else:
+            y = h / (1.0 + np.exp(-h))
+        proj = (w2[experts] @ y[:, :, None]).squeeze(-1)
+        if fc2_b is not None:
+            proj = proj + fc2_b[experts].astype(np.float64)
+        out.append(probs @ proj)
+    return np.stack(out, axis=0)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+@pytest.mark.parametrize("bits,block", [(4, 32), (4, 64), (8, 32), (8, 128)])
+def test_qmoe_initializer_backed_gather_qmm_nonzero(dtype, bits, block) -> None:
+    rng = np.random.default_rng(701 + bits * 10 + block)
+    E, H, I, K, T = 4, 128, 128, 2, 3
+    pack = 2 if bits == 4 else 1
+    fc1_w = rng.integers(0, 256, size=(E, 2 * I, H // pack), dtype=np.uint8)
+    fc2_w = rng.integers(0, 256, size=(E, H, I // pack), dtype=np.uint8)
+    scale_mag = 0.05 if bits == 4 else 0.003
+    fc1_s = (rng.uniform(-scale_mag, scale_mag, size=(E, 2 * I, H // block))).astype(dtype)
+    fc2_s = (rng.uniform(-scale_mag, scale_mag, size=(E, H, I // block))).astype(dtype)
+    fc1_b = rng.normal(0.0, 0.1, size=(E, 2 * I)).astype(dtype)
+    fc2_b = rng.normal(0.0, 0.1, size=(E, H)).astype(dtype)
+    model = _qmoe_initializer_model(
+        E=E,
+        H=H,
+        I=I,
+        K=K,
+        T=T,
+        bits=bits,
+        block=block,
+        dtype=dtype,
+        fc1_w=fc1_w,
+        fc1_s=fc1_s,
+        fc2_w=fc2_w,
+        fc2_s=fc2_s,
+        fc1_b=fc1_b,
+        fc2_b=fc2_b,
+    )
+    feeds = {
+        "input": rng.normal(0.0, 0.5, size=(T, H)).astype(dtype),
+        "router": rng.normal(0.0, 1.0, size=(T, E)).astype(dtype),
+    }
+    expected = _qmoe_reference_swiglu(
+        feeds["input"],
+        feeds["router"],
+        fc1_w,
+        fc1_s,
+        fc2_w,
+        fc2_s,
+        K=K,
+        bits=bits,
+        block=block,
+        fc1_b=fc1_b,
+        fc2_b=fc2_b,
+    ).astype(dtype)
+    _assert_mlx_claims(model, feeds)
+    out = m.run_mlx(model, feeds)[0]
+    tol = 2e-2 if dtype == np.float16 else 1e-4
+    np.testing.assert_allclose(out, expected, rtol=tol, atol=tol)
+
+
+def test_qmoe_fp32_mixed_magnitude_activation_no_underflow() -> None:
+    """Large activation (1e38) paired with centered-zero weight must not wash out small activation (1e-10)."""
+    E, H, I, K, T, block = 2, 64, 32, 1, 2, 32
+    # Expert 0 FC1 row 0 (gate 0): nibble 0 = 8 (centered 0), nibble 1 = 9 (centered +1), rest = 8 (0).
+    # Scale = 1e10 on block 0 -> dot([1e38, 1e-10, 0, ...], [0, 1e10, 0, ...]) = 1.0!
+    fc1_w = np.full((E, 2 * I, H // 2), 0x88, dtype=np.uint8)
+    fc1_w[0, 0, 0] = 0x98  # low nibble = 8 (0), high nibble = 9 (+1)
+    fc1_s = np.full((E, 2 * I, H // block), 1.0, dtype=np.float32)
+    fc1_s[0, 0, 0] = 1e10
+    # FC2 row 0 col 0 = centered +1 (nibble 0 = 9), scale = 1.0 -> reads SwiGLU output[0] directly.
+    fc2_w = np.full((E, H, I // 2), 0x88, dtype=np.uint8)
+    fc2_w[0, 0, 0] = 0x89  # low nibble = 9 (+1), high nibble = 8 (0)
+    fc2_s = np.full((E, H, I // block), 1.0, dtype=np.float32)
+    model = _qmoe_initializer_model(
+        E=E,
+        H=H,
+        I=I,
+        K=K,
+        T=T,
+        bits=4,
+        block=block,
+        dtype=np.float32,
+        fc1_w=fc1_w,
+        fc1_s=fc1_s,
+        fc2_w=fc2_w,
+        fc2_s=fc2_s,
+    )
+    x = np.zeros((T, H), dtype=np.float32)
+    x[0, 0] = 1e38
+    x[0, 1] = 1e-10
+    x[1, 1] = 1e-10
+    router = np.array([[10.0, 0.0], [10.0, 0.0]], dtype=np.float32)
+    feeds = {"input": x, "router": router}
+    expected = _qmoe_reference_swiglu(
+        x, router, fc1_w, fc1_s, fc2_w, fc2_s, K=K, bits=4, block=block
+    ).astype(np.float32)
+    _assert_mlx_claims(model, feeds)
+    out = m.run_mlx(model, feeds)[0]
+    assert np.all(np.isfinite(out))
+    assert out[0, 0] > 0.5
+    np.testing.assert_allclose(out, expected, rtol=1e-4, atol=1e-5)
+
+
+def test_qmoe_dequant_fallback_prefill_bank_gather_mm() -> None:
+    """When T * K > E on the dequant path, bank dequant + mlx_gather_mm matches reference."""
+    rng = np.random.default_rng(709)
+    E, H, I, K, T, block = 4, 64, 32, 2, 8, 32
+    fc1_w = rng.integers(0, 256, size=(E, 2 * I, H // 2), dtype=np.uint8)
+    fc2_w = rng.integers(0, 256, size=(E, H, I // 2), dtype=np.uint8)
+    # Runtime (non-initializer) FP32 scales force the dequant projection path with T*K = 16 > E = 4.
+    fc1_s = rng.uniform(-0.2, 0.2, size=(E, 2 * I, H // block)).astype(np.float32)
+    fc2_s = rng.uniform(-0.2, 0.2, size=(E, H, I // block)).astype(np.float32)
+    inputs = [
+        m.tensor("input", DT.FLOAT, [T, H]),
+        m.tensor("router", DT.FLOAT, [T, E]),
+        m.tensor("fc1w", DT.UINT8, list(fc1_w.shape)),
+        m.tensor("fc1s", DT.FLOAT, list(fc1_s.shape)),
+        _absent(),
+        m.tensor("fc2w", DT.UINT8, list(fc2_w.shape)),
+        m.tensor("fc2s", DT.FLOAT, list(fc2_s.shape)),
+    ]
+    outputs = [m.tensor("output", DT.FLOAT, [T, H])]
+    attrs = {
+        "k": K,
+        "activation_type": "swiglu",
+        "expert_weight_bits": 4,
+        "normalize_routing_weights": 0,
+        "swiglu_fusion": 1,
+        "swiglu_limit": 7.0,
+        "activation_alpha": 1.702,
+        "activation_beta": 1.0,
+        "block_size": block,
+    }
+    model = m.make_model("QMoE", inputs, outputs, domain="com.microsoft", attributes=attrs, opset=17)
+    feeds = {
+        "input": rng.normal(0.0, 0.5, size=(T, H)).astype(np.float32),
+        "router": rng.normal(0.0, 1.0, size=(T, E)).astype(np.float32),
+        "fc1w": fc1_w,
+        "fc1s": fc1_s,
+        "fc2w": fc2_w,
+        "fc2s": fc2_s,
+    }
+    expected = _qmoe_reference_swiglu(
+        feeds["input"], feeds["router"], fc1_w, fc1_s, fc2_w, fc2_s, K=K, bits=4, block=block
+    ).astype(np.float32)
+    _assert_mlx_claims(model, feeds)
+    out = m.run_mlx(model, feeds)[0]
+    np.testing.assert_allclose(out, expected, rtol=1e-4, atol=1e-4)
+
+
+
 

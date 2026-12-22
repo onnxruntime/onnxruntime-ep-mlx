@@ -246,6 +246,9 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let mut out_lengths = Vec::with_capacity(lengths.len());
     let mut all_indices = VectorArray::new();
     let mut all_counts = VectorArray::new();
+    let skip_state_scatter = ctx.can_skip_scattered_cache(&n.inputs[12], n.outputs.get(2))?;
+    let mut state_patch_rows: Vec<usize> = Vec::new();
+    let mut state_patch_chunks = VectorArray::new();
     for (b, (&old, bounds)) in past.iter().zip(cum.windows(2)).enumerate() {
         let start = bounds[0] as i32;
         let end = bounds[1] as i32;
@@ -287,6 +290,11 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         if rows == 0 {
             continue;
         }
+        if total > positions {
+            return Err(format!(
+                "PackedSparseAttentionIndexer: total sequence length {total} exceeds RoPE cache positions {positions}"
+            ));
+        }
         let b_i = b as i32;
         let rope = if rope_shape.len() == 3 {
             let cos = slice(ctx, cos, &[b_i, 0, 0], &[b_i + 1, positions, rotary])?;
@@ -322,25 +330,33 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
                 &[b_i + 1, count, head],
             )?);
         }
+        let mut closed_stored_rows: Option<mlx::mlx_array> = None;
         if closed > 0 {
             let completed = slice(ctx, raw, &[0, 0], &[closed * ratio, head])?;
             let completed = ctx.astype(completed, F32)?;
             let completed = ctx.reshape(completed, &[closed, ratio, head])?;
             let pooled =
                 ctx.emit(|res, st| unsafe { mlx::mlx_mean_axis(res, completed, 1, true, st) })?;
-            let indices = (old_blocks..blocks)
-                .map(|p| (p * ratio).min(positions - 1))
-                .collect::<Vec<_>>();
+            let indices = (old_blocks..blocks).map(|p| p * ratio).collect::<Vec<_>>();
             let indices = i32_host_array(ctx, &indices);
             let rotated = normalize_rotate(ctx, pooled, k_norm, rope, indices, epsilon)?;
             let stored = ctx.astype(rotated, ctx.dtype_of(state))?;
-            let stored = ctx.reshape(stored, &[1, closed, head])?;
-            state = ctx.slice_update(
-                state,
-                stored,
-                &[b_i, old_blocks, 0],
-                &[b_i + 1, blocks, head],
-            )?;
+            if skip_state_scatter {
+                let stored_rows = ctx.reshape(stored, &[closed, head])?;
+                for blk in old_blocks..blocks {
+                    state_patch_rows.push(b * state_capacity as usize + blk as usize);
+                }
+                state_patch_chunks.append(stored_rows);
+                closed_stored_rows = Some(stored_rows);
+            } else {
+                let stored = ctx.reshape(stored, &[1, closed, head])?;
+                state = ctx.slice_update(
+                    state,
+                    stored,
+                    &[b_i, old_blocks, 0],
+                    &[b_i + 1, blocks, head],
+                )?;
+            }
             for block in 0..closed {
                 let completion = (block + 1) * ratio - old_tail - 1;
                 if completion >= count {
@@ -358,16 +374,40 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         }
         let query_rows = slice(ctx, query, &[start, 0], &[end, heads * head])?;
         let query_rows = ctx.reshape(query_rows, &[rows, heads, head])?;
-        let indices = (old..total)
-            .map(|p| p.min(positions - 1))
-            .collect::<Vec<_>>();
+        let indices = (old..total).collect::<Vec<_>>();
         let indices = i32_host_array(ctx, &indices);
         let query_rows = normalize_rotate(ctx, query_rows, q_norm, rope, indices, epsilon)?;
-        let keys = slice(ctx, state, &[b_i, 0, 0], &[b_i + 1, blocks, head])?;
-        let keys = ctx.reshape(keys, &[blocks, head])?;
+        let keys = if let Some(stored_rows) = closed_stored_rows {
+            if old_blocks == 0 {
+                stored_rows
+            } else {
+                let prev = slice(ctx, state, &[b_i, 0, 0], &[b_i + 1, old_blocks, head])?;
+                let prev = ctx.reshape(prev, &[old_blocks, head])?;
+                concat2(ctx, prev, stored_rows, 0)?
+            }
+        } else {
+            let keys = slice(ctx, state, &[b_i, 0, 0], &[b_i + 1, blocks, head])?;
+            ctx.reshape(keys, &[blocks, head])?
+        };
         let [indices, counts] = select(ctx, query_rows, keys, old, ratio, budget, scale)?;
         all_indices.append(indices);
         all_counts.append(counts);
+    }
+    if skip_state_scatter {
+        let patches = if state_patch_rows.is_empty() {
+            ctx.zeros(&[0, head], ctx.dtype_of(state))?
+        } else {
+            ctx.emit(|res, st| unsafe {
+                mlx::mlx_concatenate_axis(res, state_patch_chunks.as_raw(), 0, st)
+            })?
+        };
+        state = ctx.write_back_input_patches(
+            &n.inputs[12],
+            state,
+            patches,
+            &state_patch_rows,
+            n.outputs.get(2),
+        )?;
     }
     let indices = if tokens > 0 {
         ctx.emit(|res, st| unsafe { mlx::mlx_concatenate_axis(res, all_indices.as_raw(), 0, st) })?

@@ -1635,7 +1635,7 @@ fn engram_gate_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
     };
 
     let dtype = ctx.dtype_of(key);
-    if *batch == 0 || *rows == 0 || *branches == 0 || *hidden == 0 {
+    if *branches == 0 || *hidden == 0 {
         let empty = ctx.zeros(&shape, dtype)?;
         ctx.bind(&n.outputs[0], empty);
         if has_normed_out {
@@ -1668,7 +1668,11 @@ fn engram_gate_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
             let x_scaled = divide(ctx, x, row_scale)?;
             let sq = mul(ctx, x_scaled, x_scaled)?;
             let mean_sq = ctx.emit(|out, s| unsafe { mlx::mlx_mean_axis(out, sq, -1, true, s) })?;
-            let denom = sqrt(ctx, mean_sq)?;
+            let eps_arr = ctx.scalar_f32(eps);
+            let eps_over_scale = divide(ctx, eps_arr, row_scale)?;
+            let eps_scaled = divide(ctx, eps_over_scale, row_scale)?;
+            let mean_sq_plus_eps = add(ctx, mean_sq, eps_scaled)?;
+            let denom = sqrt(ctx, mean_sq_plus_eps)?;
             let safe_norm = divide(ctx, x_scaled, denom)?;
             ctx.where_(need_rescale, safe_norm, fast)?
         };

@@ -3820,6 +3820,7 @@ fn qmoe_gather_dequant_projection(
     bits: i64,
 ) -> Result<mlx::mlx_array, MlxError> {
     let ws = ctx.shape_of(raw); // [E, out_dim, packed_k]
+    let e = ws[0];
     let out_dim = ws[1];
     let packed_k = ws[2];
     let is = ctx.shape_of(indices); // [T, K]
@@ -3827,8 +3828,36 @@ fn qmoe_gather_dequant_projection(
     let k_top = is[1];
     let k_dim = packed_k * (8 / bits as i32);
     let blocks = k_dim / block as i32;
-    let rows = t * k_top * out_dim;
+    let x_f = ctx.astype(x, mlx::mlx_dtype__MLX_FLOAT32)?;
 
+    if i64::from(t) * i64::from(k_top) > i64::from(e) {
+        // When T * K > E (e.g. prefill), dequantize the expert bank once ([E, out_dim, k_dim])
+        // and use mlx_gather_mm rather than duplicating experts per token/slot.
+        let rows = e * out_dim;
+        let w2d = ctx.reshape(raw, &[rows, packed_k])?;
+        let q = if bits == 4 {
+            unpack_nibbles(ctx, w2d)?
+        } else {
+            w2d
+        };
+        let qf = ctx.astype(q, mlx::mlx_dtype__MLX_FLOAT32)?;
+        let zp = f32(ctx, (1u32 << (bits - 1)) as f32);
+        let centered = sub(ctx, qf, zp)?;
+        let sc2d = ctx.reshape(scales_raw, &[rows, blocks])?;
+        let sc2d = ctx.astype(sc2d, mlx::mlx_dtype__MLX_FLOAT32)?;
+        let sc_full = broadcast_blocks(ctx, sc2d, rows, blocks, block as i32)?;
+        let deq = mul(ctx, centered, sc_full)?;
+        let w_f = ctx.reshape(deq, &[e, out_dim, k_dim])?;
+        let w_t = ctx.transpose(w_f, &[0, 2, 1])?;
+        let none = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
+        return ctx.emit(|res, stream| unsafe {
+            mlx::mlx_gather_mm(res, x_f, w_t, none, indices, false, stream)
+        });
+    }
+
+    let rows = t * k_top * out_dim;
     let w_sel =
         ctx.emit(|res, stream| unsafe { mlx::mlx_take_axis(res, raw, indices, 0, stream) })?;
     let w2d = ctx.reshape(w_sel, &[rows, packed_k])?;
@@ -3849,7 +3878,6 @@ fn qmoe_gather_dequant_projection(
     let deq = mul(ctx, centered, sc_full)?;
     let w_f = ctx.reshape(deq, &[t, k_top, out_dim, k_dim])?;
     let w_t = ctx.transpose(w_f, &[0, 1, 3, 2])?;
-    let x_f = ctx.astype(x, mlx::mlx_dtype__MLX_FLOAT32)?;
     ctx.matmul(x_f, w_t)
 }
 
@@ -3869,21 +3897,20 @@ fn qmoe_gather_projection(
     let ws = ctx.shape_of(raw);
     let k_dim = ws.get(2).copied().unwrap_or(0) * (8 / bits as i32);
     let k_factor = (k_dim.max(1) as f32) * ((1u32 << bits) as f32);
-    const ACT_RESCALE_THRESHOLD: f32 = 1e6;
+    const ACT_SAFE_THRESHOLD: f32 = 1e6;
     // Affine `mlx_gather_qmm` forms `offsets = -midpoint * scales` and accumulates
     // `sum_block(x) * offsets` separately from `sum_block(x * q) * scales`. Large finite scales
     // or large FP32/BF16 activations can overflow intermediate sums to +/-inf -> NaN even when
     // centered weights are zero. For FP16 inputs with native-safe scales, internal FP32
     // accumulation cannot overflow; for FP32/BF16 we bound constant scales against `k_dim` and
-    // rescale rows whose max-abs exceeds `ACT_RESCALE_THRESHOLD`, falling back to O(T*K) gathered
-    // centered dequantize + matmul when scales exceed the safe bound.
-    let fp32_max = f32::MAX / (k_factor * ACT_RESCALE_THRESHOLD);
+    // route rows whose finite max-abs exceeds `ACT_SAFE_THRESHOLD` to centered dequantization so
+    // mixed-magnitude rows (e.g. `[1e38, 1e-10]`) never lose small activations to rescaling.
+    let fp32_max = f32::MAX / (k_factor * ACT_SAFE_THRESHOLD);
     let (native_max, native_tag) = match dtype {
         mlx::mlx_dtype__MLX_FLOAT16 => (65504.0f32, "fp16"),
-        mlx::mlx_dtype__MLX_BFLOAT16 => (
-            3.389_531_3e38_f32 / (k_factor * ACT_RESCALE_THRESHOLD),
-            "bf16",
-        ),
+        mlx::mlx_dtype__MLX_BFLOAT16 => {
+            (3.389_531_3e38_f32 / (k_factor * ACT_SAFE_THRESHOLD), "bf16")
+        }
         _ => (fp32_max, "fp32"),
     };
     let native_safe = qmoe_gather_scales_safe(
@@ -3899,10 +3926,6 @@ fn qmoe_gather_projection(
         || ctx.dtype_of(scales_raw) == mlx::mlx_dtype__MLX_FLOAT16
         || qmoe_gather_scales_safe(ctx, &n.inputs[scale], bits, block, k_dim, fp32_max, "fp32")?;
     let mut output = if fp32_safe {
-        let raw_c = ctx.contiguous(raw)?;
-        let codes = ctx.emit(|res, stream| unsafe {
-            mlx::mlx_view(res, raw_c, mlx::mlx_dtype__MLX_UINT32, stream)
-        })?;
         let qmm_dtype = if native_safe {
             dtype
         } else {
@@ -3913,67 +3936,211 @@ fn qmoe_gather_projection(
         } else {
             x
         };
-        let (x_qmm, row_scale_back) = if qmm_dtype != mlx::mlx_dtype__MLX_FLOAT16 {
+        let large_act_mask = if qmm_dtype != mlx::mlx_dtype__MLX_FLOAT16 {
             let x_abs = ctx.unary(mlx::mlx_abs, x_qmm)?;
             let max_abs =
                 ctx.emit(|res, stream| unsafe { mlx::mlx_max_axis(res, x_abs, -1, true, stream) })?;
             let finite_max = ctx.unary(mlx::mlx_isfinite, max_abs)?;
-            let thresh_s = f32(ctx, ACT_RESCALE_THRESHOLD);
+            let thresh_s = f32(ctx, ACT_SAFE_THRESHOLD);
             let thresh = ctx.astype(thresh_s, qmm_dtype)?;
             let large_max = ctx.binary(mlx::mlx_greater, max_abs, thresh)?;
-            let need_rescale = ctx.binary(mlx::mlx_logical_and, finite_max, large_max)?;
-            let one_s = f32(ctx, 1.0);
-            let one = ctx.astype(one_s, qmm_dtype)?;
-            let row_scale = ctx.where_(need_rescale, max_abs, one)?;
-            let x_div = ctx.binary(mlx::mlx_divide, x_qmm, row_scale)?;
-            let x_safe = ctx.where_(need_rescale, x_div, x_qmm)?;
-            (x_safe, Some((need_rescale, row_scale)))
+            Some(ctx.binary(mlx::mlx_logical_and, finite_max, large_max)?)
         } else {
-            (x_qmm, None)
+            None
         };
-        let scales = ctx.astype(scales_raw, qmm_dtype)?;
-        let midpoint = f32(ctx, -((1u32 << (bits - 1)) as f32));
-        let midpoint = ctx.astype(midpoint, qmm_dtype)?;
-        let offsets = mul(ctx, scales, midpoint)?;
-        let group_size = mlx::mlx_optional_int_ {
-            value: block as i32,
-            has_value: true,
-        };
-        let bit_width = mlx::mlx_optional_int_ {
-            value: bits as i32,
-            has_value: true,
-        };
-        let none = mlx::mlx_array {
-            ctx: std::ptr::null_mut(),
-        };
-        let out = ctx.emit(|res, stream| unsafe {
-            mlx::mlx_gather_qmm(
-                res,
-                x_qmm,
-                codes,
-                scales,
-                offsets,
-                none,
-                indices,
-                true,
-                group_size,
-                bit_width,
-                c"affine".as_ptr(),
-                none,
-                false,
-                stream,
-            )
-        })?;
-        let out = if let Some((need_rescale, row_scale)) = row_scale_back {
-            let out_scaled = mul(ctx, out, row_scale)?;
-            ctx.where_(need_rescale, out_scaled, out)?
+        let eager_use_dequant = if let Some(mask) = large_act_mask
+            && !ctx.is_capturing()
+        {
+            let any_large =
+                ctx.emit(|res, stream| unsafe { mlx::mlx_any(res, mask, false, stream) })?;
+            if unsafe { mlx::mlx_array_eval(any_large) } == 0 {
+                let mut flag = false;
+                unsafe { mlx::mlx_array_item_bool(&mut flag, any_large) == 0 && flag }
+            } else {
+                false
+            }
         } else {
-            out
+            false
         };
-        if qmm_dtype != dtype {
-            ctx.astype(out, dtype)?
+        if eager_use_dequant {
+            let out =
+                qmoe_gather_dequant_projection(ctx, raw, scales_raw, x, indices, block, bits)?;
+            if dtype != mlx::mlx_dtype__MLX_FLOAT32 {
+                ctx.astype(out, dtype)?
+            } else {
+                out
+            }
         } else {
-            out
+            let raw_c = ctx.contiguous(raw)?;
+            let codes = ctx.emit(|res, stream| unsafe {
+                mlx::mlx_view(res, raw_c, mlx::mlx_dtype__MLX_UINT32, stream)
+            })?;
+            let scale_ref = &n.inputs[scale];
+            let const_scales = scale_ref.constant || scale_ref.source == Src::Initializer;
+            let dt_tag = match qmm_dtype {
+                mlx::mlx_dtype__MLX_FLOAT16 => "f16",
+                mlx::mlx_dtype__MLX_BFLOAT16 => "bf16",
+                _ => "f32",
+            };
+            let build_host_scaled = |ctx: &mut TranslationContext,
+                                     multiplier: f32|
+             -> Result<Option<Array>, MlxError> {
+                let Ok(host) = ctx.raw_host(scale_ref) else {
+                    return Ok(None);
+                };
+                if host.count == 0 || host.data.is_null() {
+                    return Ok(None);
+                }
+                let shape: Vec<i32> = host.shape.iter().map(|&d| d as i32).collect();
+                let values: Vec<f32> = match host.dtype {
+                    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+                        unsafe { matmulnbits_host_values::<u16>(host.data, host.count) }
+                            .map(|v| half::f16::from_bits(v).to_f32() * multiplier)
+                            .collect()
+                    }
+                    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
+                        unsafe { matmulnbits_host_values::<u16>(host.data, host.count) }
+                            .map(|v| half::bf16::from_bits(v).to_f32() * multiplier)
+                            .collect()
+                    }
+                    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+                        unsafe { matmulnbits_host_values::<f32>(host.data, host.count) }
+                            .map(|v| v * multiplier)
+                            .collect()
+                    }
+                    _ => return Ok(None),
+                };
+                let (bytes_u16, bytes_f32, onnx_dt) = match qmm_dtype {
+                    mlx::mlx_dtype__MLX_FLOAT16 => (
+                        values
+                            .iter()
+                            .map(|&v| half::f16::from_f32(v).to_bits())
+                            .collect::<Vec<u16>>(),
+                        Vec::new(),
+                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    ),
+                    mlx::mlx_dtype__MLX_BFLOAT16 => (
+                        values
+                            .iter()
+                            .map(|&v| half::bf16::from_f32(v).to_bits())
+                            .collect::<Vec<u16>>(),
+                        Vec::new(),
+                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+                    ),
+                    _ => (
+                        Vec::new(),
+                        values,
+                        ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    ),
+                };
+                let bytes: &[u8] = if !bytes_u16.is_empty() {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            bytes_u16.as_ptr().cast(),
+                            std::mem::size_of_val(bytes_u16.as_slice()),
+                        )
+                    }
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            bytes_f32.as_ptr().cast(),
+                            std::mem::size_of_val(bytes_f32.as_slice()),
+                        )
+                    }
+                };
+                let arr = if scale_ref.source == Src::Initializer {
+                    ctx.derived_initializer_array(scale_ref, bytes, &shape, onnx_dt)?
+                } else {
+                    Array::from_data(bytes.as_ptr().cast(), &shape, qmm_dtype)
+                };
+                Ok(Some(arr))
+            };
+            let scales = if ctx.dtype_of(scales_raw) == qmm_dtype {
+                scales_raw
+            } else if const_scales {
+                let key = format!("{}#qmoe_scales_{dt_tag}", scale_ref.cache_key());
+                if let Some(cached) = ctx.cache_get(&key) {
+                    cached
+                } else if let Some(arr) = build_host_scaled(ctx, 1.0)? {
+                    ctx.build_cached(key, crate::resources::Class::Weights, |_| Ok(arr))?
+                } else {
+                    ctx.astype(scales_raw, qmm_dtype)?
+                }
+            } else {
+                ctx.astype(scales_raw, qmm_dtype)?
+            };
+            let midpoint_val = -((1u32 << (bits - 1)) as f32);
+            let offsets = if const_scales {
+                let key = format!("{}#qmoe_offsets_b{bits}_{dt_tag}", scale_ref.cache_key());
+                if let Some(cached) = ctx.cache_get(&key) {
+                    cached
+                } else if let Some(arr) = build_host_scaled(ctx, midpoint_val)? {
+                    ctx.build_cached(key, crate::resources::Class::Weights, |_| Ok(arr))?
+                } else {
+                    let midpoint = f32(ctx, midpoint_val);
+                    let midpoint = ctx.astype(midpoint, qmm_dtype)?;
+                    mul(ctx, scales, midpoint)?
+                }
+            } else {
+                let midpoint = f32(ctx, midpoint_val);
+                let midpoint = ctx.astype(midpoint, qmm_dtype)?;
+                mul(ctx, scales, midpoint)?
+            };
+            let group_size = mlx::mlx_optional_int_ {
+                value: block as i32,
+                has_value: true,
+            };
+            let bit_width = mlx::mlx_optional_int_ {
+                value: bits as i32,
+                has_value: true,
+            };
+            let none = mlx::mlx_array {
+                ctx: std::ptr::null_mut(),
+            };
+            let x_for_qmm = if let Some(mask) = large_act_mask
+                && ctx.is_capturing()
+            {
+                let zero_f = f32(ctx, 0.0);
+                let zero = ctx.astype(zero_f, qmm_dtype)?;
+                ctx.where_(mask, zero, x_qmm)?
+            } else {
+                x_qmm
+            };
+            let mut out = ctx.emit(|res, stream| unsafe {
+                mlx::mlx_gather_qmm(
+                    res,
+                    x_for_qmm,
+                    codes,
+                    scales,
+                    offsets,
+                    none,
+                    indices,
+                    true,
+                    group_size,
+                    bit_width,
+                    c"affine".as_ptr(),
+                    none,
+                    false,
+                    stream,
+                )
+            })?;
+            if let Some(mask) = large_act_mask
+                && ctx.is_capturing()
+            {
+                let deq =
+                    qmoe_gather_dequant_projection(ctx, raw, scales_raw, x, indices, block, bits)?;
+                let deq = if qmm_dtype != mlx::mlx_dtype__MLX_FLOAT32 {
+                    ctx.astype(deq, qmm_dtype)?
+                } else {
+                    deq
+                };
+                out = ctx.where_(mask, deq, out)?;
+            }
+            if qmm_dtype != dtype {
+                ctx.astype(out, dtype)?
+            } else {
+                out
+            }
         }
     } else {
         let out = qmoe_gather_dequant_projection(ctx, raw, scales_raw, x, indices, block, bits)?;

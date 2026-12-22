@@ -4186,7 +4186,7 @@ impl<'a> TranslationContext<'a> {
             std::env::var("ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(20)
+                .unwrap_or(0)
         });
         // Only stream during eager small-T decode (never while tracing compiled closures) so
         // mid-translation `mlx_async_eval` overlaps CPU translation behind GPU work without
