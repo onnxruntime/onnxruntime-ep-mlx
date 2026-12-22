@@ -2069,7 +2069,8 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
     const bool pow2 = (p.block_size & bmask) == 0u;
     const uint bshift = ctz(p.block_size);
 
-    bool has_any = false;
+    bool saw_valid = false;
+    bool has_finite = false;
     float maximum = -INFINITY;
     float sum = 0.0f;
     float4 o0 = float4(0.0f);
@@ -2105,11 +2106,12 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
         #pragma unroll
         for (uint t = 0u; t < 8u; ++t) {
             if (!smem_valid[t]) continue;
+            saw_valid = true;
             float score = dot(q0, float4(smem_k[t][lane]))
                         + dot(q1, float4(smem_k[t][lane + 32u]));
             score = simd_sum(score) * p.scale;
-            if (isnan(score) || isnan(maximum)) {
-                has_any = true;
+            if (isnan(score) || score == INFINITY || isnan(maximum)) {
+                has_finite = true;
                 maximum = NAN;
                 sum = NAN;
                 o0 = float4(NAN);
@@ -2117,8 +2119,8 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
             } else if (score == -INFINITY) {
                 o0 += 0.0f * float4(smem_v[t][lane]);
                 o1 += 0.0f * float4(smem_v[t][lane + 32u]);
-            } else if (!has_any) {
-                has_any = true;
+            } else if (!has_finite) {
+                has_finite = true;
                 maximum = score;
                 sum = 1.0f;
                 o0 += float4(smem_v[t][lane]);
@@ -2142,20 +2144,25 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
     if (p.partitions == 1u) {
         device half4* dst4 = reinterpret_cast<device half4*>(direct_out)
             + (size_t(row) * 16u + h) * 64u;
-        if (sum != 0.0f) {
+        if (!saw_valid) {
+            dst4[lane] = half4(0.0h);
+            dst4[lane + 32u] = half4(0.0h);
+        } else if (!has_finite) {
+            dst4[lane] = half4(NAN);
+            dst4[lane + 32u] = half4(NAN);
+        } else {
             const float inv = 1.0f / sum;
             dst4[lane] = half4(o0 * inv);
             dst4[lane + 32u] = half4(o1 * inv);
-        } else {
-            dst4[lane] = half4(0.0h);
-            dst4[lane + 32u] = half4(0.0h);
         }
         return;
     }
 
     const size_t p_idx = (size_t(h) * p.nq + row) * p.partitions + part;
     if (lane == 0u) {
-        partial_sums[p_idx] = sum;
+        // Negative sentinel (-1.0f) encodes an empty partition; 0.0f encodes a nonempty
+        // partition whose selected logits were all -INFINITY (with 0 * V accumulated in partials).
+        partial_sums[p_idx] = saw_valid ? sum : -1.0f;
         partial_maxima[p_idx] = maximum;
     }
     device float4* dst_p4 = reinterpret_cast<device float4*>(partials) + p_idx * 64u;
@@ -2179,37 +2186,52 @@ kernel void ort_qwen4_sparse_attn_gqa8_reduce(
 
     const size_t base = (size_t(h) * p.nq + row) * p.partitions;
     float peak = -INFINITY;
-    bool any_valid = false;
+    bool any_selected = false;
+    bool any_mass = false;
     for (uint i = 0u; i < p.partitions; ++i) {
         const float ps = partial_sums[base + i];
-        if (ps != 0.0f) {
-            const float pm = partial_maxima[base + i];
-            if (!any_valid) {
-                peak = pm;
-            } else if (isnan(peak) || isnan(pm)) {
-                peak = NAN;
-            } else {
-                peak = max(peak, pm);
+        if (!(ps < 0.0f)) {
+            any_selected = true;
+            if (!(ps <= 0.0f)) {
+                const float pm = partial_maxima[base + i];
+                if (!any_mass) {
+                    peak = pm;
+                } else if (isnan(peak) || isnan(pm)) {
+                    peak = NAN;
+                } else {
+                    peak = max(peak, pm);
+                }
+                any_mass = true;
             }
-            any_valid = true;
-        }
-    }
-    float mass = 0.0f;
-    float4 acc = float4(0.0f);
-    if (any_valid) {
-        const device float4* p4 = reinterpret_cast<const device float4*>(partials);
-        for (uint i = 0u; i < p.partitions; ++i) {
-            const float ps = partial_sums[base + i];
-            if (ps == 0.0f) continue;
-            const float m = partial_maxima[base + i];
-            const float f = (m == peak && isfinite(m)) ? 1.0f : fast::exp(m - peak);
-            mass += ps * f;
-            acc += f * p4[(base + i) * 64u + tid];
         }
     }
     device half4* dst4 = reinterpret_cast<device half4*>(out)
         + (size_t(row) * 16u + h) * 64u;
-    dst4[tid] = (mass != 0.0f) ? half4(acc / mass) : half4(0.0h);
+    if (!any_selected) {
+        dst4[tid] = half4(0.0h);
+        return;
+    }
+    if (!any_mass) {
+        dst4[tid] = half4(NAN);
+        return;
+    }
+    float mass = 0.0f;
+    float4 acc = float4(0.0f);
+    const device float4* p4 = reinterpret_cast<const device float4*>(partials);
+    for (uint i = 0u; i < p.partitions; ++i) {
+        const float ps = partial_sums[base + i];
+        if (ps < 0.0f) continue;
+        if (ps == 0.0f) {
+            // Preserve zero-weight numerator contributions (e.g., 0 * Inf/NaN = NaN).
+            acc += p4[(base + i) * 64u + tid];
+            continue;
+        }
+        const float m = partial_maxima[base + i];
+        const float f = (m == peak && isfinite(m)) ? 1.0f : fast::exp(m - peak);
+        mass += ps * f;
+        acc += f * p4[(base + i) * 64u + tid];
+    }
+    dst4[tid] = half4(acc / mass);
 }
 
 // ============================================================================

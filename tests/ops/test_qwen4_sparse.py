@@ -1754,7 +1754,11 @@ def test_qwen4_qsa_overflow_nan_ordering_multichunk_and_dispatch(monkeypatch, tm
     env["ORT_MLX_QWEN4_SPARSE_DIRECT"] = "1"
     env["ORT_MLX_QWEN4_SPARSE_GQA8"] = "1"
     env["ORT_MLX_QWEN4_FUSED_QSA"] = "1"
-    env["PYTHONPATH"] = f"{os.path.dirname(__file__)}:{os.path.dirname(os.path.dirname(__file__))}"
+    test_dirs = [os.path.dirname(__file__), os.path.dirname(os.path.dirname(__file__))]
+    existing_pp = env.get("PYTHONPATH")
+    if existing_pp:
+        test_dirs.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(test_dirs)
     code = (
         "import os, numpy as np, onnxruntime as ort, onnx_ir as ir, test_qwen4_sparse as t, _models as m; "
         "ort.register_execution_provider_library('MLXExecutionProvider', os.environ['ONNXRUNTIME_MLX_EP_LIB']); "
@@ -1802,6 +1806,7 @@ def _ep_and_host_support_metal4_nax() -> bool:
     import os
     import platform
     import re
+    import subprocess
 
     ver_str = platform.mac_ver()[0]
     try:
@@ -1816,12 +1821,17 @@ def _ep_and_host_support_metal4_nax() -> bool:
     with open(ep_lib, "rb") as fh:
         if b"ort_qwen4_sparse_attn_gqa8_partials" not in fh.read():
             return False
+    # Probe Apple GPU family/tier directly from IOKit (no dependency on optional Python mlx).
     try:
-        import mlx.core as mx  # type: ignore[import-not-found]
-    except Exception:
+        ioreg = subprocess.run(
+            ["ioreg", "-r", "-c", "AGXAccelerator", "-d", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
         return False
-    arch = str(mx.metal.device_info().get("architecture", ""))
-    match = re.search(r"(?:^|_)g(\d+)([A-Za-z])$", arch)
+    match = re.search(r'"MetalPluginClassName"\s*=\s*"AGXG(\d+)([A-Za-z])Device"', ioreg.stdout)
     if not match:
         return False
     gen = int(match.group(1))
@@ -1934,6 +1944,197 @@ def test_qwen4_sparse_attn_repeated_neg_inf_and_post_dot_scale(monkeypatch):
     )
     run_case(
         3,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "0",
+        },
+    )
+
+
+def test_qwen4_qsa_rope_bounds_error_when_past_plus_rows_exceeds_cos_cache(monkeypatch):
+    """Fused QSA must reject past + rows > cos_cache.shape[0] instead of silently clamping."""
+    heads, head, rotary, ratio, cap, budget = 4, 128, 32, 4, 8, 8
+    old, rows, positions = 4, 4, 6  # past + rows = 8 > positions = 6
+    state = np.zeros((1, cap, head), dtype=np.float16)
+    buf = np.zeros((1, 2 * ratio - 1, head), dtype=np.float16)
+    feeds = dict(
+        query=np.zeros((rows, heads * head), dtype=np.float16),
+        key=np.zeros((rows, head), dtype=np.float16),
+        qnorm=np.ones((head,), dtype=np.float16),
+        knorm=np.ones((head,), dtype=np.float16),
+        cos=np.ones((positions, rotary), dtype=np.float16),
+        sin=np.zeros((positions, rotary), dtype=np.float16),
+        cum=np.array([0, rows], np.int32),
+        past=np.array([old], np.int32),
+        state=state,
+        buffer=buf,
+        lengths=np.array([[old // ratio, old % ratio]], np.int32),
+    )
+    in_names = [
+        "query",
+        "key",
+        "qnorm",
+        "knorm",
+        "cos",
+        "sin",
+        "cum",
+        "past",
+        "",
+        "",
+        "",
+        "",
+        "state",
+        "buffer",
+        "",
+        "lengths",
+    ]
+    attrs = dict(
+        policy_mode="qsa",
+        compress_ratio=ratio,
+        state_capacity=cap,
+        token_budget=budget,
+        epsilon=1e-6,
+    )
+    for fused in ("1", "0"):
+        ins = [_input(name, feeds[name]) if name else ir.Value(name="") for name in in_names]
+        outs = [
+            m.tensor("indices", ir.DataType.INT32, [rows, budget + ratio - 1]),
+            m.tensor("counts", ir.DataType.INT32, [rows]),
+            _input("present", state),
+            _input("tail", buf),
+            ir.Value(name=""),
+            _input("new_lengths", feeds["lengths"]),
+        ]
+        monkeypatch.setenv("ORT_MLX_QWEN4_FUSED_QSA", fused)
+        with pytest.raises(Exception, match="RoPE cache positions"):
+            _session("PackedSparseAttentionIndexer", ins, outs, attrs).run(None, feeds)
+
+
+def test_qwen4_sparse_attn_nonfinite_and_empty_edge_cases(monkeypatch):
+    """Verify sparse attention edge-case semantics across GQA-8 (nq=4, nq=17) and sparse_qwen4
+    (fused and two-pass):
+    - Row 0: empty selection (count=0) -> 0.0
+    - Row 1: nonempty all -inf scores -> NaN (0/0)
+    - Row 2: +inf score via finite overflow (q=2, k=1, scale=3e38) -> NaN
+    - Row 3: zero-mass partition with -inf score and +inf value merged with finite partition -> NaN
+    """
+    heads, kv_heads, head, block, past = 16, 2, 256, 256, 64
+
+    def run_case(nq, capacity, env_overrides):
+        for k_env, v_env in env_overrides.items():
+            monkeypatch.setenv(k_env, v_env)
+        q = np.full((nq, heads * head), 2.0, dtype=np.float16)
+        k = np.zeros((nq, kv_heads * head), dtype=np.float16)
+        v = np.zeros((nq, kv_heads * head), dtype=np.float16)
+        kc = np.zeros((2, block, kv_heads, head), dtype=np.float16)
+        vc = np.zeros((2, block, kv_heads, head), dtype=np.float16)
+        table = np.array([[1, 0]], dtype=np.int32)
+        # Slot 0: k=-1 -> score = -inf, v = 1.0
+        kc[table[0, 0], 0] = np.float16(-1.0)
+        vc[table[0, 0], 0] = np.float16(1.0)
+        # Slot 1: k=+1 -> score = +inf, v = 0.5
+        kc[table[0, 0], 1] = np.float16(1.0)
+        vc[table[0, 0], 1] = np.float16(0.5)
+        # Slot 2: k=0 -> score = 0.0, v = 0.75
+        kc[table[0, 0], 2] = np.float16(0.0)
+        vc[table[0, 0], 2] = np.float16(0.75)
+        # Slot 3: k=-1 -> score = -inf, v = +inf (0 * inf = NaN)
+        kc[table[0, 0], 3] = np.float16(-1.0)
+        vc[table[0, 0], 3] = np.float16(np.inf)
+
+        ids = np.full((nq, capacity), -1, dtype=np.int32)
+        counts = np.zeros((nq,), dtype=np.int32)
+        # Row 0: empty selection
+        counts[0] = 0
+        # Row 1: nonempty all -inf scores
+        ids[1, :2] = [0, 0]
+        counts[1] = 2
+        # Row 2: +inf score via finite overflow
+        ids[2, :2] = [1, 2]
+        counts[2] = 2
+        # Row 3: finite-v -inf at j=0, +inf-v -inf at j=1..7, finite score+v at j=8.
+        # In both contiguous-8 (GQA-8) and strided-8/32 (sparse_qwen4) partitionings, the
+        # finite-mass partition has purely finite values while another zero-mass partition has 0*inf.
+        ids[3, :8] = [0] + [3] * 7
+        ids[3, 8] = 2
+        counts[3] = 9
+
+        feeds = dict(
+            q=q,
+            k=k,
+            v=v,
+            kc=kc,
+            vc=vc,
+            cum=np.array([0, nq], np.int32),
+            past=np.array([past], np.int32),
+            table=table,
+            ids=ids,
+            counts=counts,
+            cos=np.ones((past + nq + 4, head // 2), np.float16),
+            sin=np.zeros((past + nq + 4, head // 2), np.float16),
+            metadata=np.array([nq, 0, capacity, 0, capacity], np.int32),
+        )
+        names = (
+            "q",
+            "k",
+            "v",
+            "kc",
+            "vc",
+            "cum",
+            "past",
+            "table",
+            "",
+            "ids",
+            "counts",
+            "",
+            "",
+            "",
+            "cos",
+            "sin",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "metadata",
+        )
+        inputs = [_input(n, feeds[n]) if n else ir.Value(name="") for n in names]
+        outputs = [_input("out", q), _input("pk", kc), _input("pv", vc)]
+        attrs = dict(
+            num_heads=heads,
+            kv_num_heads=kv_heads,
+            attention_mode="selected_only",
+            selected_kv_source="main",
+            is_causal=1,
+            do_rotary=0,
+            scale=3e38,
+        )
+        out = _session("SparsePagedAttention", inputs, outputs, attrs).run(None, feeds)[0]
+        np.testing.assert_array_equal(out[0], np.zeros(heads * head, dtype=np.float16))
+        assert np.all(np.isnan(out[1])), "nonempty all -inf selection must return NaN"
+        assert np.all(np.isnan(out[2])), "+inf score via finite overflow must return NaN"
+        assert np.all(np.isnan(out[3])), "zero-mass partition 0*inf must propagate NaN across merge"
+
+    gqa8_env = {
+        "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+        "ORT_MLX_QWEN4_SPARSE_GQA8": "1",
+        "ORT_MLX_QWEN4_SPARSE_PREFILL": "1",
+    }
+    run_case(4, 64, gqa8_env)
+    run_case(17, 64, gqa8_env)
+    run_case(
+        4,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "1",
+        },
+    )
+    run_case(
+        4,
         2051,
         {
             "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",

@@ -4887,7 +4887,16 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                     ctx.mark_fast("paged_sparse_gqa8_direct_kv");
                     continue;
                 }
-                if (1..=8).contains(&nq) && total <= 8192 && shape[1] == 2051 {
+                // Bounds Metal `CAPACITY` template instantiations to Qwen4's default selection
+                // width (token_budget 2048 + compress_ratio 4 - 1 = 2051) and caps single-stage
+                // decode partition load at 8192 keys; other capacities use the runtime-capacity
+                // GQA-8 kernel or the generic sparse attention fallback.
+                const QWEN4_SPARSE_DIRECT_CAPACITY: i32 = 2051;
+                const QWEN4_SPARSE_DIRECT_MAX_KEYS: i32 = 8192;
+                if (1..=8).contains(&nq)
+                    && total <= QWEN4_SPARSE_DIRECT_MAX_KEYS
+                    && shape[1] == QWEN4_SPARSE_DIRECT_CAPACITY
+                {
                     let position = i32_host_array(ctx, &[pastb, nq]);
                     let fused = env_flag_set("ORT_MLX_QWEN4_SPARSE_FUSED");
                     let o = super::paged_attention::sparse_qwen4(

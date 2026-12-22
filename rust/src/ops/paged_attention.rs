@@ -1,4 +1,7 @@
-//! Direct paged-cache vector attention, preserving MLX's FP32 reduction order.
+//! Direct paged-cache vector attention.
+//! The default path preserves MLX's FP32 reduction order; opt-in fused GQA-4/8
+//! (`ORT_MLX_PAGED_GQA4_D128=1`) and Qwen4 sparse kernels use post-dot scaling
+//! and partition reductions.
 // Adapted from MLX v0.32.4, mlx/backend/metal/kernels/sdpa_vector.h.
 //
 // Copyright (c) 2024 Apple Inc.
@@ -248,6 +251,42 @@ pub(super) fn vector(
     window: i32,
     scale: f32,
 ) -> Result<mlx::mlx_array, MlxError> {
+    let enable_gqa4_d128 = std::env::var("ORT_MLX_PAGED_GQA4_D128").as_deref() == Ok("1");
+    vector_with_gqa4_d128(
+        ctx,
+        arrays,
+        heads,
+        kv_heads,
+        head,
+        block,
+        max_blocks,
+        batch,
+        queries,
+        length,
+        causal,
+        window,
+        scale,
+        enable_gqa4_d128,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vector_with_gqa4_d128(
+    ctx: &mut TranslationContext,
+    arrays: &[mlx::mlx_array; 7],
+    heads: i32,
+    kv_heads: i32,
+    head: i32,
+    block: i32,
+    max_blocks: i32,
+    batch: i32,
+    queries: i32,
+    length: i32,
+    causal: bool,
+    window: i32,
+    scale: f32,
+    enable_gqa4_d128: bool,
+) -> Result<mlx::mlx_array, MlxError> {
     let effective_len = if window > 0 {
         length.min(window.saturating_add(queries - 1))
     } else {
@@ -280,7 +319,8 @@ pub(super) fn vector(
         "position",
     ];
     let shape = vec![1, heads, queries, head];
-    if head == 128
+    if enable_gqa4_d128
+        && head == 128
         && kv_heads > 0
         && heads % kv_heads == 0
         && matches!(heads / kv_heads, 4 | 8)
@@ -546,13 +586,73 @@ pub(super) fn sparse_qwen4(
         r#"
     const size_t index = (h_base * nq + row) * PARTITIONS + partition;
     if (lane == 0) {
-        partial_sums[index] = sum[0];
+        partial_sums[index] = saw_valid[0] ? sum[0] : -1.0f;
         partial_maxima[index] = maximum[0];
     }
     *reinterpret_cast<device float4*>(output + index * D + d) = o0[0];
     *reinterpret_cast<device float4*>(output + index * D + d + 4) = o1[0];
     "#
     );
+    const SPARSE_PARTIALS_REDUCE: &str = r#"
+    constexpr int BN = 32, BD = 32, E = D / BD;
+    uint h = threadgroup_position_in_grid.x;
+    uint row = threadgroup_position_in_grid.y;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    int nq = position[1];
+    size_t base = (h * nq + row) * PARTITIONS;
+    float o[E] = {0};
+    threadgroup float outputs[BN * BD];
+    bool any_selected = false;
+    bool any_mass = false;
+    bool any_nan = false;
+    float maximum = -FLT_MAX;
+    for (int b = 0; b < PARTITIONS / BN; ++b) {
+        float ps = sums[base + lane + BN * b];
+        float pm = maxima[base + lane + BN * b];
+        bool sel = !(ps < 0.0f);
+        bool hm = !(ps <= 0.0f);
+        any_selected = any_selected || sel;
+        any_mass = any_mass || hm;
+        any_nan = any_nan || (hm && (isnan(ps) || isnan(pm)));
+        if (hm) maximum = max(maximum, pm);
+    }
+    any_selected = simd_any(any_selected);
+    any_mass = simd_any(any_mass);
+    any_nan = simd_any(any_nan);
+    maximum = any_nan ? NAN : simd_max(maximum);
+    float sum = 0.0f;
+    for (int b = 0; b < PARTITIONS / BN; ++b) {
+        float ps = sums[base + lane + BN * b];
+        float pm = maxima[base + lane + BN * b];
+        if (!(ps <= 0.0f)) {
+            float factor = (pm == maximum && isfinite(pm)) ? 1.0f : fast::exp(pm - maximum);
+            sum += factor * ps;
+        }
+    }
+    sum = simd_sum(sum);
+    for (int b = 0; b < PARTITIONS / BN; ++b) {
+        float ps = sums[base + sg + BN * b];
+        float pm = maxima[base + sg + BN * b];
+        bool sel = !(ps < 0.0f);
+        bool hm = !(ps <= 0.0f);
+        float factor = hm
+            ? ((pm == maximum && isfinite(pm)) ? 1.0f : fast::exp(pm - maximum))
+            : (sel ? 1.0f : 0.0f);
+        for (int j = 0; j < E; ++j)
+            o[j] += factor * partials[(base + sg + BN * b) * D + lane * E + j];
+    }
+    for (int j = 0; j < E; ++j) {
+        outputs[lane * BD + sg] = o[j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        o[j] = simd_sum(outputs[sg * BD + lane]);
+        o[j] = !any_selected ? 0.0f : (!any_mass ? NAN : o[j] / sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane == 0)
+        for (int j = 0; j < E; ++j)
+            output[(h * nq + row) * D + sg * E + j] = half(o[j]);
+"#;
     let f32t = mlx::mlx_dtype__MLX_FLOAT32;
     let partials = dispatch(
         ctx,
@@ -572,7 +672,7 @@ pub(super) fn sparse_qwen4(
     let reduced = dispatch(
         ctx,
         c"onnxrt_mlx_qwen4_sparse_reduce",
-        PARTIALS_REDUCE,
+        SPARSE_PARTIALS_REDUCE,
         &["partials", "sums", "maxima", "position"],
         &[partials[0], partials[1], partials[2], arrays[6]],
         &templates,
@@ -11519,7 +11619,7 @@ mod tests {
                         }
                         let position = i32_array(&mut ctx, &pos, &[pos.len() as i32]);
                         let arrays = [query, keys, values, table, new_key, new_value, position];
-                        let out = super::vector(
+                        let out = super::vector_with_gqa4_d128(
                             &mut ctx,
                             &arrays,
                             heads,
@@ -11533,6 +11633,24 @@ mod tests {
                             causal,
                             -1,
                             scale,
+                            true,
+                        )
+                        .unwrap();
+                        let out_default = super::vector_with_gqa4_d128(
+                            &mut ctx,
+                            &arrays,
+                            heads,
+                            kv_heads,
+                            head,
+                            block,
+                            max_blocks,
+                            0,
+                            nq,
+                            past + nq,
+                            causal,
+                            -1,
+                            scale,
+                            false,
                         )
                         .unwrap();
 
@@ -11543,14 +11661,18 @@ mod tests {
                         let nk_f32 = ctx.astype(new_key, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
                         let nv_f32 = ctx.astype(new_value, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
                         let out_f32 = ctx.astype(out, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+                        let out_def_f32 = ctx
+                            .astype(out_default, mlx::mlx_dtype__MLX_FLOAT32)
+                            .unwrap();
                         let out_c = ctx.contiguous(out_f32).unwrap();
+                        let out_def_c = ctx.contiguous(out_def_f32).unwrap();
                         let q_c = ctx.contiguous(q_f32).unwrap();
                         let k_c = ctx.contiguous(k_f32).unwrap();
                         let v_c = ctx.contiguous(v_f32).unwrap();
                         let nk_c = ctx.contiguous(nk_f32).unwrap();
                         let nv_c = ctx.contiguous(nv_f32).unwrap();
                         let mut all = VectorArray::new();
-                        for a in [out_c, q_c, k_c, v_c, nk_c, nv_c] {
+                        for a in [out_c, out_def_c, q_c, k_c, v_c, nk_c, nv_c] {
                             all.append(a);
                         }
                         crate::mlx::eval(&all).unwrap();
@@ -11561,6 +11683,7 @@ mod tests {
                             }
                         };
                         let got = read(out_c, (heads * nq * head) as usize);
+                        let got_def = read(out_def_c, (heads * nq * head) as usize);
                         let q_h = read(q_c, (heads * nq * head) as usize);
                         let k_h = read(k_c, (num_pages * block * kv_heads * head) as usize);
                         let v_h = read(v_c, (num_pages * block * kv_heads * head) as usize);
@@ -11647,8 +11770,15 @@ mod tests {
                                         };
                                         acc += (w / denom) * vv;
                                     }
-                                    let g = got[(h * nq as usize + r) * head as usize + d_i];
-                                    max_err = max_err.max((g - acc as f32).abs());
+                                    let idx = (h * nq as usize + r) * head as usize + d_i;
+                                    let g = got[idx];
+                                    let gd = got_def[idx];
+                                    assert!(
+                                        g.is_finite() && gd.is_finite(),
+                                        "non-finite output kv_heads={kv_heads} nq={nq} causal={causal} patched={patched} h={h} r={r} d={d_i}: g={g} gd={gd}"
+                                    );
+                                    max_err =
+                                        max_err.max((g - acc as f32).abs()).max((g - gd).abs());
                                 }
                             }
                         }

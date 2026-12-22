@@ -126,7 +126,9 @@ struct NaxQMoEPipelines {
   MTL::ComputePipelineState* qmoe_fc2_bm16 = nullptr;
   MTL::ComputePipelineState* qmoe_fc2_bm32 = nullptr;
   MTL::ComputePipelineState* qmoe_reduce8 = nullptr;
+};
 
+struct NaxQwen4SparsePipelines {
   // GQA-8 SparsePagedAttention and fused QSA PackedSparseAttentionIndexer.
   MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_partials = nullptr;
   MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_reduce = nullptr;
@@ -221,6 +223,24 @@ const NaxQMoEPipelines& load_nax_qmoe_pipelines(mx::metal::Device& device) {
     p.qmoe_fc2_bm16 = req("ort_qwen4_qmoe_nax_fc2_weighted_bm16");
     p.qmoe_fc2_bm32 = req("ort_qwen4_qmoe_nax_fc2_weighted_bm32");
     p.qmoe_reduce8 = req("ort_qwen4_qmoe_reduce8");
+    return p;
+  }();
+  return pipelines;
+}
+
+// Qwen4 sparse attention and QSA pipelines are loaded lazily on first use.
+const NaxQwen4SparsePipelines& load_nax_qwen4_sparse_pipelines(mx::metal::Device& device) {
+  static const NaxQwen4SparsePipelines pipelines = [&device] {
+    auto* lib = load_nax_matmul_library(device);
+    NaxQwen4SparsePipelines p;
+    auto req = [&](const char* name) {
+      auto* k = device.get_kernel(name, lib);
+      if (!k) {
+        throw std::runtime_error(
+            std::string("Failed to resolve NAX Qwen4 sparse kernel: ") + name);
+      }
+      return k;
+    };
     p.qwen4_sparse_attn_gqa8_partials = req("ort_qwen4_sparse_attn_gqa8_partials");
     p.qwen4_sparse_attn_gqa8_reduce = req("ort_qwen4_sparse_attn_gqa8_reduce");
     p.qwen4_qsa_prep_keys = req("ort_qwen4_qsa_prep_keys");
@@ -816,6 +836,7 @@ class Qwen4SparseAttnGqa8Prim : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& sparse_pipelines = load_nax_qwen4_sparse_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     auto align256 = [](size_t x) { return (x + 255u) & ~size_t(255u); };
@@ -883,7 +904,7 @@ class Qwen4SparseAttnGqa8Prim : public mx::Primitive {
     p.v_row_stride4 = static_cast<uint32_t>(nv_in.strides(2) / 4);
 
     if (partitions == 1u) {
-      encoder.set_compute_pipeline_state(pipelines.qwen4_sparse_attn_gqa8_partials);
+      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_sparse_attn_gqa8_partials);
       encoder.set_input_array(q_in, 0);
       encoder.set_input_array(kc, 1);
       encoder.set_input_array(vc, 2);
@@ -914,7 +935,7 @@ class Qwen4SparseAttnGqa8Prim : public mx::Primitive {
     scratch.set_data(mx::allocator::malloc(total_bytes));
     encoder.add_temporary(scratch);
 
-    encoder.set_compute_pipeline_state(pipelines.qwen4_sparse_attn_gqa8_partials);
+    encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_sparse_attn_gqa8_partials);
     encoder.set_input_array(q_in, 0);
     encoder.set_input_array(kc, 1);
     encoder.set_input_array(vc, 2);
@@ -931,7 +952,7 @@ class Qwen4SparseAttnGqa8Prim : public mx::Primitive {
     encoder.dispatch_threadgroups({2u, nq_, partitions}, {256u, 1u, 1u});
     encoder.barrier();
 
-    encoder.set_compute_pipeline_state(pipelines.qwen4_sparse_attn_gqa8_reduce);
+    encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_sparse_attn_gqa8_reduce);
     encoder.set_input_array(scratch, 0, off_partials);
     encoder.set_input_array(scratch, 1, off_sums);
     encoder.set_input_array(scratch, 2, off_max);
@@ -1034,6 +1055,7 @@ class Qwen4QsaIndexerPrim final : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& sparse_pipelines = load_nax_qwen4_sparse_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false, c1 = false, c2 = false, c3 = false;
@@ -1055,7 +1077,7 @@ class Qwen4QsaIndexerPrim final : public mx::Primitive {
     auto& updates_bind = (updates.nbytes() > 0) ? updates : new_pending;
 
     // 1. Key pooling + RMSNorm + RoPE + pending + updates
-    encoder.set_compute_pipeline_state(pipelines.qwen4_qsa_prep_keys);
+    encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_prep_keys);
     encoder.set_input_array(k_al, 0);
     encoder.set_input_array(kn_al, 1);
     encoder.set_input_array(cos_al, 2);
@@ -1072,7 +1094,7 @@ class Qwen4QsaIndexerPrim final : public mx::Primitive {
     if (!need_score) {
       p.row_offset = 0u;
       p.chunk_rows = p.rows;
-      encoder.set_compute_pipeline_state(pipelines.qwen4_qsa_topk_expand);
+      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_topk_expand);
       encoder.set_input_array(new_pending, 0);
       encoder.set_output_array(ids, 1);
       encoder.set_output_array(counts, 2);
@@ -1099,7 +1121,7 @@ class Qwen4QsaIndexerPrim final : public mx::Primitive {
     encoder.add_temporary(scratch);
 
     // 2. Query RMSNorm + RoPE (all rows)
-    encoder.set_compute_pipeline_state(pipelines.qwen4_qsa_prep_queries);
+    encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_prep_queries);
     encoder.set_input_array(q_al, 0);
     encoder.set_input_array(qn_al, 1);
     encoder.set_input_array(cos_al, 2);
@@ -1116,7 +1138,7 @@ class Qwen4QsaIndexerPrim final : public mx::Primitive {
       p.row_offset = r_off;
       p.chunk_rows = r_cnt;
 
-      encoder.set_compute_pipeline_state(pipelines.qwen4_qsa_score);
+      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_score);
       encoder.set_input_array(scratch, 0, 0);
       encoder.set_input_array(st_al, 1);
       encoder.set_input_array(stored_bind, 2);
@@ -1125,7 +1147,7 @@ class Qwen4QsaIndexerPrim final : public mx::Primitive {
       encoder.dispatch_threadgroups({block_tgs, (r_cnt + 7u) / 8u, 1u}, {256u, 1u, 1u});
       encoder.barrier();
 
-      encoder.set_compute_pipeline_state(pipelines.qwen4_qsa_topk_expand);
+      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_topk_expand);
       encoder.set_input_array(scratch, 0, off_scores);
       encoder.set_output_array(ids, 1);
       encoder.set_output_array(counts, 2);

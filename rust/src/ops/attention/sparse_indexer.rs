@@ -260,7 +260,9 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         && lengths[0] == past[0] / i64::from(ratio)
         && lengths[1] == past[0] % i64::from(ratio)
         && past[0].checked_add(single_row_count).is_some_and(|t| {
-            t < i64::from(i32::MAX) && t / i64::from(ratio) <= i64::from(state_capacity)
+            t < i64::from(i32::MAX)
+                && t <= i64::from(positions)
+                && t / i64::from(ratio) <= i64::from(state_capacity)
         });
     let use_fused_qsa = fused_total_in_capacity
         && tokens > 0

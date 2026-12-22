@@ -14,6 +14,7 @@ const float scale = as_type<float>(SCALE_BITS);
 
 float4 q0[H_GROUP], q1[H_GROUP], o0[H_GROUP], o1[H_GROUP];
 float maximum[H_GROUP], sum[H_GROUP];
+bool saw_valid[H_GROUP], has_finite[H_GROUP];
 #pragma unroll
 for (int g = 0; g < H_GROUP; ++g) {
     const device half* qp = query + ((h_base + g) * nq + row) * D + d;
@@ -23,6 +24,8 @@ for (int g = 0; g < H_GROUP; ++g) {
     o1[g] = float4(0.0f);
     maximum[g] = -INFINITY;
     sum[g] = 0.0f;
+    saw_valid[g] = false;
+    has_finite[g] = false;
 }
 
 for (int i = int(partition); i < entries; i += PARTITIONS) {
@@ -49,8 +52,10 @@ for (int i = int(partition); i < entries; i += PARTITIONS) {
     const float4 v1 = float4(*reinterpret_cast<const device half4*>(v + 4));
 #pragma unroll
     for (int g = 0; g < H_GROUP; ++g) {
+        saw_valid[g] = true;
         const float score = simd_sum(dot(q0[g], k0) + dot(q1[g], k1)) * scale;
-        if (isnan(score) || isnan(maximum[g])) {
+        if (isnan(score) || score == INFINITY || isnan(maximum[g])) {
+            has_finite[g] = true;
             maximum[g] = NAN;
             sum[g] = NAN;
             o0[g] = float4(NAN);
@@ -58,7 +63,8 @@ for (int i = int(partition); i < entries; i += PARTITIONS) {
         } else if (score == -INFINITY) {
             o0[g] += 0.0f * v0;
             o1[g] += 0.0f * v1;
-        } else if (sum[g] == 0.0f) {
+        } else if (!has_finite[g]) {
+            has_finite[g] = true;
             maximum[g] = score;
             sum[g] = 1.0f;
             o0[g] += v0;
