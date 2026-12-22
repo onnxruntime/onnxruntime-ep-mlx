@@ -899,6 +899,7 @@ class Qwen4HcNormPrim final : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false, c1 = false, c2 = false;
@@ -910,7 +911,7 @@ class Qwen4HcNormPrim final : public mx::Primitive {
     }
 
     Qwen4HcNormParams params{static_cast<uint32_t>(t), eps_};
-    encoder.set_compute_pipeline_state(pipelines.qwen4_hc_norm);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_hc_norm);
     encoder.set_input_array(st, 0);
     encoder.set_input_array(sc, 1);
     encoder.set_input_array(wt, 2);
@@ -948,11 +949,11 @@ class Qwen4HcDownActPrim final : public mx::Primitive {
 
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
-    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     Qwen4HcSimpleParams params{static_cast<uint32_t>(t), 260u};
-    encoder.set_compute_pipeline_state(pipelines.qwen4_hc_down_act);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_hc_down_act);
     encoder.set_input_array(inputs[0], 0);
     encoder.set_output_array(out_down, 1);
     encoder.set_output_array(out_inj, 2);
@@ -983,6 +984,7 @@ class Qwen4HcPreMixMeanPrim final : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false, c1 = false;
@@ -993,7 +995,7 @@ class Qwen4HcPreMixMeanPrim final : public mx::Primitive {
     }
 
     Qwen4HcSimpleParams params{static_cast<uint32_t>(t), 2048u};
-    encoder.set_compute_pipeline_state(pipelines.qwen4_hc_pre_mix_mean);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_hc_pre_mix_mean);
     encoder.set_input_array(hn, 0);
     encoder.set_input_array(ur, 1);
     encoder.set_output_array(out, 2);
@@ -1024,6 +1026,7 @@ class Qwen4HcInjectPrim final : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false, c1 = false;
@@ -1034,7 +1037,7 @@ class Qwen4HcInjectPrim final : public mx::Primitive {
     }
 
     Qwen4HcSimpleParams params{static_cast<uint32_t>(t), 2048u};
-    encoder.set_compute_pipeline_state(pipelines.qwen4_hc_inject);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_hc_inject);
     encoder.set_input_array(st, 0);
     encoder.set_input_array(bo, 1);
     encoder.set_input_array(inputs[2], 2);
@@ -1072,6 +1075,7 @@ class Qwen4HcInjectAndNormPrim final : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false, c1 = false, c3 = false, c4 = false;
@@ -1084,7 +1088,7 @@ class Qwen4HcInjectAndNormPrim final : public mx::Primitive {
     }
 
     Qwen4HcNormParams params{static_cast<uint32_t>(t), eps_};
-    encoder.set_compute_pipeline_state(pipelines.qwen4_hc_inject_and_norm);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_hc_inject_and_norm);
     encoder.set_input_array(st, 0);
     encoder.set_input_array(bo, 1);
     encoder.set_input_array(inputs[2], 2);
@@ -1124,6 +1128,7 @@ class Qwen4SplitSwigluPrim final : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false;
@@ -1135,7 +1140,7 @@ class Qwen4SplitSwigluPrim final : public mx::Primitive {
     const size_t h4 = h / 4;
     const size_t grid_x = (h4 + 255) / 256;
     Qwen4HcSimpleParams params{static_cast<uint32_t>(t), static_cast<uint32_t>(h)};
-    encoder.set_compute_pipeline_state(pipelines.qwen4_split_swiglu);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_split_swiglu);
     encoder.set_input_array(x, 0);
     encoder.set_output_array(out, 1);
     encoder.set_bytes(params, 2);
@@ -1167,6 +1172,7 @@ class Dflash2DynConvPrim final : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false, c2 = false, c3 = false;
@@ -1179,7 +1185,7 @@ class Dflash2DynConvPrim final : public mx::Primitive {
 
     Dflash2DynConvParams params{static_cast<uint32_t>(t), delta_pair_};
     encoder.set_compute_pipeline_state(
-        out_fp32_ ? pipelines.dflash2_dynconv_fp32 : pipelines.dflash2_dynconv_fp16);
+        out_fp32_ ? fusion_pipelines.dflash2_dynconv_fp32 : fusion_pipelines.dflash2_dynconv_fp16);
     encoder.set_input_array(x, 0);
     encoder.set_input_array(inputs[1], 1);
     encoder.set_input_array(b0, 2);
@@ -1226,6 +1232,7 @@ class Qwen4GatedRmsNormPrim : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false, c1 = false, c2 = false;
@@ -1237,7 +1244,7 @@ class Qwen4GatedRmsNormPrim : public mx::Primitive {
     }
 
     Qwen4GatedRmsNormParams params{rows, c_, eps_, use_silu_ ? 1u : 0u};
-    encoder.set_compute_pipeline_state(pipelines.qwen4_gated_rms_norm);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_gated_rms_norm);
     encoder.set_input_array(x, 0);
     encoder.set_input_array(sc, 1);
     encoder.set_input_array(gt, 2);
@@ -1273,6 +1280,7 @@ class Qwen4GatedAddHcInjectPrim : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false, c1 = false, c2 = false;
@@ -1284,7 +1292,7 @@ class Qwen4GatedAddHcInjectPrim : public mx::Primitive {
     }
 
     Qwen4HcSimpleParams params{static_cast<uint32_t>(t), 2048u};
-    encoder.set_compute_pipeline_state(pipelines.qwen4_gated_add_hc_inject);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_gated_add_hc_inject);
     encoder.set_input_array(st, 0);
     encoder.set_input_array(x, 1);
     encoder.set_input_array(y, 2);
@@ -1324,6 +1332,7 @@ class Qwen4GatedAddHcInjectAndNormPrim : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false, c1 = false, c2 = false, c5 = false, c6 = false;
@@ -1337,7 +1346,7 @@ class Qwen4GatedAddHcInjectAndNormPrim : public mx::Primitive {
     }
 
     Qwen4HcNormParams params{static_cast<uint32_t>(t), eps_};
-    encoder.set_compute_pipeline_state(pipelines.qwen4_gated_add_hc_inject_and_norm);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_gated_add_hc_inject_and_norm);
     encoder.set_input_array(st, 0);
     encoder.set_input_array(x, 1);
     encoder.set_input_array(y, 2);
@@ -1376,6 +1385,7 @@ class Qwen4SigmoidMulPrim : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c0 = false, c1 = false;
@@ -1385,7 +1395,7 @@ class Qwen4SigmoidMulPrim : public mx::Primitive {
       encoder.barrier();
     }
 
-    encoder.set_compute_pipeline_state(pipelines.qwen4_sigmoid_mul);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_sigmoid_mul);
     encoder.set_input_array(x, 0);
     encoder.set_input_array(g, 1);
     encoder.set_output_array(out, 2);
@@ -1833,7 +1843,7 @@ extern "C" int onnxrt_mlx_supports_nax_matmul(mlx_stream stream) {
     if (!ort_mlx::device_supports_metal4_nax(device.mtl_device())) {
       return 0;
     }
-    (void)load_nax_matmul_pipelines(device);
+    (void)load_nax_matmul_library(device);
     return 1;
   } catch (...) {
     return 0;
@@ -2113,7 +2123,7 @@ extern "C" int onnxrt_mlx_has_qwen4_fused_kernels() {
       if (!ort_mlx::device_supports_metal4_nax(device.mtl_device())) {
         return 0;
       }
-      (void)load_nax_matmul_pipelines(device);
+      (void)load_nax_matmul_library(device);
       return 1;
     } catch (...) {
       return 0;
@@ -2840,6 +2850,7 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c_hn = false, c_wd = false, c_wu = false;
@@ -2862,7 +2873,7 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
 
     NaxMatMulParams p_down{static_cast<uint32_t>(t), 8192u, 260u, 256u};
     encoder.set_compute_pipeline_state(
-        m_gt_8 ? pipelines.qwen4_mhc_down_act_m16 : pipelines.qwen4_mhc_down_act_m8);
+        m_gt_8 ? fusion_pipelines.qwen4_mhc_down_act_m16 : fusion_pipelines.qwen4_mhc_down_act_m8);
     encoder.set_input_array(hn, 0);
     encoder.set_input_array(w_down, 1);
     encoder.set_input_array(inputs[2], 2);
@@ -2873,7 +2884,7 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
 
     NaxMatMulParams p_up{static_cast<uint32_t>(t), 256u, 8192u, 8u};
     encoder.set_compute_pipeline_state(
-        m_gt_8 ? pipelines.qwen4_mhc_up_premix_m16 : pipelines.qwen4_mhc_up_premix_m8);
+        m_gt_8 ? fusion_pipelines.qwen4_mhc_up_premix_m16 : fusion_pipelines.qwen4_mhc_up_premix_m8);
     encoder.set_input_array(hn, 0);
     encoder.set_input_array(part_buf, 1);
     encoder.set_input_array(w_up, 2);
@@ -3030,6 +3041,8 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& qmoe_pipelines = load_nax_qmoe_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool copied = false;
@@ -3095,7 +3108,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
       encoder.add_temporary(scratch);
 
       // Stage 1: sh_gu+SwiGLU + router + sh_gate (1 dispatch, 25 TGs)
-      encoder.set_compute_pipeline_state(pipelines.qwen4_moe_pre_m8);
+      encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_moe_pre_m8);
       encoder.set_input_array(x_al, 0);
       encoder.set_input_array(sh_gu_w_al, 1);
       encoder.set_input_array(sh_gu_s, 2);
@@ -3111,7 +3124,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
       encoder.barrier();
 
       // Stage 2a: Fused top-8 routing + tile builder (1 TG)
-      encoder.set_compute_pipeline_state(pipelines.qmoe_route_and_build_tiles);
+      encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route_and_build_tiles);
       encoder.set_input_array(scratch, 0, off_router_out);
       encoder.set_output_array(scratch, 1, off_route_exp);
       encoder.set_output_array(scratch, 2, off_tile_cnt);
@@ -3135,7 +3148,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
 
       // Stage 3 & 4: QMoE FC1 + SwiGLU and FC2 + weighted scatter
       if (use_smallm) {
-        encoder.set_compute_pipeline_state(pipelines.qmoe_smallm_fc1);
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_smallm_fc1);
         encoder.set_input_array(x_al, 0);
         encoder.set_input_array(fc1_w_al, 1);
         encoder.set_input_array(fc1_s, 2);
@@ -3146,7 +3159,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
         encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {128, 1, 1});
         encoder.barrier();
 
-        encoder.set_compute_pipeline_state(pipelines.qmoe_smallm_fc2);
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_smallm_fc2);
         encoder.set_input_array(scratch, 0, off_a2);
         encoder.set_input_array(fc2_w_al, 1);
         encoder.set_input_array(fc2_s, 2);
@@ -3158,7 +3171,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
         encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {128, 1, 1});
         encoder.barrier();
       } else {
-        encoder.set_compute_pipeline_state(pipelines.qmoe_fc1_bm8);
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_fc1_bm8);
         encoder.set_input_array(x_al, 0);
         encoder.set_input_array(fc1_w_al, 1);
         encoder.set_input_array(fc1_s, 2);
@@ -3169,7 +3182,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
         encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
         encoder.barrier();
 
-        encoder.set_compute_pipeline_state(pipelines.qmoe_fc2_bm8);
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_fc2_bm8);
         encoder.set_input_array(scratch, 0, off_a2);
         encoder.set_input_array(fc2_w_al, 1);
         encoder.set_input_array(fc2_s, 2);
@@ -3185,7 +3198,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
       // Stage 5: Fused reduce8 + gated_add + hc_inject [+ next-layer RMSNorm]
       if (and_norm_) {
         const Qwen4HcNormParams np{tu, eps_};
-        encoder.set_compute_pipeline_state(pipelines.qwen4_qmoe_reduce8_gated_inject_and_norm);
+        encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_qmoe_reduce8_gated_inject_and_norm);
         encoder.set_input_array(streams_al, 0);
         encoder.set_input_array(scratch, 1, off_route_exp);
         encoder.set_input_array(scratch, 2, off_c2);
@@ -3199,7 +3212,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
         encoder.set_bytes(np, 10);
         encoder.dispatch_threadgroups({4, static_cast<size_t>(t), 1}, {256, 1, 1});
       } else {
-        encoder.set_compute_pipeline_state(pipelines.qwen4_qmoe_reduce8_gated_inject);
+        encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_qmoe_reduce8_gated_inject);
         encoder.set_input_array(streams_al, 0);
         encoder.set_input_array(scratch, 1, off_route_exp);
         encoder.set_input_array(scratch, 2, off_c2);
@@ -3240,7 +3253,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     mx::array c2 = make_tmp({ri, 2048}, mx::float16);
 
     // Stage 1: sh_gu+SwiGLU + router + sh_gate (m16)
-    encoder.set_compute_pipeline_state(pipelines.qwen4_moe_pre_m16);
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_moe_pre_m16);
     encoder.set_input_array(x_al, 0);
     encoder.set_input_array(sh_gu_w_al, 1);
     encoder.set_input_array(sh_gu_s, 2);
@@ -3256,7 +3269,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     encoder.barrier();
 
     // Stage 2a & 2b CONCURRENT: qmoe_route + sh_dn (std_int4_ks8p_m16)
-    encoder.set_compute_pipeline_state(pipelines.qmoe_route);
+    encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route);
     encoder.set_input_array(router_out, 0);
     encoder.set_output_array(route_expert, 1);
     encoder.set_output_array(route_gate, 2);
@@ -3272,7 +3285,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     encoder.barrier();
 
     // Stage 2c: qmoe_build_tiles
-    encoder.set_compute_pipeline_state(pipelines.qmoe_build_tiles);
+    encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_build_tiles);
     encoder.set_input_array(route_expert, 0);
     encoder.set_input_array(route_gate, 1);
     encoder.set_output_array(tile_count, 2);
@@ -3286,7 +3299,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
 
     // Stage 3: Grouped NAX FC1 + fused SwiGLU
     MTL::ComputePipelineState* fc1_pipe =
-        (bm == 16u) ? pipelines.qmoe_fc1_bm16 : pipelines.qmoe_fc1_bm32;
+        (bm == 16u) ? qmoe_pipelines.qmoe_fc1_bm16 : qmoe_pipelines.qmoe_fc1_bm32;
     encoder.set_compute_pipeline_state(fc1_pipe);
     encoder.set_input_array(x_al, 0);
     encoder.set_input_array(fc1_w_al, 1);
@@ -3300,7 +3313,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
 
     // Stage 4: Grouped NAX FC2 + weighted scatter
     MTL::ComputePipelineState* fc2_pipe =
-        (bm == 16u) ? pipelines.qmoe_fc2_bm16 : pipelines.qmoe_fc2_bm32;
+        (bm == 16u) ? qmoe_pipelines.qmoe_fc2_bm16 : qmoe_pipelines.qmoe_fc2_bm32;
     encoder.set_compute_pipeline_state(fc2_pipe);
     encoder.set_input_array(a2, 0);
     encoder.set_input_array(fc2_w_al, 1);
@@ -3316,7 +3329,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     // Stage 5: Fused reduce8 + gated_add + hc_inject [+ next-layer RMSNorm]
     if (and_norm_) {
       const Qwen4HcNormParams np{tu, eps_};
-      encoder.set_compute_pipeline_state(pipelines.qwen4_qmoe_reduce8_gated_inject_and_norm);
+      encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_qmoe_reduce8_gated_inject_and_norm);
       encoder.set_input_array(streams_al, 0);
       encoder.set_input_array(route_expert, 1);
       encoder.set_input_array(c2, 2);
@@ -3330,7 +3343,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
       encoder.set_bytes(np, 10);
       encoder.dispatch_threadgroups({4, static_cast<size_t>(t), 1}, {256, 1, 1});
     } else {
-      encoder.set_compute_pipeline_state(pipelines.qwen4_qmoe_reduce8_gated_inject);
+      encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_qmoe_reduce8_gated_inject);
       encoder.set_input_array(streams_al, 0);
       encoder.set_input_array(route_expert, 1);
       encoder.set_input_array(c2, 2);

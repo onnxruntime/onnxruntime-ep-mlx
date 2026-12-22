@@ -1778,14 +1778,12 @@ fn apply_rewrites(
     let mut repl = replacements;
     nodes.reserve(old.len());
     for (i, n) in old.into_iter().enumerate() {
-        if let Some(fused) = repl.remove(&i) {
+        if let Some(mut fused) = repl.remove(&i) {
+            fused.node_id = n.node_id;
             nodes.push(fused);
         } else if !removed.contains(&i) {
             nodes.push(n);
         }
-    }
-    for (i, n) in nodes.iter_mut().enumerate() {
-        n.node_id = i;
     }
 }
 
@@ -3422,11 +3420,17 @@ fn all_nodes_allow_shapeless(nodes: &[NodeDesc]) -> bool {
     })
 }
 
-fn fuse_plan_nodes_unconditional(
+pub(crate) fn fuse_plan_nodes_unconditional(
     nodes: &mut Vec<NodeDesc>,
     enable_mhc_pre: bool,
     enable_moe_block: bool,
 ) {
+    // Every Qwen4 fused op is conservatively `ShapeKeyedOnly`, so do not run
+    // these rewrites on an originally shapeless plan (which would disable
+    // reusable shapeless compiled decode in `compiled::decode_enabled`).
+    if all_nodes_allow_shapeless(nodes) {
+        return;
+    }
     let hc_norm = fuse_hc_norm(nodes);
     let hc_down = fuse_hc_down_act(nodes);
     let hc_mix = fuse_hc_pre_mix_mean(nodes);
@@ -3444,11 +3448,7 @@ fn fuse_plan_nodes_unconditional(
     } else {
         0
     };
-    let sig_mul = if all_nodes_allow_shapeless(nodes) {
-        0
-    } else {
-        fuse_sigmoid_mul(nodes)
-    };
+    let sig_mul = fuse_sigmoid_mul(nodes);
     let dynconv = fuse_dflash2_dynconv(nodes);
     let gdn_cast = fuse_gdn_fp16_gates(nodes);
     if hc_norm
@@ -4391,7 +4391,7 @@ mod tests {
 
         // Valid case fuses and defaults epsilon to 1e-5.
         let mut valid = build(false, 1);
-        fuse_plan_nodes_unconditional(&mut valid, true, true);
+        assert_eq!(fuse_hc_norm(&mut valid), 1);
         let fused = valid.iter().find(|n| n.op_type == OP_HC_NORM).unwrap();
         assert_eq!(fused.floats.get("epsilon").copied(), Some(1e-5));
         assert!(matches!(
@@ -4401,12 +4401,12 @@ mod tests {
 
         // External inv_std_var output must NOT fuse.
         let mut ext = build(true, 1);
-        fuse_plan_nodes_unconditional(&mut ext, true, true);
+        assert_eq!(fuse_hc_norm(&mut ext), 0);
         assert!(ext.iter().all(|n| n.op_type != OP_HC_NORM));
 
         // Non-FP32 stash_type must NOT fuse.
         let mut bad_stash = build(false, 10);
-        fuse_plan_nodes_unconditional(&mut bad_stash, true, true);
+        assert_eq!(fuse_hc_norm(&mut bad_stash), 0);
         assert!(bad_stash.iter().all(|n| n.op_type != OP_HC_NORM));
     }
 
@@ -4740,6 +4740,11 @@ mod tests {
                 ];
                 for (i, n) in nodes.iter_mut().enumerate() {
                     n.node_id = i;
+                    if matches!(n.op_type.as_str(), "Split" | "Slice") {
+                        n.compile_shape_safety = CompileShapeSafety::ShapeKeyedOnly {
+                            reason: "Split/Slice are shape-keyed in real plans",
+                        };
+                    }
                 }
                 nodes
             };
@@ -5867,5 +5872,193 @@ mod tests {
             keyed_nodes.iter().any(|n| n.op_type == OP_SIGMOID_MUL),
             "already shape-keyed plan should still fuse Sigmoid->Mul"
         );
+    }
+
+    #[test]
+    fn fuse_plan_nodes_preserves_shapeless_plan_for_hc_norm_and_hc_inject() {
+        let t_const_inter = |name: &str| {
+            let mut r = t_inter(name);
+            r.constant = true;
+            r
+        };
+        let make_nodes = || {
+            vec![
+                mk_const_i64("sh1", &[-1, 4, 2048]),
+                mk_const_i64("sh2", &[-1, 8192]),
+                mk_const_i64("ax_m2", &[-2]),
+                mk_const_i64("ax_m1", &[-1]),
+                mk_const_meta("scale", &[2048], FP16),
+                mk_const_meta("weight", &[8192], FP16),
+                mk_node(
+                    "r1",
+                    "",
+                    "Reshape",
+                    vec![t_ctx("streams"), t_const_inter("sh1")],
+                    vec![out_ref("r1_out", FP16, false)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                mk_node(
+                    "norm",
+                    "",
+                    "SimplifiedLayerNormalization",
+                    vec![t_inter("r1_out"), t_const_inter("scale")],
+                    vec![out_ref("n_out", FP16, false)],
+                    vec![("axis", -1), ("stash_type", 1)],
+                    vec![],
+                    vec![],
+                ),
+                mk_node(
+                    "r2",
+                    "",
+                    "Reshape",
+                    vec![t_inter("n_out"), t_const_inter("sh2")],
+                    vec![out_ref("r2_out", FP16, false)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                mk_node(
+                    "mul_norm",
+                    "",
+                    "Mul",
+                    vec![t_inter("r2_out"), t_const_inter("weight")],
+                    vec![out_ref("hc_norm_out", FP16, true)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                mk_node(
+                    "u_bo",
+                    "",
+                    "Unsqueeze",
+                    vec![t_ctx("branch_out"), t_const_inter("ax_m2")],
+                    vec![out_ref("bo_u", FP16, false)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                mk_node(
+                    "u_iw",
+                    "",
+                    "Unsqueeze",
+                    vec![t_ctx("inject_w"), t_const_inter("ax_m1")],
+                    vec![out_ref("iw_u", FP16, false)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                mk_node(
+                    "mul_inj",
+                    "",
+                    "Mul",
+                    vec![t_inter("bo_u"), t_inter("iw_u")],
+                    vec![out_ref("inj_m", FP16, false)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                mk_node(
+                    "r_inj",
+                    "",
+                    "Reshape",
+                    vec![t_inter("inj_m"), t_const_inter("sh2")],
+                    vec![out_ref("inj_r", FP16, false)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                mk_node(
+                    "add_inj",
+                    "",
+                    "Add",
+                    vec![t_ctx("streams"), t_inter("inj_r")],
+                    vec![out_ref("injected", FP16, true)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+            ]
+        };
+
+        let mut shapeless = make_nodes();
+        assert!(crate::compiled::decode_enabled(false, &shapeless));
+        fuse_plan_nodes_unconditional(&mut shapeless, true, true);
+        assert!(shapeless.iter().all(|n| n.op_type != OP_HC_NORM));
+        assert!(shapeless.iter().all(|n| n.op_type != OP_HC_INJECT));
+        assert!(crate::compiled::decode_enabled(false, &shapeless));
+
+        let mut keyed = make_nodes();
+        let mut barrier = mk_node(
+            "barrier",
+            "",
+            "Identity",
+            vec![t_ctx("z")],
+            vec![out_ref("z_out", FP16, true)],
+            vec![],
+            vec![],
+            vec![],
+        );
+        barrier.compile_shape_safety = CompileShapeSafety::ShapeKeyedOnly { reason: "test" };
+        keyed.push(barrier);
+        fuse_plan_nodes_unconditional(&mut keyed, true, true);
+        assert!(keyed.iter().any(|n| n.op_type == OP_HC_NORM));
+        assert!(keyed.iter().any(|n| n.op_type == OP_HC_INJECT));
+    }
+
+    #[test]
+    fn apply_rewrites_preserves_surviving_node_ids_and_inherits_replaced_id() {
+        let mut dead_const = mk_const_i64("unused_const", &[1]);
+        dead_const.node_id = 11;
+        let mut sig = mk_node(
+            "sig",
+            "",
+            "Sigmoid",
+            vec![t_ctx("x")],
+            vec![out_ref("s", FP16, false)],
+            vec![],
+            vec![],
+            vec![],
+        );
+        sig.node_id = 42;
+        let mut mul = mk_node(
+            "mul",
+            "",
+            "Mul",
+            vec![t_ctx("x"), t_inter("s")],
+            vec![out_ref("y", FP16, true)],
+            vec![],
+            vec![],
+            vec![],
+        );
+        mul.node_id = 77;
+        let mut anchor = mk_node(
+            "anchor",
+            "",
+            "Identity",
+            vec![t_ctx("z")],
+            vec![out_ref("z_out", FP16, true)],
+            vec![],
+            vec![],
+            vec![],
+        );
+        anchor.node_id = 103;
+        anchor.compile_shape_safety = CompileShapeSafety::ShapeKeyedOnly { reason: "test" };
+
+        let mut nodes = vec![dead_const, sig, mul, anchor];
+        fuse_plan_nodes_unconditional(&mut nodes, false, false);
+
+        assert_eq!(nodes.len(), 2);
+        let fused = nodes
+            .iter()
+            .find(|n| n.op_type == OP_SIGMOID_MUL)
+            .expect("expected fused SigmoidMul");
+        assert_eq!(fused.node_id, 77);
+        let surviving = nodes
+            .iter()
+            .find(|n| n.name == "anchor")
+            .expect("expected surviving anchor");
+        assert_eq!(surviving.node_id, 103);
     }
 }
