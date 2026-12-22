@@ -1392,7 +1392,7 @@ fn handle_moe_block_impl(
     ctx.bind(&router_out_ref, router_2d);
     let empty_tref = TensorRef {
         name: String::new(),
-        source: Src::Intermediate,
+        source: Src::Absent,
         ctx_index: 0,
         constant: false,
         shape_const: false,
@@ -1820,6 +1820,7 @@ fn fuse_hc_norm(nodes: &mut Vec<NodeDesc>) -> usize {
         };
         if !g.is_reshape_to(r1_idx, &[-1, 4, 2048])
             || nodes[r1_idx].outputs.len() != 1
+            || nodes[r1_idx].outputs[0].otype != FP16
             || g.single_consumer(&nodes[r1_idx].outputs[0]) != Some(norm_idx)
             || !g.is_fp16_if_known(&nodes[r1_idx].inputs[0])
         {
@@ -3411,6 +3412,16 @@ fn fuse_moe_block(nodes: &mut Vec<NodeDesc>) -> usize {
     count
 }
 
+fn all_nodes_allow_shapeless(nodes: &[NodeDesc]) -> bool {
+    nodes.iter().all(|node| {
+        node.compile_shape_safety.allows_shapeless()
+            && node
+                .subgraphs
+                .iter()
+                .all(|sg| all_nodes_allow_shapeless(&sg.nodes))
+    })
+}
+
 fn fuse_plan_nodes_unconditional(
     nodes: &mut Vec<NodeDesc>,
     enable_mhc_pre: bool,
@@ -3433,7 +3444,11 @@ fn fuse_plan_nodes_unconditional(
     } else {
         0
     };
-    let sig_mul = fuse_sigmoid_mul(nodes);
+    let sig_mul = if all_nodes_allow_shapeless(nodes) {
+        0
+    } else {
+        fuse_sigmoid_mul(nodes)
+    };
     let dynconv = fuse_dflash2_dynconv(nodes);
     let gdn_cast = fuse_gdn_fp16_gates(nodes);
     if hc_norm
@@ -5743,6 +5758,114 @@ mod tests {
         assert_eq!(
             bits[1], 0x7c00,
             "GatedAddHcInjectAndNorm contracted FMA on outer st + bo*w overflow"
+        );
+    }
+
+    #[test]
+    fn fuse_hc_norm_rejects_mixed_type_fp32_reshape() {
+        let mut nodes = vec![
+            mk_const_i64("sh1", &[-1, 4, 2048]),
+            mk_const_i64("sh2", &[-1, 8192]),
+            mk_const_meta("scale", &[2048], FP16),
+            mk_const_meta("weight", &[8192], FP16),
+            mk_node(
+                "r1",
+                "",
+                "Reshape",
+                vec![t_ctx("streams_fp32"), t_inter("sh1")],
+                vec![out_ref("r1_out", FP32, false)],
+                vec![],
+                vec![],
+                vec![],
+            ),
+            mk_node(
+                "norm",
+                "",
+                "SimplifiedLayerNormalization",
+                vec![t_inter("r1_out"), t_inter("scale")],
+                vec![out_ref("n_out", FP16, false)],
+                vec![("axis", -1), ("stash_type", 1)],
+                vec![],
+                vec![],
+            ),
+            mk_node(
+                "r2",
+                "",
+                "Reshape",
+                vec![t_inter("n_out"), t_inter("sh2")],
+                vec![out_ref("r2_out", FP16, false)],
+                vec![],
+                vec![],
+                vec![],
+            ),
+            mk_node(
+                "mul",
+                "",
+                "Mul",
+                vec![t_inter("r2_out"), t_inter("weight")],
+                vec![out_ref("hc_norm_out", FP16, true)],
+                vec![],
+                vec![],
+                vec![],
+            ),
+        ];
+        assert_eq!(fuse_hc_norm(&mut nodes), 0);
+        assert!(nodes.iter().all(|n| n.op_type != OP_HC_NORM));
+    }
+
+    #[test]
+    fn fuse_sigmoid_mul_respects_shapeless_plan() {
+        let make_silu = || {
+            vec![
+                mk_node(
+                    "sig",
+                    "",
+                    "Sigmoid",
+                    vec![t_ctx("x")],
+                    vec![out_ref("s", FP16, false)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                mk_node(
+                    "mul",
+                    "",
+                    "Mul",
+                    vec![t_ctx("x"), t_inter("s")],
+                    vec![out_ref("y", FP16, true)],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+            ]
+        };
+
+        let mut shapeless_nodes = make_silu();
+        assert!(all_nodes_allow_shapeless(&shapeless_nodes));
+        fuse_plan_nodes_unconditional(&mut shapeless_nodes, true, true);
+        assert!(
+            shapeless_nodes.iter().all(|n| n.op_type != OP_SIGMOID_MUL),
+            "shapeless-compatible plan must not rewrite Sigmoid->Mul into ShapeKeyedOnly"
+        );
+        assert!(all_nodes_allow_shapeless(&shapeless_nodes));
+
+        let mut keyed_nodes = make_silu();
+        let mut barrier = mk_node(
+            "barrier",
+            "",
+            "Identity",
+            vec![t_ctx("z")],
+            vec![out_ref("z_out", FP16, true)],
+            vec![],
+            vec![],
+            vec![],
+        );
+        barrier.compile_shape_safety = CompileShapeSafety::ShapeKeyedOnly { reason: "test" };
+        keyed_nodes.push(barrier);
+        fuse_plan_nodes_unconditional(&mut keyed_nodes, true, true);
+        assert!(
+            keyed_nodes.iter().any(|n| n.op_type == OP_SIGMOID_MUL),
+            "already shape-keyed plan should still fuse Sigmoid->Mul"
         );
     }
 }

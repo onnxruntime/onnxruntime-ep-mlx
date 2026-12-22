@@ -2051,8 +2051,8 @@ kernel void ort_qwen4_hc_norm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = sg_sum[0];
 
-    out4[tid] = half4(x0 * inv * float4(sc4[tid])) * w4[tid];
-    out4[tid + 256u] = half4(x1 * inv * float4(sc4[tid + 256u])) * w4[tid + 256u];
+    out4[tid] = (half4(x0 * inv) * sc4[tid]) * w4[tid];
+    out4[tid + 256u] = (half4(x1 * inv) * sc4[tid + 256u]) * w4[tid + 256u];
 }
 
 // 2. Qwen4HcDownAct: Split(raw260, [256,4]) -> down=silu(x/4), inj=sigmoid(x/4)*2
@@ -2178,8 +2178,8 @@ kernel void ort_qwen4_hc_inject_and_norm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = sg_sum[0];
 
-    on4[tid] = half4(x0 * inv * float4(sc4[tid])) * nw4[tid];
-    on4[tid + 256u] = half4(x1 * inv * float4(sc4[tid + 256u])) * nw4[tid + 256u];
+    on4[tid] = (half4(x0 * inv) * sc4[tid]) * nw4[tid];
+    on4[tid + 256u] = (half4(x1 * inv) * sc4[tid + 256u]) * nw4[tid + 256u];
 }
 
 // 6. Qwen4SplitSwiglu: Split(x[T,2H], axis=-1, [H,H]) -> (gate * sigmoid(gate)) * up
@@ -2231,8 +2231,13 @@ kernel void ort_dflash2_dynconv_fp16(
     const half4 x_prv = x4[size_t(prev_t) * 512u + col4];
     const half m = mask[t];
 
-    reinterpret_cast<device half4*>(out)[size_t(t) * 512u + col4] =
-        x_cur * c0 + (x_prv * c1) * m;
+    {
+#pragma clang fp contract(off)
+        const half4 p0 = x_cur * c0;
+        const half4 p1 = x_prv * c1;
+        const half4 p1m = p1 * m;
+        reinterpret_cast<device half4*>(out)[size_t(t) * 512u + col4] = p0 + p1m;
+    }
 }
 
 // 7b. Dflash2DynConv (FP32 output, finish: delta_pair=1)
@@ -2264,8 +2269,13 @@ kernel void ort_dflash2_dynconv_fp32(
     const half4 x_prv = x4[size_t(prev_t) * 512u + col4];
     const half m = mask[t];
 
-    reinterpret_cast<device float4*>(out)[size_t(t) * 512u + col4] =
-        float4(x_cur) * float4(c0) + (float4(x_prv) * float4(c1)) * float(m);
+    {
+#pragma clang fp contract(off)
+        const float4 p0 = float4(x_cur) * float4(c0);
+        const float4 p1 = float4(x_prv) * float4(c1);
+        const float4 p1m = p1 * float(m);
+        reinterpret_cast<device float4*>(out)[size_t(t) * 512u + col4] = p0 + p1m;
+    }
 }
 
 // ============================================================================
@@ -2407,8 +2417,8 @@ kernel void ort_qwen4_gated_add_hc_inject_and_norm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = sg_sum[0];
 
-    on4[tid] = half4(v0 * inv * float4(sc4[tid])) * nw4[tid];
-    on4[tid + 256u] = half4(v1 * inv * float4(sc4[tid + 256u])) * nw4[tid + 256u];
+    on4[tid] = (half4(v0 * inv) * sc4[tid]) * nw4[tid];
+    on4[tid + 256u] = (half4(v1 * inv) * sc4[tid + 256u]) * nw4[tid + 256u];
 }
 
 // 10. Fused Sigmoid(g) * x (FP16 elementwise, N % 4 == 0).
@@ -4092,8 +4102,8 @@ kernel void ort_qwen4_qmoe_reduce8_gated_inject_and_norm(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inv = sg_sum[0];
 
-    on4[tid] = half4(v0 * inv * float4(sc4[tid])) * nw4[tid];
-    on4[tid + 256u] = half4(v1 * inv * float4(sc4[tid + 256u])) * nw4[tid + 256u];
+    on4[tid] = (half4(v0 * inv) * sc4[tid]) * nw4[tid];
+    on4[tid + 256u] = (half4(v1 * inv) * sc4[tid + 256u]) * nw4[tid + 256u];
 }
 
 
