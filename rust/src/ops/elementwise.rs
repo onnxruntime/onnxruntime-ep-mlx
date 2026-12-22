@@ -872,12 +872,15 @@ fn log_softmax_claim(node: &NodeView) -> ClaimResult {
 fn mod_type_claimable(version: i32, fmod: i64, dtype: ort::ONNXTensorElementDataType) -> bool {
     let integer = is_signed_integer(dtype) || is_unsigned_integer(dtype);
     let float = is_mlx_cpu_float(dtype)
+        && version < 28
         && (version >= 13
             || dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16);
-    (10..28).contains(&version)
+    // Mod-28 changes float special cases (not translated here) and restores
+    // integer truncation, which the integer handler already implements.
+    version >= 10
         && match fmod {
             0 => integer,
-            1 => float || (version < 13 && integer),
+            1 => float || (!(13..28).contains(&version) && integer),
             _ => false,
         }
 }
@@ -1163,7 +1166,7 @@ pub fn register(registry: &mut OpRegistry) {
             domain: "",
             op_type: "Mod",
             min_opset: 10,
-            max_opset: 27,
+            max_opset: K_ANY_OPSET,
             handler: mod_op,
             claim: mod_claim,
         },
@@ -1179,7 +1182,7 @@ mod tests {
     #[test]
     fn mod_versioned_type_contract() {
         use ort::*;
-        for version in [10, 11, 12, 13, 26, 27] {
+        for version in [10, 11, 12, 13, 26, 27, 28, 29] {
             for dtype in [
                 ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
                 ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16,
@@ -1191,7 +1194,10 @@ mod tests {
                 ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
             ] {
                 assert!(mod_type_claimable(version, 0, dtype));
-                assert_eq!(mod_type_claimable(version, 1, dtype), version < 13);
+                assert_eq!(
+                    mod_type_claimable(version, 1, dtype),
+                    !(13..28).contains(&version)
+                );
                 assert!(!mod_type_claimable(version, 2, dtype));
             }
             for dtype in [
@@ -1203,9 +1209,10 @@ mod tests {
                 assert!(!mod_type_claimable(version, 0, dtype));
                 assert_eq!(
                     mod_type_claimable(version, 1, dtype),
-                    version >= 13
-                        || dtype
-                            != ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+                    (13..28).contains(&version)
+                        || version < 13
+                            && dtype
+                                != ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
                 );
             }
         }
