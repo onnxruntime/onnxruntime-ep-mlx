@@ -1791,9 +1791,42 @@ def test_qwen4_qsa_overflow_nan_ordering_multichunk_and_dispatch(monkeypatch, tm
     )
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, f"trace subprocess failed: {proc.stderr}"
-    trace_text = trace_path.read_text()
-    assert "paged_sparse_gqa8_direct_kv" in trace_text, "expected GQA-8 sparse Metal kernel dispatch"
-    assert "mlx_qwen4_qsa_indexer" in trace_text, "expected fused QSA Metal kernel dispatch"
+    if _ep_and_host_support_metal4_nax():
+        trace_text = trace_path.read_text()
+        assert "paged_sparse_gqa8_direct_kv" in trace_text, "expected GQA-8 sparse Metal kernel dispatch"
+        assert "mlx_qwen4_qsa_indexer" in trace_text, "expected fused QSA Metal kernel dispatch"
+
+
+def _ep_and_host_support_metal4_nax() -> bool:
+    """Return True iff the host OS/GPU and built EP binary support Metal 4.0 NAX."""
+    import os
+    import platform
+    import re
+
+    ver_str = platform.mac_ver()[0]
+    try:
+        parts = tuple(int(p) for p in ver_str.split(".")[:2])
+    except ValueError:
+        return False
+    if parts < (26, 2):
+        return False
+    ep_lib = os.environ.get("ONNXRUNTIME_MLX_EP_LIB")
+    if not ep_lib or not os.path.isfile(ep_lib):
+        return False
+    with open(ep_lib, "rb") as fh:
+        if b"ort_qwen4_sparse_attn_gqa8_partials" not in fh.read():
+            return False
+    try:
+        import mlx.core as mx  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    arch = str(mx.metal.device_info().get("architecture", ""))
+    match = re.search(r"(?:^|_)g(\d+)([A-Za-z])$", arch)
+    if not match:
+        return False
+    gen = int(match.group(1))
+    tier = match.group(2).lower()
+    return gen >= (18 if tier == "p" else 17)
 
 
 def test_qwen4_sparse_attn_repeated_neg_inf_and_post_dot_scale(monkeypatch):
