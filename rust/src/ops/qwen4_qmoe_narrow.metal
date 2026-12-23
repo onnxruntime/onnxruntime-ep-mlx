@@ -16,24 +16,21 @@ const device WT* s = scales + (expert * N + row) * (K / 32) + lane / 2;
 float acc[4] = {0, 0, 0, 0};
 for (uint k = 0; k < K; k += 512) {
     float ax[16];
-    float sum = 0;
-    for (uint j = 0; j < 16; j += 4) {
-        sum += float(a[j]) + float(a[j + 1]) + float(a[j + 2]) + float(a[j + 3]);
-        ax[j] = a[j];
-        ax[j + 1] = a[j + 1] / 16.0f;
-        ax[j + 2] = a[j + 2] / 256.0f;
-        ax[j + 3] = a[j + 3] / 4096.0f;
+    for (uint j = 0; j < 16; ++j) {
+        ax[j] = float(a[j]);
     }
     for (uint j = 0; j < 4; ++j) {
         const device uint16_t* words = (const device uint16_t*)(w + j * (K / 8));
         float dot = 0;
         for (uint i = 0; i < 4; ++i) {
             uint16_t q = words[i];
-            dot += ax[i * 4] * (q & 0x000f) + ax[i * 4 + 1] * (q & 0x00f0)
-                 + ax[i * 4 + 2] * (q & 0x0f00) + ax[i * 4 + 3] * (q & 0xf000);
+            dot += ax[i * 4] * float(int(q & 0x000fu) - 8)
+                 + ax[i * 4 + 1] * float(int((q >> 4) & 0x000fu) - 8)
+                 + ax[i * 4 + 2] * float(int((q >> 8) & 0x000fu) - 8)
+                 + ax[i * 4 + 3] * float(int((q >> 12) & 0x000fu) - 8);
         }
         float scale = float(s[j * (K / 32)]);
-        acc[j] = fma(scale, dot - 8.0f * sum, acc[j]);
+        acc[j] = fma(scale, dot, acc[j]);
     }
     a += 512;
     w += 64;

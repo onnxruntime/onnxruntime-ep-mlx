@@ -1159,6 +1159,48 @@ def test_nax_std_int4_matmul_unaligned_n_weight_cancellation(N: int, M: int) -> 
     np.testing.assert_allclose(got, np.zeros((M, N), dtype=np.float16), atol=1e-3)
 
 
+def test_qwen4_narrow_qmoe_centered_cancellation_and_inf(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Narrow QMoE Metal kernel must avoid split-affine cancellation and Inf-Inf NaN."""
+    E, H, I, block = 256, 2048, 512, 32
+    fc1_w = np.full((E, 2 * I, H // 2), 0x88, dtype=np.uint8)
+    fc1_s = np.ones((E, 2 * I, H // block), dtype=np.float16)
+    fc2_w = np.full((E, H, I // 2), 0x88, dtype=np.uint8)
+    fc2_s = np.ones((E, H, I // block), dtype=np.float16)
+
+    # Experts 0..8: cancellation case — codes [8, 9, 8, ...], scale 1024; FC2 selects channel 0.
+    fc1_w[:8, :, 0] = 0x98
+    fc1_s[:8] = np.float16(1024.0)
+    fc2_w[:8, :, 0] = 0x89
+
+    # Experts 8..16: +Inf activation case — all codes 9 (+1), unit scales.
+    fc1_w[8:16] = 0x99
+    fc2_w[8:16] = 0x99
+
+    model_path = _save_qwen4_qmoe_init_model(
+        str(tmp_path / "qwen4_qmoe_narrow_centered.onnx"), fc1_w, fc1_s, fc2_w, fc2_s
+    )
+    x = np.zeros((2, H), dtype=np.float16)
+    x[0, 0] = np.float16(65504.0)
+    x[0, 1] = np.float16(2.0**-10)
+    x[1] = np.float16(np.inf)
+    router = np.full((2, E), np.float16(-60.0), dtype=np.float16)
+    router[0, :8] = np.float16(10.0)
+    router[1, 8:16] = np.float16(10.0)
+    feeds = {"input": x, "router": router}
+
+    monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_TOP8_ROUTER", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_GROUPED_QMOE", "0")
+    monkeypatch.setenv("ORT_MLX_QWEN4_NARROW_QMOE", "1")
+
+    got = _run_mlx_file(model_path, feeds)[0]
+    expected_row0 = np.full(H, np.float16(1.0 / (1.0 + np.exp(-1.0))), dtype=np.float16)
+    np.testing.assert_allclose(got[0], expected_row0, rtol=2e-2, atol=2e-2)
+    assert np.all(np.isposinf(got[1])), f"Expected +Inf for all-+Inf narrow QMoE, got {got[1, :4]}"
+
+
 def test_qwen4_nax_qmoe_weight_cancellation(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
