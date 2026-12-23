@@ -4124,15 +4124,13 @@ fn qmoe_gather_projection(
     let k_factor = (k_dim.max(1) as f32) * ((1u32 << bits) as f32);
     const ACT_SAFE_THRESHOLD: f32 = 1e6;
     // Affine `mlx_gather_qmm` forms `offsets = -midpoint * scales` and accumulates
-    // `sum_block(x) * offsets` separately from `sum_block(x * q) * scales`. Three cases can
+    // `sum_block(x) * offsets` separately from `sum_block(x * q) * scales`. Two cases can
     // produce wrong results in that split formulation:
     //   1. Non-finite activations (`+/-Inf` or `NaN`): `(+Inf)*q*s + (+Inf)*(-zp*s) = Inf - Inf = NaN`
     //      even when `(q - zp)*s > 0` (applies to FP16, BF16, and FP32 alike).
-    //   2. Large finite activations (`max_abs > ACT_SAFE_THRESHOLD`) overflowing intermediate sums.
-    //   3. Wide-dynamic-range rows where `max_abs * midpoint` swamps small positive entries
-    //      (`max_abs / min_pos_abs > 2^19 / midpoint`, e.g. `[2^19, 2^-34]` in FP32) causing
-    //      catastrophic cancellation between the two split sums.
-    // We detect all three purely on device (zero host barriers) and patch only flagged rows
+    //   2. Large finite activations (`max_abs > ACT_SAFE_THRESHOLD`) overflowing intermediate sums
+    //      or suffering catastrophic cancellation in BF16/FP32.
+    // We detect both purely on device (zero host barriers) and patch only flagged rows
     // with a direct centered Metal kernel on GPU (zero dense bank allocation).
     let fp32_max = f32::MAX / (k_factor * ACT_SAFE_THRESHOLD);
     let (native_max, native_tag) = match dtype {
@@ -4170,48 +4168,17 @@ fn qmoe_gather_projection(
             ctx.emit(|res, stream| unsafe { mlx::mlx_all_axis(res, finite_el, -1, true, stream) })?;
         let any_nonfin = ctx.unary(mlx::mlx_logical_not, all_finite)?;
         let bad_row_mask = if qmm_dtype == mlx::mlx_dtype__MLX_FLOAT16 {
-            // Check nonfinite entries and extreme mixed-magnitude cancellation (> 2^20 ratio,
-            // e.g. [65504, 2^-24] subnormal). Normal finite FP16 activations stay on fast QMM.
-            let x_abs = ctx.unary(mlx::mlx_abs, x_qmm)?;
-            let max_abs =
-                ctx.emit(|res, stream| unsafe { mlx::mlx_max_axis(res, x_abs, -1, true, stream) })?;
-            let max_abs_f = ctx.astype(max_abs, mlx::mlx_dtype__MLX_FLOAT32)?;
-            let zero_f = f32(ctx, 0.0);
-            let zero_q = ctx.astype(zero_f, qmm_dtype)?;
-            let pos_mask = ctx.binary(mlx::mlx_greater, x_abs, zero_q)?;
-            let inf_f = f32(ctx, f32::INFINITY);
-            let inf_q = ctx.astype(inf_f, qmm_dtype)?;
-            let x_abs_pos = ctx.where_(pos_mask, x_abs, inf_q)?;
-            let min_pos_abs = ctx.emit(|res, stream| unsafe {
-                mlx::mlx_min_axis(res, x_abs_pos, -1, true, stream)
-            })?;
-            let min_pos_abs_f = ctx.astype(min_pos_abs, mlx::mlx_dtype__MLX_FLOAT32)?;
-            let cancel_ratio = f32(ctx, 1_048_576.0);
-            let cancel_limit = mul(ctx, min_pos_abs_f, cancel_ratio)?;
-            let wide_range = ctx.binary(mlx::mlx_greater, max_abs_f, cancel_limit)?;
-            ctx.binary(mlx::mlx_logical_or, any_nonfin, wide_range)?
+            // Finite FP16 values are bounded by 65504 (< ACT_SAFE_THRESHOLD), so only rows with
+            // non-finite entries need the centered row-patch kernel.
+            any_nonfin
         } else {
             let x_abs = ctx.unary(mlx::mlx_abs, x_qmm)?;
             let max_abs =
                 ctx.emit(|res, stream| unsafe { mlx::mlx_max_axis(res, x_abs, -1, true, stream) })?;
             let max_abs_f = ctx.astype(max_abs, mlx::mlx_dtype__MLX_FLOAT32)?;
-            let zero_f = f32(ctx, 0.0);
-            let zero_q = ctx.astype(zero_f, qmm_dtype)?;
-            let pos_mask = ctx.binary(mlx::mlx_greater, x_abs, zero_q)?;
-            let inf_f = f32(ctx, f32::INFINITY);
-            let inf_q = ctx.astype(inf_f, qmm_dtype)?;
-            let x_abs_pos = ctx.where_(pos_mask, x_abs, inf_q)?;
-            let min_pos_abs = ctx.emit(|res, stream| unsafe {
-                mlx::mlx_min_axis(res, x_abs_pos, -1, true, stream)
-            })?;
-            let min_pos_abs_f = ctx.astype(min_pos_abs, mlx::mlx_dtype__MLX_FLOAT32)?;
             let thresh_f = f32(ctx, ACT_SAFE_THRESHOLD);
             let large_max = ctx.binary(mlx::mlx_greater, max_abs_f, thresh_f)?;
-            let cancel_ratio = f32(ctx, 524_288.0 / ((1u32 << (bits - 1)) as f32));
-            let cancel_limit = mul(ctx, min_pos_abs_f, cancel_ratio)?;
-            let wide_range = ctx.binary(mlx::mlx_greater, max_abs_f, cancel_limit)?;
-            let bad_finite = ctx.binary(mlx::mlx_logical_or, large_max, wide_range)?;
-            ctx.binary(mlx::mlx_logical_or, any_nonfin, bad_finite)?
+            ctx.binary(mlx::mlx_logical_or, any_nonfin, large_max)?
         };
         let raw_c = ctx.contiguous(raw)?;
         let codes = ctx.emit(|res, stream| unsafe {

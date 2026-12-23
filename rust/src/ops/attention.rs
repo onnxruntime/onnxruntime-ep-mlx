@@ -4237,43 +4237,17 @@ fn sparse_safe_paged_sdpa_chunk(
     };
 
     let allowed_f = ctx.astype(allowed, score_dt)?;
-    let mask_heads = ctx.shape_of(allowed)[1];
-    let total_nonfin = if mask_heads == 1 {
-        let tn_kv = ctx.matmul(allowed_f, v_nonfin_f)?;
-        if g > 1 {
-            let tn_exp = ctx.expand_dims(tn_kv, 2)?;
-            let bshape = [1, kh_heads, g, q_len, v_head];
-            let tn_bc = ctx.emit(|res, st| unsafe {
-                mlx::mlx_broadcast_to(res, tn_exp, bshape.as_ptr(), bshape.len(), st)
-            })?;
-            ctx.reshape(tn_bc, &[1, num_heads, q_len, v_head])?
-        } else {
-            tn_kv
-        }
-    } else if mask_heads == kh_heads {
-        let tn_kv = ctx.matmul(allowed_f, v_nonfin_f)?;
-        if g > 1 {
-            let tn_exp = ctx.expand_dims(tn_kv, 2)?;
-            let bshape = [1, kh_heads, g, q_len, v_head];
-            let tn_bc = ctx.emit(|res, st| unsafe {
-                mlx::mlx_broadcast_to(res, tn_exp, bshape.as_ptr(), bshape.len(), st)
-            })?;
-            ctx.reshape(tn_bc, &[1, num_heads, q_len, v_head])?
-        } else {
-            tn_kv
-        }
+    debug_assert_eq!(ctx.shape_of(allowed)[1], 1);
+    let tn_kv = ctx.matmul(allowed_f, v_nonfin_f)?;
+    let total_nonfin = if g > 1 {
+        let tn_exp = ctx.expand_dims(tn_kv, 2)?;
+        let bshape = [1, kh_heads, g, q_len, v_head];
+        let tn_bc = ctx.emit(|res, st| unsafe {
+            mlx::mlx_broadcast_to(res, tn_exp, bshape.as_ptr(), bshape.len(), st)
+        })?;
+        ctx.reshape(tn_bc, &[1, num_heads, q_len, v_head])?
     } else {
-        let allowed_g = if g > 1 {
-            ctx.reshape(allowed_f, &[1, kh_heads, g * q_len, s_len])?
-        } else {
-            allowed_f
-        };
-        let tn_g = ctx.matmul(allowed_g, v_nonfin_f)?;
-        if g > 1 {
-            ctx.reshape(tn_g, &[1, num_heads, q_len, v_head])?
-        } else {
-            tn_g
-        }
+        tn_kv
     };
 
     let abs_signed_inf = ctx.unary(mlx::mlx_abs, signed_inf)?;
@@ -4300,7 +4274,6 @@ fn sparse_safe_paged_sdpa(
     mask: mlx::mlx_array,
     head_sink: Option<mlx::mlx_array>,
     softcap: f32,
-    _kv_heads: i32,
     num_heads: i32,
     nq: i32,
     v_head: i32,
@@ -5328,8 +5301,7 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
         let o = if sparse {
             let mask_arr = mask.unwrap();
             let o = sparse_safe_paged_sdpa(
-                ctx, qh, kh, vh, scale, mask_arr, head_sink, softcap, kv_heads, num_heads, nq,
-                v_head,
+                ctx, qh, kh, vh, scale, mask_arr, head_sink, softcap, num_heads, nq, v_head,
             )?;
             attention_zero_fully_masked_rows(ctx, o, mask_arr)?
         } else {

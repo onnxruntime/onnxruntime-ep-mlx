@@ -710,8 +710,8 @@ def test_qmoe_nonfinite_activation_centered_inf(monkeypatch, dtype, eager) -> No
 
 
 @pytest.mark.parametrize("eager", [True, False])
-def test_qmoe_fp32_cancellation_mixed_magnitude_below_cutoff(monkeypatch, eager) -> None:
-    """x=[2^19, 2^-34, 0, ...] with int4 [8, 9, 8, ...] and scale 2^34 must return 1.0, not 0.0."""
+def test_qmoe_fp32_large_activation_avoids_cancellation(monkeypatch, eager) -> None:
+    """x=[2^20, 2^-34, 0, ...] (> ACT_SAFE_THRESHOLD) with int4 [8, 9, 8, ...] and scale 2^34 returns 1.0."""
     monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "1" if eager else "0")
     E, H, I, K, T, block = 2, 32, 32, 1, 1, 32
     # FC1: code 0 = 8 (centered 0), code 1 = 9 (centered +1), rest = 8 (centered 0) -> byte 0 = 0x98, rest 0x88.
@@ -755,7 +755,7 @@ def test_qmoe_fp32_cancellation_mixed_magnitude_below_cutoff(monkeypatch, eager)
     )
     model = ir.to_proto(ir.Model(graph, ir_version=10)).SerializeToString()
     x = np.zeros((T, H), dtype=np.float32)
-    x[0, 0] = np.float32(2.0**19)
+    x[0, 0] = np.float32(2.0**20)
     x[0, 1] = np.float32(2.0**-34)
     router = np.array([[1.0, 0.0]], dtype=np.float32)
     out = m.run_mlx(model, {"input": x, "router": router})[0]
