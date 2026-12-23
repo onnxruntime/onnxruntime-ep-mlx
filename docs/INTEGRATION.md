@@ -112,3 +112,19 @@ eligibility and precision guards are described in the
 Use [tracing](../examples/traces/README.md) to diagnose fallback, fragmentation,
 and compilation. Outputs are not bit-identical to ORT CPU; validate accuracy
 and latency for your model, including long generations.
+
+## Qwen4 QMoE execution controls
+
+For the Qwen4 `com.microsoft::QMoE` geometry (`E=256`, `H=2048`, `I=512`, `k=8`,
+4-bit `block_size=32`, FP16 SwiGLU without biases), the EP supports the
+following runtime environment variables:
+
+| Variable | Default | Behavior |
+|---|---|---|
+| `ORT_MLX_QWEN4_NAX_QMOE` | Enabled (`!= "0"`) on Metal 4.0 NAX GPUs | Uses the fused Metal 4.0 NAX QMoE kernel. Disabled automatically when `ORT_MLX_QWEN4_SCOPED_QMOE=1`. Set to `0` to fall back to generic gather-QMM. |
+| `ORT_MLX_QMOE_SMALLM` | Enabled (`!= "0"`) for `1 <= T <= 8` | Uses the small-`M` cooperative NAX QMoE path when `ORT_MLX_QWEN4_NAX_QMOE` is active. Set to `0` to force the tiled (`bm=8/16/32`) NAX path. |
+| `ORT_MLX_QWEN4_SCOPED_QMOE` | Disabled (`"0"`) | Resolves large external-data expert weight banks as per-run scoped mapped views instead of retaining them across runs. Disables `ORT_MLX_QWEN4_NAX_QMOE`. |
+| `ORT_MLX_QWEN4_NARROW_QMOE` | Disabled (`"0"`) | On the non-NAX FP16 gather path (`block_size=32`, 4-bit), uses the dedicated narrow QMoE Metal kernel for small token counts (`1 <= T <= 8`). |
+| `ORT_MLX_QWEN4_TOP8_ROUTER` | Disabled (`"0"`) | On the non-NAX gather path (`E=256`, `k=8`, `1 <= T <= 8`), replaces generic iterative top-k routing with the fused top-8 Metal router kernel. |
+| `ORT_MLX_QWEN4_GROUPED_QMOE` | Disabled (`"0"`) | On the non-NAX gather path, sorts tokens by expert for grouped `mlx_gather_qmm` dispatch when `T` is between `64` and `512` (inclusive). |
+| `ORT_MLX_QWEN4_WIDE_GROUPED` | Disabled (`"0"`) | Raises the upper token cap for `ORT_MLX_QWEN4_GROUPED_QMOE=1` from `512` to `1024`. |

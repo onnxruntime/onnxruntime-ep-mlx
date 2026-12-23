@@ -20,6 +20,14 @@ use crate::{deny, require};
 
 unsafe extern "C" {
     fn onnxrt_mlx_array_is_aligned(a: mlx::mlx_array, alignment: usize) -> c_int;
+    fn onnxrt_mlx_copy_to_aligned(
+        result: *mut mlx::mlx_array,
+        src: mlx::mlx_array,
+        alignment: usize,
+        stream: mlx::mlx_stream,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
     fn onnxrt_mlx_supports_nax_matmul(stream: mlx::mlx_stream) -> c_int;
     fn onnxrt_mlx_nax_std_int4_matmul(
         result: *mut mlx::mlx_array,
@@ -60,6 +68,31 @@ unsafe extern "C" {
 
 pub(crate) fn array_is_aligned(a: mlx::mlx_array, alignment: usize) -> bool {
     unsafe { onnxrt_mlx_array_is_aligned(a, alignment) != 0 }
+}
+
+pub(crate) fn copy_to_aligned(
+    ctx: &TranslationContext,
+    a: mlx::mlx_array,
+    alignment: usize,
+) -> Result<Array, MlxError> {
+    let mut raw = unsafe { mlx::mlx_array_new() };
+    let mut error = [0 as c_char; 256];
+    let rc = unsafe {
+        onnxrt_mlx_copy_to_aligned(
+            &mut raw,
+            a,
+            alignment,
+            ctx.stream(),
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    let out = Array::from_raw(raw);
+    if rc != 0 {
+        let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+        return Err(format!("aligned weight copy failed: {detail}"));
+    }
+    Ok(out)
 }
 
 pub(crate) fn supports_nax_matmul(ctx: &TranslationContext) -> bool {
@@ -2095,5 +2128,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn copy_to_aligned_realigns_offset_slice_without_buffer_sharing() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+
+        // Create a byte buffer and slice at byte offset 8 (8 mod 16). Because the parent buffer
+        // is only 8 bytes larger than the slice (<= 16384), mlx_copy would share the input buffer
+        // and preserve the misaligned offset.
+        let payload_u32: Vec<u32> = (0..64u32)
+            .map(|i| 0x1357_9bdfu32 ^ (i * 0x0101_0101))
+            .collect();
+        let mut bytes = vec![0xaau8; 8 + payload_u32.len() * 4];
+        for (idx, &w) in payload_u32.iter().enumerate() {
+            bytes[8 + idx * 4..8 + (idx + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let base = ctx.keep(Array::from_data(
+            bytes.as_ptr().cast(),
+            &[bytes.len() as i32],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        let starts = [8i32];
+        let stops = [bytes.len() as i32];
+        let strides = [1i32];
+        let sliced = ctx
+            .emit(|res, s| unsafe {
+                mlx::mlx_slice(
+                    res,
+                    base,
+                    starts.as_ptr(),
+                    1,
+                    stops.as_ptr(),
+                    1,
+                    strides.as_ptr(),
+                    1,
+                    s,
+                )
+            })
+            .expect("slice at offset 8");
+        let viewed = ctx
+            .emit(|res, s| unsafe { mlx::mlx_view(res, sliced, mlx::mlx_dtype__MLX_UINT32, s) })
+            .expect("view u32");
+        let mut to_eval = VectorArray::new();
+        to_eval.append(viewed);
+        crate::mlx::eval(&to_eval).expect("eval viewed slice");
+        assert!(
+            !array_is_aligned(viewed, 16),
+            "offset-8 slice must not report 16-byte alignment"
+        );
+
+        let aligned = copy_to_aligned(&ctx, viewed, 16).expect("copy_to_aligned");
+        let mut eval_aligned = VectorArray::new();
+        eval_aligned.append(aligned.as_raw());
+        crate::mlx::eval(&eval_aligned).expect("aligned buffer must be directly eval-able");
+        assert!(
+            array_is_aligned(aligned.as_raw(), 16),
+            "copy_to_aligned must produce a 16-byte aligned buffer"
+        );
+        let got = unsafe {
+            std::slice::from_raw_parts(
+                mlx::mlx_array_data_uint32(aligned.as_raw()),
+                payload_u32.len(),
+            )
+        };
+        assert_eq!(got, payload_u32.as_slice());
     }
 }

@@ -4664,11 +4664,11 @@ fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
                     return Ok(viewed);
                 }
                 if let Some(key) = key {
-                    // Copy once into an MLX-allocated (256-byte aligned) cache buffer instead of
-                    // copying the full weight bank on every token inside eval_gpu.
-                    let copied =
-                        ctx.emit(|res, stream| unsafe { mlx::mlx_copy(res, viewed, stream) })?;
-                    return ctx.cache_contiguous(key, copied);
+                    // Allocate a genuinely fresh MLX buffer (offset 0, 256-byte aligned) once
+                    // in plan.cache instead of copying the full weight bank on every eval_gpu.
+                    return ctx.build_cached(key, crate::resources::Class::Weights, |ctx| {
+                        crate::ops::packed_matmul::copy_to_aligned(ctx, viewed, 16)
+                    });
                 }
                 Ok(viewed)
             };

@@ -38,6 +38,17 @@ void write_error(char* error, size_t error_len, const char* msg) {
   }
 }
 
+bool is_aligned(const mx::array& a, size_t alignment) {
+  if ((a.offset() % alignment) != 0) {
+    return false;
+  }
+  if (!a.data_shared_ptr()) {
+    return false;
+  }
+  const auto addr = reinterpret_cast<uintptr_t>(a.data<void>());
+  return (addr % alignment) == 0;
+}
+
 #ifdef ORT_MLX_HAS_METAL4_NAX
 
 constexpr unsigned char kNaxMatMulMetallib[] = {
@@ -192,17 +203,6 @@ const NaxQMoEPipelines& load_nax_qmoe_pipelines(mx::metal::Device& device) {
     return p;
   }();
   return pipelines;
-}
-
-bool is_aligned(const mx::array& a, size_t alignment) {
-  if ((a.offset() % alignment) != 0) {
-    return false;
-  }
-  if (!a.data_shared_ptr()) {
-    return false;
-  }
-  const auto addr = reinterpret_cast<uintptr_t>(a.data<void>());
-  return (addr % alignment) == 0;
 }
 
 mx::array materialize_aligned(
@@ -739,17 +739,45 @@ class NaxQwen4QMoE : public mx::Primitive {
 }  // namespace
 
 extern "C" int onnxrt_mlx_array_is_aligned(mlx_array a_in, size_t alignment) {
-#ifdef ORT_MLX_HAS_METAL4_NAX
   if (!a_in.ctx || alignment == 0) {
     return 0;
   }
   const auto& a = *static_cast<const mx::array*>(a_in.ctx);
   return is_aligned(a, alignment) ? 1 : 0;
-#else
-  (void)a_in;
-  (void)alignment;
-  return 1;
-#endif
+}
+
+extern "C" int onnxrt_mlx_copy_to_aligned(
+    mlx_array* result,
+    mlx_array src_in,
+    size_t alignment,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+  try {
+    if (!result || !src_in.ctx || !stream.ctx || alignment == 0) {
+      throw std::invalid_argument("onnxrt_mlx_copy_to_aligned requires valid array, stream, and alignment");
+    }
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    auto c = mx::contiguous(*static_cast<const mx::array*>(src_in.ctx), false, execution);
+    c.eval();
+    mx::array out = c;
+    if (!is_aligned(c, alignment) && c.nbytes() > 0) {
+      // Allocate a fresh MLX buffer (offset 0, 256-byte aligned on Metal) instead of mx::copy,
+      // which shares the input buffer when buffer_size <= nbytes + 16384.
+      mx::array fresh(mx::allocator::malloc(c.nbytes()), c.shape(), c.dtype());
+      std::memcpy(fresh.data<void>(), c.data<void>(), c.nbytes());
+      out = std::move(fresh);
+    }
+    if (result->ctx) {
+      *static_cast<mx::array*>(result->ctx) = std::move(out);
+    } else {
+      result->ctx = new mx::array(std::move(out));
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
 }
 
 extern "C" int onnxrt_mlx_supports_nax_matmul(mlx_stream stream) {
