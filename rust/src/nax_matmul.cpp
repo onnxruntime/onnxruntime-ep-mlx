@@ -3066,10 +3066,8 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     const NaxQwen4QMoEParams qparams{tu, max_tiles, bm, 0u};
     const NaxMatMulParams dn_params{tu, 512u, 2048u, 16u};
 
-    static const bool use_smallm = [] {
-      const char* v = std::getenv("ORT_MLX_QMOE_SMALLM");
-      return (v && v[0] == '1' && v[1] == '\0');
-    }();
+    const char* smallm_env = std::getenv("ORT_MLX_QMOE_SMALLM");
+    const bool use_smallm = (smallm_env && smallm_env[0] == '1' && smallm_env[1] == '\0');
 
     if (tu <= 8u) {
       // Single packed 256-byte-aligned scratch buffer for all intermediates:
@@ -3136,29 +3134,49 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
       encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1});
       encoder.barrier();
 
-      // Stage 2b & Stage 3 CONCURRENT (sh_dn writes sh_out, fc1 writes a2 — disjoint!):
-      // 2b: Shared expert down projection [T, 512] @ [2048, 512]^T -> sh_out [T, 2048] (64 TGs)
-      encoder.set_compute_pipeline_state(pipelines.std_int4_ks8p_m8);
-      encoder.set_input_array(scratch, 0, off_sh_act);
-      encoder.set_input_array(sh_dn_w_al, 1);
-      encoder.set_input_array(sh_dn_s, 2);
-      encoder.set_output_array(scratch, 3, off_sh_out);
-      encoder.set_bytes(dn_params, 4);
-      encoder.dispatch_threadgroups({64, 1, 1}, {256, 1, 1});
+      // Stage 2b & Stage 3 CONCURRENT (sh_dn writes sh_out, fc1 writes a2 — disjoint subranges
+      // of `scratch`). Use `start_concurrent()` so MLX's buffer-level hazard tracker does not
+      // serialize them on the shared `scratch` MTLBuffer; the explicit barrier afterward covers
+      // both outputs before Stage 4/5.
+      {
+        auto concurrent = encoder.start_concurrent();
 
-      // Stage 3 & 4: QMoE FC1 + SwiGLU and FC2 + weighted scatter
+        // 2b: Shared expert down projection [T, 512] @ [2048, 512]^T -> sh_out [T, 2048] (64 TGs)
+        encoder.set_compute_pipeline_state(pipelines.std_int4_ks8p_m8);
+        encoder.set_input_array(scratch, 0, off_sh_act);
+        encoder.set_input_array(sh_dn_w_al, 1);
+        encoder.set_input_array(sh_dn_s, 2);
+        encoder.set_output_array(scratch, 3, off_sh_out);
+        encoder.set_bytes(dn_params, 4);
+        encoder.dispatch_threadgroups({64, 1, 1}, {256, 1, 1});
+
+        // Stage 3: QMoE FC1 + SwiGLU
+        if (use_smallm) {
+          encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_smallm_fc1);
+          encoder.set_input_array(x_al, 0);
+          encoder.set_input_array(fc1_w_al, 1);
+          encoder.set_input_array(fc1_s, 2);
+          encoder.set_input_array(scratch, 3, off_tile_cnt);
+          encoder.set_input_array(scratch, 4, off_tile_meta);
+          encoder.set_input_array(scratch, 5, off_sorted_tok);
+          encoder.set_output_array(scratch, 6, off_a2);
+          encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {128, 1, 1});
+        } else {
+          encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_fc1_bm8);
+          encoder.set_input_array(x_al, 0);
+          encoder.set_input_array(fc1_w_al, 1);
+          encoder.set_input_array(fc1_s, 2);
+          encoder.set_input_array(scratch, 3, off_tile_cnt);
+          encoder.set_input_array(scratch, 4, off_tile_meta);
+          encoder.set_input_array(scratch, 5, off_sorted_tok);
+          encoder.set_output_array(scratch, 6, off_a2);
+          encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
+        }
+      }
+      encoder.barrier();
+
+      // Stage 4: QMoE FC2 + weighted scatter
       if (use_smallm) {
-        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_smallm_fc1);
-        encoder.set_input_array(x_al, 0);
-        encoder.set_input_array(fc1_w_al, 1);
-        encoder.set_input_array(fc1_s, 2);
-        encoder.set_input_array(scratch, 3, off_tile_cnt);
-        encoder.set_input_array(scratch, 4, off_tile_meta);
-        encoder.set_input_array(scratch, 5, off_sorted_tok);
-        encoder.set_output_array(scratch, 6, off_a2);
-        encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {128, 1, 1});
-        encoder.barrier();
-
         encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_smallm_fc2);
         encoder.set_input_array(scratch, 0, off_a2);
         encoder.set_input_array(fc2_w_al, 1);
@@ -3171,17 +3189,6 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
         encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {128, 1, 1});
         encoder.barrier();
       } else {
-        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_fc1_bm8);
-        encoder.set_input_array(x_al, 0);
-        encoder.set_input_array(fc1_w_al, 1);
-        encoder.set_input_array(fc1_s, 2);
-        encoder.set_input_array(scratch, 3, off_tile_cnt);
-        encoder.set_input_array(scratch, 4, off_tile_meta);
-        encoder.set_input_array(scratch, 5, off_sorted_tok);
-        encoder.set_output_array(scratch, 6, off_a2);
-        encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
-        encoder.barrier();
-
         encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_fc2_bm8);
         encoder.set_input_array(scratch, 0, off_a2);
         encoder.set_input_array(fc2_w_al, 1);

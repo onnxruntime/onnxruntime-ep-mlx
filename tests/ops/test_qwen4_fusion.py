@@ -1,0 +1,269 @@
+"""End-to-end fusion-on vs fusion-off parity tests for Qwen4 mHC/SwiGLU/SigmoidMul fusions."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import numpy as np
+import onnx
+from onnx import TensorProto, helper, numpy_helper
+import pytest
+
+
+def _build_qwen4_fusion_model(path: Path) -> None:
+    """Build a small FP16 ONNX graph exercising Qwen4 mHC norm, mhc_pre, Split-SwiGLU,
+    SigmoidMul, and HcInjectAndNorm end-to-end through MLXExecutionProvider."""
+    rng = np.random.default_rng(2026)
+
+    def _init_f16(name: str, shape: tuple[int, ...], scale: float = 0.05) -> onnx.TensorProto:
+        arr = (rng.standard_normal(shape) * scale).astype(np.float16)
+        return numpy_helper.from_array(arr, name=name)
+
+    def _init_i64(name: str, vals: list[int]) -> onnx.TensorProto:
+        return numpy_helper.from_array(np.array(vals, dtype=np.int64), name=name)
+
+    # Packed 4-bit weights (block_size=32, 16 bytes/block) for mhc_down (8192->260),
+    # mhc_up (256->8192), and a small MLP projection (2048->1024, 512->2048).
+    w_down = numpy_helper.from_array(
+        rng.integers(0, 256, size=(260, 256, 16), dtype=np.uint8), name="w_down"
+    )
+    s_down = _init_f16("s_down", (260, 256), scale=0.01)
+    w_up = numpy_helper.from_array(
+        rng.integers(0, 256, size=(8192, 8, 16), dtype=np.uint8), name="w_up"
+    )
+    s_up = _init_f16("s_up", (8192, 8), scale=0.01)
+    w_gu = numpy_helper.from_array(
+        rng.integers(0, 256, size=(1024, 64, 16), dtype=np.uint8), name="w_gu"
+    )
+    s_gu = _init_f16("s_gu", (1024, 64), scale=0.01)
+    w_dn = numpy_helper.from_array(
+        rng.integers(0, 256, size=(2048, 16, 16), dtype=np.uint8), name="w_dn"
+    )
+    s_dn = _init_f16("s_dn", (2048, 16), scale=0.01)
+
+    initializers = [
+        w_down,
+        s_down,
+        w_up,
+        s_up,
+        w_gu,
+        s_gu,
+        w_dn,
+        s_dn,
+        _init_f16("norm1_scale", (2048,), scale=0.5),
+        _init_f16("norm1_weight", (8192,), scale=0.5),
+        _init_f16("norm2_scale", (2048,), scale=0.5),
+        _init_f16("norm2_weight", (8192,), scale=0.5),
+        _init_i64("shape_4_2048", [-1, 4, 2048]),
+        _init_i64("shape_8192", [-1, 8192]),
+        _init_i64("split_256_4", [256, 4]),
+        _init_i64("split_512_512", [512, 512]),
+        _init_i64("axis_m2", [-2]),
+        _init_i64("axis_m1", [-1]),
+        numpy_helper.from_array(np.array(4.0, dtype=np.float16), name="c_four"),
+        numpy_helper.from_array(np.array(2.0, dtype=np.float16), name="c_two"),
+    ]
+
+    nodes = [
+        # 1. HcNorm: Reshape([-1,4,2048]) -> SimplifiedLayerNormalization -> Reshape([-1,8192]) -> Mul
+        helper.make_node("Reshape", ["streams", "shape_4_2048"], ["r1"]),
+        helper.make_node(
+            "SimplifiedLayerNormalization",
+            ["r1", "norm1_scale"],
+            ["ln1"],
+            axis=-1,
+            epsilon=1e-6,
+            stash_type=1,
+        ),
+        helper.make_node("Reshape", ["ln1", "shape_8192"], ["r2"]),
+        helper.make_node("Mul", ["r2", "norm1_weight"], ["hc_norm"]),
+        # 2. MhcPre: MatMulNBits(8192->260) -> HcDownAct -> MatMulNBits(256->8192) -> HcPreMixMean
+        helper.make_node(
+            "MatMulNBits",
+            ["hc_norm", "w_down", "s_down"],
+            ["raw260"],
+            domain="com.microsoft",
+            K=8192,
+            N=260,
+            bits=4,
+            block_size=32,
+        ),
+        helper.make_node("Split", ["raw260", "split_256_4"], ["sp_down", "sp_inj"], axis=-1),
+        helper.make_node("Div", ["sp_down", "c_four"], ["d0"]),
+        helper.make_node("Sigmoid", ["d0"], ["s0"]),
+        helper.make_node("Mul", ["d0", "s0"], ["down_act"]),
+        helper.make_node("Div", ["sp_inj", "c_four"], ["d1"]),
+        helper.make_node("Sigmoid", ["d1"], ["s1"]),
+        helper.make_node("Mul", ["s1", "c_two"], ["inject_w"]),
+        helper.make_node(
+            "MatMulNBits",
+            ["down_act", "w_up", "s_up"],
+            ["up_raw"],
+            domain="com.microsoft",
+            K=256,
+            N=8192,
+            bits=4,
+            block_size=32,
+        ),
+        helper.make_node("Sigmoid", ["up_raw"], ["up_sig"]),
+        helper.make_node("Reshape", ["up_sig", "shape_4_2048"], ["up_4"]),
+        helper.make_node("Reshape", ["hc_norm", "shape_4_2048"], ["hn_4"]),
+        helper.make_node("Mul", ["hn_4", "up_4"], ["mixed_4"]),
+        helper.make_node("ReduceMean", ["mixed_4", "axis_m2"], ["mixed"], keepdims=0),
+        # 3. Split-SwiGLU + SigmoidMul block: MatMulNBits(2048->1024) -> SplitSwiGLU -> MatMulNBits(512->2048) -> SigmoidMul
+        helper.make_node(
+            "MatMulNBits",
+            ["mixed", "w_gu", "s_gu"],
+            ["gu_out"],
+            domain="com.microsoft",
+            K=2048,
+            N=1024,
+            bits=4,
+            block_size=32,
+        ),
+        helper.make_node("Split", ["gu_out", "split_512_512"], ["gate", "up"], axis=-1),
+        helper.make_node("Sigmoid", ["gate"], ["gate_sig"]),
+        helper.make_node("Mul", ["gate", "gate_sig"], ["gate_silu"]),
+        helper.make_node("Mul", ["gate_silu", "up"], ["swiglu"]),
+        helper.make_node(
+            "MatMulNBits",
+            ["swiglu", "w_dn", "s_dn"],
+            ["dn_out"],
+            domain="com.microsoft",
+            K=512,
+            N=2048,
+            bits=4,
+            block_size=32,
+        ),
+        helper.make_node("Sigmoid", ["gate_in"], ["out_gate_sig"]),
+        helper.make_node("Mul", ["dn_out", "out_gate_sig"], ["block_out"]),
+        # 4. HcInject + HcNorm -> super-fused into Qwen4HcInjectAndNorm
+        helper.make_node("Unsqueeze", ["block_out", "axis_m2"], ["bo_u"]),
+        helper.make_node("Unsqueeze", ["inject_w", "axis_m1"], ["iw_u"]),
+        helper.make_node("Mul", ["bo_u", "iw_u"], ["inj_mul"]),
+        helper.make_node("Reshape", ["inj_mul", "shape_8192"], ["inj_flat"]),
+        helper.make_node("Add", ["streams", "inj_flat"], ["out_streams"]),
+        helper.make_node("Reshape", ["out_streams", "shape_4_2048"], ["r3"]),
+        helper.make_node(
+            "SimplifiedLayerNormalization",
+            ["r3", "norm2_scale"],
+            ["ln2"],
+            axis=-1,
+            epsilon=1e-6,
+            stash_type=1,
+        ),
+        helper.make_node("Reshape", ["ln2", "shape_8192"], ["r4"]),
+        helper.make_node("Mul", ["r4", "norm2_weight"], ["out_norm"]),
+    ]
+
+    graph = helper.make_graph(
+        nodes,
+        "qwen4_fusion_e2e",
+        [
+            helper.make_tensor_value_info("streams", TensorProto.FLOAT16, ["T", 8192]),
+            helper.make_tensor_value_info("gate_in", TensorProto.FLOAT16, ["T", 2048]),
+        ],
+        [
+            helper.make_tensor_value_info("out_streams", TensorProto.FLOAT16, ["T", 8192]),
+            helper.make_tensor_value_info("out_norm", TensorProto.FLOAT16, ["T", 8192]),
+        ],
+        initializers,
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
+        ir_version=10,
+    )
+    onnx.save(model, str(path))
+
+
+_SUBPROCESS_RUNNER = textwrap.dedent(
+    """
+    import os
+    import sys
+    import numpy as np
+    import onnxruntime as ort
+
+    model_path, inputs_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+    lib = os.environ["ONNXRUNTIME_MLX_EP_LIB"]
+    ort.register_execution_provider_library("MLXExecutionProvider", os.path.abspath(lib))
+    opts = ort.SessionOptions()
+    opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    sess = ort.InferenceSession(model_path, opts, providers=["MLXExecutionProvider"])
+    data = np.load(inputs_path)
+    out_streams, out_norm = sess.run(None, {"streams": data["streams"], "gate_in": data["gate_in"]})
+    np.savez(out_path, out_streams=out_streams, out_norm=out_norm)
+    """
+)
+
+
+def _run_in_subprocess(
+    model_path: Path,
+    inputs_path: Path,
+    out_path: Path,
+    trace_path: Path,
+    fuse_enabled: bool,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    env = os.environ.copy()
+    env["ORT_MLX_FUSE_QWEN4_MHC"] = "1" if fuse_enabled else "0"
+    env["ONNXRUNTIME_EP_MLX_TRACE"] = str(trace_path)
+    proc = subprocess.run(
+        [sys.executable, "-c", _SUBPROCESS_RUNNER, str(model_path), str(inputs_path), str(out_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"subprocess fuse={fuse_enabled} failed (rc={proc.returncode}):\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    res = np.load(out_path)
+    return res["out_streams"], res["out_norm"], trace_path.read_text()
+
+
+@pytest.mark.parametrize("seq_len", [1, 4, 17])
+def test_qwen4_fusion_on_vs_off_parity(tmp_path: Path, seq_len: int) -> None:
+    """Verify Qwen4 fusion-on matches fusion-off end-to-end across M=1, M=4 (NAX), and M=17 (fallback)."""
+    model_path = tmp_path / "qwen4_fusion.onnx"
+    _build_qwen4_fusion_model(model_path)
+
+    rng = np.random.default_rng(100 + seq_len)
+    streams = (rng.standard_normal((seq_len, 8192)) * 0.25).astype(np.float16)
+    gate_in = (rng.standard_normal((seq_len, 2048)) * 0.5).astype(np.float16)
+    inputs_path = tmp_path / f"inputs_{seq_len}.npz"
+    np.savez(inputs_path, streams=streams, gate_in=gate_in)
+
+    fused_streams, fused_norm, fused_trace = _run_in_subprocess(
+        model_path,
+        inputs_path,
+        tmp_path / f"fused_{seq_len}.npz",
+        tmp_path / f"fused_{seq_len}.trace.json",
+        fuse_enabled=True,
+    )
+    unfused_streams, unfused_norm, unfused_trace = _run_in_subprocess(
+        model_path,
+        inputs_path,
+        tmp_path / f"unfused_{seq_len}.npz",
+        tmp_path / f"unfused_{seq_len}.trace.json",
+        fuse_enabled=False,
+    )
+
+    for fused_op in (
+        "Qwen4HcNorm",
+        "Qwen4MhcPre",
+        "Qwen4SplitSwiglu",
+        "Qwen4SigmoidMul",
+        "Qwen4HcInjectAndNorm",
+    ):
+        assert f'"op_type":"{fused_op}"' in fused_trace, f"expected {fused_op} in fused trace"
+        assert f'"op_type":"{fused_op}"' not in unfused_trace, f"unexpected {fused_op} in unfused trace"
+
+    assert np.all(np.isfinite(fused_streams))
+    assert np.all(np.isfinite(fused_norm))
+    np.testing.assert_allclose(fused_streams, unfused_streams, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(fused_norm, unfused_norm, rtol=2e-2, atol=2e-2)

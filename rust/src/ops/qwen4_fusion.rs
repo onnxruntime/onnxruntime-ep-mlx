@@ -2714,11 +2714,35 @@ fn fuse_dflash2_dynconv(nodes: &mut Vec<NodeDesc>) -> usize {
     count
 }
 
+/// Collect every tensor name referenced by raw `NodeDesc::inputs` (recursing into subgraphs).
+/// `visit_runtime_dependencies` intentionally skips `inputs[1]` on packed `GroupedMatMul` nodes
+/// (runtime uses the `DequantizePacked` payload), while `regional::Schedule::build_with_policy`
+/// still walks `inputs[1]` to keep its `Reshape` producer out of compiled regions.
+fn collect_raw_inputs<'a>(nodes: &'a [NodeDesc], out: &mut HashSet<&'a str>) {
+    for n in nodes {
+        for inp in &n.inputs {
+            if !inp.name.is_empty() {
+                out.insert(inp.name.as_str());
+            }
+        }
+        for sub in &n.subgraphs {
+            for out_name in &sub.output_names {
+                if !out_name.is_empty() {
+                    out.insert(out_name.as_str());
+                }
+            }
+            collect_raw_inputs(&sub.nodes, out);
+        }
+    }
+}
+
 /// Pass 8: Dead-code elimination for pure side-effect-free nodes left unused after fusion.
 fn dce_pure_nodes(nodes: &mut Vec<NodeDesc>) -> usize {
     let mut total_removed = 0usize;
     loop {
         let g = GraphIndex::build(nodes);
+        let mut raw_consumed = HashSet::new();
+        collect_raw_inputs(nodes, &mut raw_consumed);
         let mut dead = HashSet::new();
         for (i, n) in nodes.iter().enumerate() {
             let is_pure = n.domain.is_empty()
@@ -2742,7 +2766,10 @@ fn dce_pure_nodes(nodes: &mut Vec<NodeDesc>) -> usize {
                 continue;
             }
             let any_live = n.outputs.iter().any(|o| {
-                o.external || (!o.name.is_empty() && !g.consumer_list(&o.name).is_empty())
+                o.external
+                    || (!o.name.is_empty()
+                        && (!g.consumer_list(&o.name).is_empty()
+                            || raw_consumed.contains(o.name.as_str())))
             });
             if !any_live {
                 dead.insert(i);
@@ -5119,6 +5146,1451 @@ mod tests {
         let val = half::f16::from_bits(y_bits[0]).to_f32();
         assert!(val.is_finite(), "expected finite result, got {val}");
         assert!(val.abs() < 1e-2, "expected ~0.0, got {val}");
+    }
+
+    fn make_init_ref(
+        name: &str,
+        bytes: Vec<u8>,
+        dtype: ort::ONNXTensorElementDataType,
+        shape: Vec<i64>,
+    ) -> TensorRef {
+        let count: usize = shape.iter().map(|&d| d as usize).product();
+        let owned = std::sync::Arc::new(crate::host_bytes::HostBytes::from(bytes));
+        let data = owned.as_ptr().cast();
+        TensorRef {
+            name: name.to_string(),
+            source: Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: false,
+            init: Some(crate::engine::InitData {
+                data,
+                dtype,
+                shape,
+                count,
+                owned: Some(owned),
+            }),
+        }
+    }
+
+    #[test]
+    fn dce_pure_nodes_preserves_packed_grouped_matmul_reshape_for_regional_schedule() {
+        let mut decode = mk_node(
+            "decode",
+            "",
+            "DequantizePacked",
+            vec![t_ctx("packed")],
+            vec![out_ref("decoded", FP32, false)],
+            vec![],
+            vec![],
+            vec![("format", "gguf:q4_k")],
+        );
+        decode.since_version = 29;
+        decode.int_arrays.insert("shape".into(), vec![2, 4, 256]);
+        decode.compile_shape_safety = CompileShapeSafety::Shapeless;
+
+        let mut shape_c = mk_const_i64("w_shape", &[2, 4, 256]);
+        shape_c.since_version = 29;
+        shape_c.compile_shape_safety = CompileShapeSafety::Shapeless;
+
+        let mut reshape = mk_node(
+            "w_reshape",
+            "",
+            "Reshape",
+            vec![t_inter("decoded"), t_inter("w_shape")],
+            vec![out_ref("view", FP32, false)],
+            vec![("allowzero", 1)],
+            vec![],
+            vec![],
+        );
+        reshape.since_version = 29;
+        reshape.compile_shape_safety = CompileShapeSafety::Shapeless;
+
+        let mut id_in = mk_node(
+            "id_in",
+            "",
+            "Identity",
+            vec![t_ctx("input")],
+            vec![out_ref("x", FP32, false)],
+            vec![],
+            vec![],
+            vec![],
+        );
+        id_in.since_version = 29;
+        id_in.compile_shape_safety = CompileShapeSafety::Shapeless;
+
+        let mut grouped = mk_node(
+            "gmm",
+            "",
+            "GroupedMatMul",
+            vec![t_inter("x"), t_inter("view"), t_ctx("indices")],
+            vec![out_ref("y", FP32, false)],
+            vec![("transB", 1)],
+            vec![],
+            vec![],
+        );
+        grouped.since_version = 29;
+        grouped.compile_shape_safety = CompileShapeSafety::Shapeless;
+
+        let mut id_out = mk_node(
+            "id_out",
+            "",
+            "Identity",
+            vec![t_inter("y")],
+            vec![out_ref("result", FP32, true)],
+            vec![],
+            vec![],
+            vec![],
+        );
+        id_out.since_version = 29;
+        id_out.compile_shape_safety = CompileShapeSafety::Shapeless;
+
+        // Trigger a real fusion (Sigmoid + Mul -> Qwen4SigmoidMul) so `dce_pure_nodes` executes.
+        let sig = mk_node(
+            "sig",
+            "",
+            "Sigmoid",
+            vec![t_ctx("gate_in")],
+            vec![out_ref("sig_out", FP16, false)],
+            vec![],
+            vec![],
+            vec![],
+        );
+        let mul = mk_node(
+            "mul",
+            "",
+            "Mul",
+            vec![t_ctx("val_in"), t_inter("sig_out")],
+            vec![out_ref("gated_out", FP16, true)],
+            vec![],
+            vec![],
+            vec![],
+        );
+
+        let mut nodes = vec![id_in, decode, shape_c, reshape, grouped, id_out, sig, mul];
+        crate::ops::packed::recognize(&mut nodes, &HashSet::new()).unwrap();
+        assert!(
+            nodes
+                .iter()
+                .find(|n| n.op_type == "GroupedMatMul")
+                .unwrap()
+                .packed_weight
+                .is_some(),
+            "expected GroupedMatMul to recognize packed weight"
+        );
+
+        fuse_plan_nodes_unconditional(&mut nodes, false, false);
+
+        assert!(
+            nodes.iter().any(|n| n.op_type == OP_SIGMOID_MUL),
+            "expected trigger fusion to run"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.op_type == "Reshape" && n.outputs[0].name == "view"),
+            "dce_pure_nodes must keep Reshape feeding packed GroupedMatMul inputs[1]"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.op_type == "Constant" && n.outputs[0].name == "w_shape"),
+            "dce_pure_nodes must keep shape Constant feeding packed GroupedMatMul Reshape"
+        );
+
+        let schedule = crate::regional::Schedule::build_for_test(&nodes)
+            .expect("regional::Schedule::build_for_test must succeed after Qwen4 fusion + DCE");
+        let captured = schedule.captured_outputs();
+        assert!(captured.contains(&"result"));
+        assert!(!captured.contains(&"decoded") && !captured.contains(&"view"));
+    }
+
+    #[test]
+    fn qwen4_mhc_pre_fp32_post_group_scale_cancellation() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+            return;
+        }
+        // Codes (+5, +2, -7) with scale 1025.0 cancel to exact 0.0 in FP32 post-group scaling,
+        // whereas FP16 pre-scaling rounds 1025*5=5125->5124 and 1025*(-7)=-7175->-7176 (sum=-2.0).
+        // Unsigned nibbles: 8+5=13 (0xD), 8+2=10 (0xA), 8-7=1 (0x1), rest 8 (0x8).
+        let cancel_word: u32 = 0x8888_81AD;
+        let zero_word: u32 = 0x8888_8888;
+        let plus1_word: u32 = 0x8888_8889;
+        let s1025 = half::f16::from_f32(1025.0).to_bits();
+        let s1 = half::f16::from_f32(1.0).to_bits();
+        let one_f16 = half::f16::from_f32(1.0).to_bits();
+
+        // Case A: mhc_down cancellation -> raw260 == 0 -> inject_w == sigmoid(0) == 0.5
+        let hn_bits = vec![one_f16; 8192];
+        let mut w_down_u32 = vec![zero_word; 260 * 1024];
+        for r in 0..260 {
+            w_down_u32[r * 1024] = cancel_word;
+        }
+        let s_down_u16 = vec![s1025; 260 * 256];
+        let w_up_u32 = vec![zero_word; 8192 * 32];
+        let s_up_u16 = vec![s1; 8192 * 8];
+
+        let hn = ctx.keep(Array::from_data(
+            hn_bits.as_ptr().cast(),
+            &[1, 8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let w_down = ctx.keep(Array::from_data(
+            w_down_u32.as_ptr().cast(),
+            &[260, 1024],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let s_down = ctx.keep(Array::from_data(
+            s_down_u16.as_ptr().cast(),
+            &[260, 256],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let w_up = ctx.keep(Array::from_data(
+            w_up_u32.as_ptr().cast(),
+            &[8192, 32],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let s_up = ctx.keep(Array::from_data(
+            s_up_u16.as_ptr().cast(),
+            &[8192, 8],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let mut err = [0 as c_char; 256];
+        let mut out_mix = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
+        let mut out_inj = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            onnxrt_mlx_qwen4_mhc_pre(
+                &mut out_mix,
+                &mut out_inj,
+                hn,
+                w_down,
+                s_down,
+                w_up,
+                s_up,
+                stream.as_raw(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, 0, "Case A failed: {}", c_err_string(&err));
+        let out_inj = ctx.keep(Array::from_raw(out_inj));
+        let _out_mix = ctx.keep(Array::from_raw(out_mix));
+        let inj_bits = eval_to_f16_bits(out_inj, 4);
+        for (i, &b) in inj_bits.iter().enumerate() {
+            let v = half::f16::from_bits(b).to_f32();
+            assert!(
+                (v - 1.0).abs() < 1e-3,
+                "mhc_down cancellation failed at inj[{i}]: got {v}, expected 1.0 (2*sigmoid(0))"
+            );
+        }
+
+        // Case B: nonzero constant down[0..256] = silu(1.0) feeds mhc_up with (+5,+2,-7)*1025
+        // -> up_raw == 0 -> sigmoid(0) == 0.5 -> mixed == mean(0.5 * 1.0) == 0.5.
+        let mut w_down_b = vec![zero_word; 260 * 1024];
+        for r in 0..256 {
+            w_down_b[r * 1024] = plus1_word;
+        }
+        let s_down_b = vec![s1; 260 * 256];
+        let mut w_up_b = vec![zero_word; 8192 * 32];
+        for r in 0..8192 {
+            w_up_b[r * 32] = cancel_word;
+        }
+        let s_up_b = vec![s1025; 8192 * 8];
+        let w_down = ctx.keep(Array::from_data(
+            w_down_b.as_ptr().cast(),
+            &[260, 1024],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let s_down = ctx.keep(Array::from_data(
+            s_down_b.as_ptr().cast(),
+            &[260, 256],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let w_up = ctx.keep(Array::from_data(
+            w_up_b.as_ptr().cast(),
+            &[8192, 32],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let s_up = ctx.keep(Array::from_data(
+            s_up_b.as_ptr().cast(),
+            &[8192, 8],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let mut out_mix = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
+        let mut out_inj = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            onnxrt_mlx_qwen4_mhc_pre(
+                &mut out_mix,
+                &mut out_inj,
+                hn,
+                w_down,
+                s_down,
+                w_up,
+                s_up,
+                stream.as_raw(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, 0, "Case B failed: {}", c_err_string(&err));
+        let out_mix = ctx.keep(Array::from_raw(out_mix));
+        let _out_inj = ctx.keep(Array::from_raw(out_inj));
+        let mix_bits = eval_to_f16_bits(out_mix, 2048);
+        for (i, &b) in mix_bits.iter().enumerate() {
+            let v = half::f16::from_bits(b).to_f32();
+            assert!(
+                (v - 0.5).abs() < 1e-3,
+                "mhc_up cancellation failed at mix[{i}]: got {v}, expected 0.5"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_block_fp32_post_group_scale_cancellation() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+            return;
+        }
+        let cancel_word: u32 = 0x8888_81AD; // (+5, +2, -7, 0...)
+        let zero_word: u32 = 0x8888_8888;
+        let plus1_word: u32 = 0x8888_8889; // (+1, 0...)
+        let s1025 = half::f16::from_f32(1025.0).to_bits();
+        let s1 = half::f16::from_f32(1.0).to_bits();
+        let one_f16 = half::f16::from_f32(1.0).to_bits();
+        let zero_f16 = half::f16::from_f32(0.0).to_bits();
+
+        // Expert weights: expert 0 produces +silu(1.0) on channel 0; experts 1..255 produce 0.
+        let mut fc1_u32 = vec![zero_word; 256 * 1024 * 256];
+        // Expert 0, gate row 0 and up row 1 (interleaved) have +1 on k=0 -> gate=1, up=1 -> act[0]=silu(1).
+        fc1_u32[0] = plus1_word;
+        fc1_u32[256] = plus1_word;
+        let fc1_s_u16 = vec![s1; 256 * 1024 * 64];
+        let mut fc2_u32 = vec![zero_word; 256 * 2048 * 64];
+        // Expert 0, output row 0 has +1 on k=0 -> expert 0 output[0] = silu(1.0).
+        fc2_u32[0] = plus1_word;
+        let fc2_s_u16 = vec![s1; 256 * 2048 * 16];
+
+        let fc1_w = ctx.keep(Array::from_data(
+            fc1_u32.as_ptr().cast(),
+            &[256, 1024, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let fc1_s = ctx.keep(Array::from_data(
+            fc1_s_u16.as_ptr().cast(),
+            &[256, 1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let fc2_w = ctx.keep(Array::from_data(
+            fc2_u32.as_ptr().cast(),
+            &[256, 2048, 64],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let fc2_s = ctx.keep(Array::from_data(
+            fc2_s_u16.as_ptr().cast(),
+            &[256, 2048, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+
+        // 1) Test sh_gu (gate & up) + router cancellation at both M=1 (m8) and M=9 (m16):
+        //    - sh_gu has (+5,+2,-7)*1025 on all rows -> sh_act == 0 -> sh_dn == 0
+        //      (FP16 pre-scale yields sh_gu=-2 -> silu(-2)*(-2) = +0.477 != 0!)
+        //    - router row 0 has +1*1 -> logit 1.0; rows 1..255 have (+5,+2,-7)*1025 -> logit 0.0
+        //      (FP16 pre-scale yields rows 1..255 logit -2.0 -> softmax w0 = 0.742 instead of 0.280!)
+        let mut sh_gu_u32 = vec![zero_word; 1024 * 256];
+        for r in 0..1024 {
+            sh_gu_u32[r * 256] = cancel_word;
+        }
+        let sh_gu_s_u16 = vec![s1025; 1024 * 64];
+        let mut sh_dn_u32 = vec![zero_word; 2048 * 64];
+        // Make sh_dn row 1 sensitive to sh_act[0] (+1) so any sh_gu non-zero leaks to channel 1.
+        sh_dn_u32[64] = plus1_word;
+        let sh_dn_s_u16 = vec![s1; 2048 * 16];
+        let sh_gate_u32 = vec![zero_word; 256];
+        let sh_gate_s_u16 = [s1; 64];
+        let mut router_u32 = vec![zero_word; 256 * 256];
+        router_u32[0] = plus1_word;
+        for r in 1..256 {
+            router_u32[r * 256] = cancel_word;
+        }
+        let mut router_s_u16 = vec![s1025; 256 * 64];
+        router_s_u16[..64].fill(s1);
+
+        let sh_gu_w = ctx.keep(Array::from_data(
+            sh_gu_u32.as_ptr().cast(),
+            &[1024, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_gu_s = ctx.keep(Array::from_data(
+            sh_gu_s_u16.as_ptr().cast(),
+            &[1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_dn_w = ctx.keep(Array::from_data(
+            sh_dn_u32.as_ptr().cast(),
+            &[2048, 64],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_dn_s = ctx.keep(Array::from_data(
+            sh_dn_s_u16.as_ptr().cast(),
+            &[2048, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_gate_w = ctx.keep(Array::from_data(
+            sh_gate_u32.as_ptr().cast(),
+            &[1, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_gate_s = ctx.keep(Array::from_data(
+            sh_gate_s_u16.as_ptr().cast(),
+            &[1, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let router_w = ctx.keep(Array::from_data(
+            router_u32.as_ptr().cast(),
+            &[256, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let router_s = ctx.keep(Array::from_data(
+            router_s_u16.as_ptr().cast(),
+            &[256, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+
+        let null_arr = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
+        let silu1 = 1.0f32 / (1.0f32 + (-1.0f32).exp());
+        let expected_w0 = 1.0f32.exp() / (1.0f32.exp() + 7.0f32);
+        let expected_ch0 = expected_w0 * silu1;
+        let mut err = [0 as c_char; 256];
+
+        for &m in &[1i32, 9i32] {
+            let x_bits = vec![one_f16; (m as usize) * 2048];
+            let st_bits = vec![zero_f16; (m as usize) * 8192];
+            let iw_bits = vec![one_f16; (m as usize) * 4];
+            let x = ctx.keep(Array::from_data(
+                x_bits.as_ptr().cast(),
+                &[m, 2048],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let streams = ctx.keep(Array::from_data(
+                st_bits.as_ptr().cast(),
+                &[m, 8192],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let inject_w = ctx.keep(Array::from_data(
+                iw_bits.as_ptr().cast(),
+                &[m, 4],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let mut r0 = null_arr;
+            let mut r1 = null_arr;
+            let rc = unsafe {
+                onnxrt_mlx_qwen4_moe_block(
+                    &mut r0,
+                    &mut r1,
+                    x,
+                    streams,
+                    inject_w,
+                    sh_gu_w,
+                    sh_gu_s,
+                    sh_dn_w,
+                    sh_dn_s,
+                    sh_gate_w,
+                    sh_gate_s,
+                    router_w,
+                    router_s,
+                    fc1_w,
+                    fc1_s,
+                    fc2_w,
+                    fc2_s,
+                    null_arr,
+                    null_arr,
+                    0,
+                    1e-5,
+                    stream.as_raw(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(rc, 0, "MoE cancel M={m} failed: {}", c_err_string(&err));
+            let out = ctx.keep(Array::from_raw(r0));
+            let bits = eval_to_f16_bits(out, (m as usize) * 8192);
+            let ch0 = half::f16::from_bits(bits[0]).to_f32();
+            let ch1 = half::f16::from_bits(bits[1]).to_f32();
+            assert!(
+                (ch0 - expected_ch0).abs() < 2e-3,
+                "router cancellation M={m}: ch0={ch0}, expected {expected_ch0}"
+            );
+            assert!(
+                ch1.abs() < 1e-3,
+                "sh_gu cancellation M={m}: ch1={ch1}, expected 0.0"
+            );
+        }
+
+        // 2) Test shared_expert_gate cancellation:
+        //    sh_gu gate[0]=1, up[0]=1 -> sh_act[0]=silu(1); sh_dn[1,0]=1 -> sh_dn[1]=silu(1);
+        //    sh_gate has (+5,+2,-7)*1025 -> gate_raw == 0 -> sigmoid(0) == 0.5 -> ch1 == 0.5*silu(1)
+        //    (FP16 pre-scale gives sigmoid(-2)*silu(1) = 0.087 instead of 0.366!).
+        let mut sh_gu_b = vec![zero_word; 1024 * 256];
+        sh_gu_b[0] = plus1_word;
+        sh_gu_b[512 * 256] = plus1_word;
+        let sh_gu_s_b = vec![s1; 1024 * 64];
+        let mut sh_gate_b = vec![zero_word; 256];
+        sh_gate_b[0] = cancel_word;
+        let sh_gate_s_b = [s1025; 64];
+        let sh_gu_w_b = ctx.keep(Array::from_data(
+            sh_gu_b.as_ptr().cast(),
+            &[1024, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_gu_s_b = ctx.keep(Array::from_data(
+            sh_gu_s_b.as_ptr().cast(),
+            &[1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_gate_w_b = ctx.keep(Array::from_data(
+            sh_gate_b.as_ptr().cast(),
+            &[1, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_gate_s_b = ctx.keep(Array::from_data(
+            sh_gate_s_b.as_ptr().cast(),
+            &[1, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let x = ctx.keep(Array::from_data(
+            vec![one_f16; 2048].as_ptr().cast(),
+            &[1, 2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let streams = ctx.keep(Array::from_data(
+            vec![zero_f16; 8192].as_ptr().cast(),
+            &[1, 8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let inject_w = ctx.keep(Array::from_data(
+            vec![one_f16; 4].as_ptr().cast(),
+            &[1, 4],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let mut r0 = null_arr;
+        let mut r1 = null_arr;
+        let rc = unsafe {
+            onnxrt_mlx_qwen4_moe_block(
+                &mut r0,
+                &mut r1,
+                x,
+                streams,
+                inject_w,
+                sh_gu_w_b,
+                sh_gu_s_b,
+                sh_dn_w,
+                sh_dn_s,
+                sh_gate_w_b,
+                sh_gate_s_b,
+                router_w,
+                router_s,
+                fc1_w,
+                fc1_s,
+                fc2_w,
+                fc2_s,
+                null_arr,
+                null_arr,
+                0,
+                1e-5,
+                stream.as_raw(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, 0, "sh_gate cancel failed: {}", c_err_string(&err));
+        let out = ctx.keep(Array::from_raw(r0));
+        let bits = eval_to_f16_bits(out, 8192);
+        let ch1 = half::f16::from_bits(bits[1]).to_f32();
+        let expected_ch1 = 0.5f32 * silu1;
+        assert!(
+            (ch1 - expected_ch1).abs() < 2e-3,
+            "shared_expert_gate cancellation failed: ch1={ch1}, expected {expected_ch1}"
+        );
+    }
+
+    #[test]
+    fn handle_mhc_pre_m1_m16_m17_and_cpu_fallback_parity() {
+        let mut seed = 0x91e2_83d4_75c6_67b8u64;
+        let w_down_bytes: Vec<u8> = (0..260 * 256 * 16)
+            .map(|_| (next_u32(&mut seed) & 0xFF) as u8)
+            .collect();
+        let s_down_u16: Vec<u16> = (0..260 * 256)
+            .map(|_| {
+                half::f16::from_f32(((next_u32(&mut seed) % 15) as f32 + 1.0) * 0.005).to_bits()
+            })
+            .collect();
+        let s_down_bytes: Vec<u8> = s_down_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let w_up_bytes: Vec<u8> = (0..8192 * 8 * 16)
+            .map(|_| (next_u32(&mut seed) & 0xFF) as u8)
+            .collect();
+        let s_up_u16: Vec<u16> = (0..8192 * 8)
+            .map(|_| {
+                half::f16::from_f32(((next_u32(&mut seed) % 15) as f32 + 1.0) * 0.005).to_bits()
+            })
+            .collect();
+        let s_up_bytes: Vec<u8> = s_up_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let w_down_ref = make_init_ref("wd", w_down_bytes, UINT8, vec![260, 256, 16]);
+        let s_down_ref = make_init_ref("sd", s_down_bytes, FP16, vec![260, 256]);
+        let w_up_ref = make_init_ref("wu", w_up_bytes, UINT8, vec![8192, 8, 16]);
+        let s_up_ref = make_init_ref("su", s_up_bytes, FP16, vec![8192, 8]);
+
+        for &(use_gpu, m) in &[
+            (true, 1usize),
+            (true, 16usize),
+            (true, 17usize),
+            (false, 1usize),
+        ] {
+            let stream = if use_gpu {
+                Stream::new_default_gpu()
+            } else {
+                Stream::new_default_cpu()
+            };
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            let hn_u16: Vec<u16> = (0..m * 8192)
+                .map(|_| {
+                    half::f16::from_f32(((next_u32(&mut seed) % 21) as f32 - 10.0) * 0.1).to_bits()
+                })
+                .collect();
+            let hn = ctx.keep(Array::from_data(
+                hn_u16.as_ptr().cast(),
+                &[1, m as i32, 8192],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            ctx.bind(&out_ref("hn", FP16, false), hn);
+
+            let node = make_fused_node(
+                format!("mhc_pre_{use_gpu}_{m}"),
+                OP_MHC_PRE,
+                vec![
+                    t_inter("hn"),
+                    w_down_ref.clone(),
+                    s_down_ref.clone(),
+                    w_up_ref.clone(),
+                    s_up_ref.clone(),
+                ],
+                vec![out_ref("mixed", FP16, false), out_ref("inj", FP16, false)],
+                HashMap::new(),
+                HashMap::new(),
+            );
+            handle_mhc_pre(&mut ctx, &node).unwrap();
+            let got_mix = ctx.resolve(&t_inter("mixed")).unwrap();
+            let got_inj = ctx.resolve(&t_inter("inj")).unwrap();
+
+            // Unfused reference on the same stream.
+            let hn2 = ctx.reshape(hn, &[m as i32, 8192]).unwrap();
+            let wd =
+                crate::ops::quant::matmulnbits_repack_ref(&mut ctx, &w_down_ref, 260, 8192, 32, 4)
+                    .unwrap();
+            let sd =
+                crate::ops::quant::matmulnbits_scales_ref(&mut ctx, &s_down_ref, 260, 256).unwrap();
+            let wu =
+                crate::ops::quant::matmulnbits_repack_ref(&mut ctx, &w_up_ref, 8192, 256, 32, 4)
+                    .unwrap();
+            let su =
+                crate::ops::quant::matmulnbits_scales_ref(&mut ctx, &s_up_ref, 8192, 8).unwrap();
+            let raw260_2d = crate::ops::quant::matmulnbits_qmm_std_int4(
+                &mut ctx,
+                hn2,
+                wd,
+                sd,
+                &s_down_ref,
+                260,
+                256,
+            )
+            .unwrap();
+            let raw260 = ctx.reshape(raw260_2d, &[1, m as i32, 260]).unwrap();
+            let (down, ref_inj) = hc_down_act_arrays(&mut ctx, raw260).unwrap();
+            let down2 = ctx.reshape(down, &[m as i32, 256]).unwrap();
+            let up_2d = crate::ops::quant::matmulnbits_qmm_std_int4(
+                &mut ctx, down2, wu, su, &s_up_ref, 8192, 8,
+            )
+            .unwrap();
+            let up = ctx.reshape(up_2d, &[1, m as i32, 8192]).unwrap();
+            let ref_mix = hc_pre_mix_mean_array(&mut ctx, hn, up).unwrap();
+
+            assert_eq!(ctx.shape_of(got_mix), ctx.shape_of(ref_mix));
+            assert_eq!(ctx.shape_of(got_inj), ctx.shape_of(ref_inj));
+            let got_mix_bits = eval_to_f16_bits(got_mix, m * 2048);
+            let ref_mix_bits = eval_to_f16_bits(ref_mix, m * 2048);
+            let got_inj_bits = eval_to_f16_bits(got_inj, m * 4);
+            let ref_inj_bits = eval_to_f16_bits(ref_inj, m * 4);
+            assert_f16_close(
+                &ref_mix_bits,
+                &got_mix_bits,
+                0.02,
+                &format!("handle_mhc_pre mix gpu={use_gpu} M={m}"),
+            );
+            assert_f16_close(
+                &ref_inj_bits,
+                &got_inj_bits,
+                0.02,
+                &format!("handle_mhc_pre inj gpu={use_gpu} M={m}"),
+            );
+        }
+    }
+
+    #[test]
+    fn handle_moe_block_impl_fallback_and_bias_rejection() {
+        // Part 1: Verify `is_qwen4_nax_qmoe` rejects QMoE bias inputs (slots 4 and 7).
+        let mut fc1_w_r = t_inter("fc1_w");
+        fc1_w_r.constant = true;
+        let mut fc1_s_r = t_inter("fc1_s");
+        fc1_s_r.constant = true;
+        let mut fc2_w_r = t_inter("fc2_w");
+        fc2_w_r.constant = true;
+        let mut fc2_s_r = t_inter("fc2_s");
+        fc2_s_r.constant = true;
+        for (fc1_bias, fc2_bias) in [(t_ctx("b1"), None), (t_empty(), Some(t_ctx("b2")))] {
+            let mut inputs = vec![
+                t_ctx("x"),
+                t_ctx("router"),
+                fc1_w_r.clone(),
+                fc1_s_r.clone(),
+                fc1_bias,
+                fc2_w_r.clone(),
+                fc2_s_r.clone(),
+            ];
+            if let Some(b2) = fc2_bias {
+                inputs.push(b2);
+            }
+            let nodes = vec![
+                mk_const_meta("fc1_w", &[256, 1024, 1024], UINT8),
+                mk_const_meta("fc1_s", &[256, 1024, 64], FP16),
+                mk_const_meta("fc2_w", &[256, 2048, 256], UINT8),
+                mk_const_meta("fc2_s", &[256, 2048, 16], FP16),
+                mk_node(
+                    "qmoe_bias",
+                    "com.microsoft",
+                    "QMoE",
+                    inputs,
+                    vec![out_ref("qmoe_out", FP16, true)],
+                    vec![
+                        ("k", 8),
+                        ("expert_weight_bits", 4),
+                        ("block_size", 32),
+                        ("swiglu_fusion", 1),
+                    ],
+                    vec![("activation_alpha", 1.0), ("activation_beta", 0.0)],
+                    vec![("activation_type", "swiglu")],
+                ),
+            ];
+            let g = GraphIndex::build(&nodes);
+            assert!(
+                !is_qwen4_nax_qmoe(&g, &nodes[4]),
+                "QMoE with fc1/fc2 bias must be rejected from MoE block fusion"
+            );
+        }
+
+        // Part 2: Exercise `handle_moe_block_impl` fallback path (both `and_norm = false` and `true`)
+        // on GPU by supplying non-constant scales (`can_fast == false`), and compare against NAX.
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let mut seed = 0x3141_5926_5358_9793u64;
+        let rand_f16 = |seed: &mut u64, len: usize, scale: f32| -> Vec<u16> {
+            (0..len)
+                .map(|_| {
+                    let v = (((next_u32(seed) % 21) as f32) - 10.0) * 0.1 * scale;
+                    half::f16::from_f32(v).to_bits()
+                })
+                .collect()
+        };
+        let rand_u8 = |seed: &mut u64, len: usize| -> Vec<u8> {
+            (0..len).map(|_| (next_u32(seed) & 0xFF) as u8).collect()
+        };
+        let rand_s = |seed: &mut u64, len: usize| -> Vec<u16> {
+            (0..len)
+                .map(|_| half::f16::from_f32(((next_u32(seed) % 9) as f32 + 1.0) * 0.005).to_bits())
+                .collect()
+        };
+
+        let m = 2i32;
+        let x = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 2048, 0.5)
+                .as_ptr()
+                .cast(),
+            &[m, 2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let streams = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 8192, 0.5)
+                .as_ptr()
+                .cast(),
+            &[m, 8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let inject_w = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 4, 1.0).as_ptr().cast(),
+            &[m, 4],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let next_scale = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, 2048, 1.0).as_ptr().cast(),
+            &[2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let next_weight = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, 8192, 1.0).as_ptr().cast(),
+            &[8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+
+        let sh_gu_w_u8 = ctx.keep(Array::from_data(
+            rand_u8(&mut seed, 1024 * 64 * 16).as_ptr().cast(),
+            &[1024, 64, 16],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        let sh_gu_s = ctx.keep(Array::from_data(
+            rand_s(&mut seed, 1024 * 64).as_ptr().cast(),
+            &[1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_dn_w_u8 = ctx.keep(Array::from_data(
+            rand_u8(&mut seed, 2048 * 16 * 16).as_ptr().cast(),
+            &[2048, 16, 16],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        let sh_dn_s = ctx.keep(Array::from_data(
+            rand_s(&mut seed, 2048 * 16).as_ptr().cast(),
+            &[2048, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_gate_w_u8 = ctx.keep(Array::from_data(
+            rand_u8(&mut seed, 64 * 16).as_ptr().cast(),
+            &[1, 64, 16],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        let sh_gate_s = ctx.keep(Array::from_data(
+            rand_s(&mut seed, 64).as_ptr().cast(),
+            &[1, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let router_w_u8 = ctx.keep(Array::from_data(
+            rand_u8(&mut seed, 256 * 64 * 16).as_ptr().cast(),
+            &[256, 64, 16],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        let router_s = ctx.keep(Array::from_data(
+            rand_s(&mut seed, 256 * 64).as_ptr().cast(),
+            &[256, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        // Compact sparse expert weights: only keep deterministic pattern to stay fast.
+        let mut fc1_bytes = vec![0x88u8; 256 * 1024 * 1024];
+        for e in 0..256usize {
+            let b = ((next_u32(&mut seed) & 0x77) | 0x44) as u8;
+            for r in 0..8usize {
+                fc1_bytes[(e * 1024 + r) * 1024] = b;
+            }
+        }
+        let fc1_w_u8 = ctx.keep(Array::from_data(
+            fc1_bytes.as_ptr().cast(),
+            &[256, 1024, 1024],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        let fc1_s = ctx.keep(Array::from_data(
+            vec![half::f16::from_f32(0.01).to_bits(); 256 * 1024 * 64]
+                .as_ptr()
+                .cast(),
+            &[256, 1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let mut fc2_bytes = vec![0x88u8; 256 * 2048 * 256];
+        for e in 0..256usize {
+            let b = ((next_u32(&mut seed) & 0x77) | 0x44) as u8;
+            for r in 0..8usize {
+                fc2_bytes[(e * 2048 + r) * 256] = b;
+            }
+        }
+        let fc2_w_u8 = ctx.keep(Array::from_data(
+            fc2_bytes.as_ptr().cast(),
+            &[256, 2048, 256],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        let fc2_s = ctx.keep(Array::from_data(
+            vec![half::f16::from_f32(0.01).to_bits(); 256 * 2048 * 16]
+                .as_ptr()
+                .cast(),
+            &[256, 2048, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+
+        for (name, arr) in [
+            ("x", x),
+            ("streams", streams),
+            ("inject_w", inject_w),
+            ("sh_gu_w", sh_gu_w_u8),
+            ("sh_gu_s", sh_gu_s),
+            ("sh_dn_w", sh_dn_w_u8),
+            ("sh_dn_s", sh_dn_s),
+            ("sh_gate_w", sh_gate_w_u8),
+            ("sh_gate_s", sh_gate_s),
+            ("router_w", router_w_u8),
+            ("router_s", router_s),
+            ("fc1_w", fc1_w_u8),
+            ("fc1_s", fc1_s),
+            ("fc2_w", fc2_w_u8),
+            ("fc2_s", fc2_s),
+            ("next_scale", next_scale),
+            ("next_weight", next_weight),
+        ] {
+            ctx.bind(&out_ref(name, FP16, false), arr);
+        }
+
+        for and_norm in [false, true] {
+            let mut inputs = vec![
+                t_inter("x"),
+                t_inter("streams"),
+                t_inter("inject_w"),
+                t_inter("sh_gu_w"),
+                t_inter("sh_gu_s"),
+                t_inter("sh_dn_w"),
+                t_inter("sh_dn_s"),
+                t_inter("sh_gate_w"),
+                t_inter("sh_gate_s"),
+                t_inter("router_w"),
+                t_inter("router_s"),
+                t_inter("fc1_w"),
+                t_inter("fc1_s"),
+                t_inter("fc2_w"),
+                t_inter("fc2_s"),
+            ];
+            let mut outputs = vec![out_ref("fb_st", FP16, false)];
+            if and_norm {
+                inputs.push(t_inter("next_scale"));
+                inputs.push(t_inter("next_weight"));
+                outputs.push(out_ref("fb_nm", FP16, false));
+            }
+            let node = make_fused_node(
+                format!("moe_fb_{and_norm}"),
+                if and_norm {
+                    OP_MOE_BLOCK_AND_NORM
+                } else {
+                    OP_MOE_BLOCK
+                },
+                inputs,
+                outputs,
+                HashMap::new(),
+                HashMap::from([("epsilon".to_string(), 1e-6f32)]),
+            );
+            handle_moe_block_impl(&mut ctx, &node, and_norm).unwrap();
+            let fb_st = ctx.resolve(&t_inter("fb_st")).unwrap();
+            let fb_st_bits = eval_to_f16_bits(fb_st, (m as usize) * 8192);
+            assert!(
+                fb_st_bits
+                    .iter()
+                    .all(|&b| half::f16::from_bits(b).is_finite())
+            );
+            let fb_nm_bits = if and_norm {
+                let fb_nm = ctx.resolve(&t_inter("fb_nm")).unwrap();
+                let bits = eval_to_f16_bits(fb_nm, (m as usize) * 8192);
+                assert!(bits.iter().all(|&b| half::f16::from_bits(b).is_finite()));
+                Some(bits)
+            } else {
+                None
+            };
+
+            if crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+                let sh_gu_w = crate::ops::quant::matmulnbits_repack_ref(
+                    &mut ctx,
+                    &t_inter("sh_gu_w"),
+                    1024,
+                    2048,
+                    32,
+                    4,
+                )
+                .unwrap();
+                let sh_dn_w = crate::ops::quant::matmulnbits_repack_ref(
+                    &mut ctx,
+                    &t_inter("sh_dn_w"),
+                    2048,
+                    512,
+                    32,
+                    4,
+                )
+                .unwrap();
+                let sh_gate_w = crate::ops::quant::matmulnbits_repack_ref(
+                    &mut ctx,
+                    &t_inter("sh_gate_w"),
+                    1,
+                    2048,
+                    32,
+                    4,
+                )
+                .unwrap();
+                let router_w = crate::ops::quant::matmulnbits_repack_ref(
+                    &mut ctx,
+                    &t_inter("router_w"),
+                    256,
+                    2048,
+                    32,
+                    4,
+                )
+                .unwrap();
+                let fc1_w = align_qmoe_u32_weight(&mut ctx, &t_inter("fc1_w"), fc1_w_u8).unwrap();
+                let fc2_w = align_qmoe_u32_weight(&mut ctx, &t_inter("fc2_w"), fc2_w_u8).unwrap();
+                let null_arr = mlx::mlx_array {
+                    ctx: std::ptr::null_mut(),
+                };
+                let mut r0 = null_arr;
+                let mut r1 = null_arr;
+                let mut err = [0 as c_char; 256];
+                let rc = unsafe {
+                    onnxrt_mlx_qwen4_moe_block(
+                        &mut r0,
+                        &mut r1,
+                        x,
+                        streams,
+                        inject_w,
+                        sh_gu_w,
+                        sh_gu_s,
+                        sh_dn_w,
+                        sh_dn_s,
+                        sh_gate_w,
+                        sh_gate_s,
+                        router_w,
+                        router_s,
+                        fc1_w,
+                        fc1_s,
+                        fc2_w,
+                        fc2_s,
+                        if and_norm { next_scale } else { null_arr },
+                        if and_norm { next_weight } else { null_arr },
+                        if and_norm { 1 } else { 0 },
+                        1e-6,
+                        stream.as_raw(),
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(rc, 0, "NAX reference failed: {}", c_err_string(&err));
+                let nax_st = ctx.keep(Array::from_raw(r0));
+                let nax_st_bits = eval_to_f16_bits(nax_st, (m as usize) * 8192);
+                assert_f16_close(
+                    &nax_st_bits,
+                    &fb_st_bits,
+                    0.02,
+                    &format!("handle_moe_block_impl fallback streams and_norm={and_norm}"),
+                );
+                if let Some(fb_nm_bits) = fb_nm_bits {
+                    let nax_nm = ctx.keep(Array::from_raw(r1));
+                    let nax_nm_bits = eval_to_f16_bits(nax_nm, (m as usize) * 8192);
+                    assert_f16_close(
+                        &nax_nm_bits,
+                        &fb_nm_bits,
+                        0.02,
+                        &format!("handle_moe_block_impl fallback norm and_norm={and_norm}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_individual_fused_handlers_match_unfused() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let mut seed = 0xdead_beef_cafe_1234u64;
+        let rand_f16 = |seed: &mut u64, len: usize, scale: f32| -> Vec<u16> {
+            (0..len)
+                .map(|_| {
+                    let v = (((next_u32(seed) % 21) as f32) - 10.0) * 0.1 * scale;
+                    half::f16::from_f32(v).to_bits()
+                })
+                .collect()
+        };
+
+        let m = 3i32;
+        let streams = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 8192, 0.5)
+                .as_ptr()
+                .cast(),
+            &[m, 8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let scale = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, 2048, 1.0).as_ptr().cast(),
+            &[2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let weight = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, 8192, 1.0).as_ptr().cast(),
+            &[8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let raw260 = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 260, 0.5).as_ptr().cast(),
+            &[m, 260],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let up_raw = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 8192, 0.5)
+                .as_ptr()
+                .cast(),
+            &[m, 8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let block_out = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 2048, 0.5)
+                .as_ptr()
+                .cast(),
+            &[m, 2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let shared_out = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 2048, 0.5)
+                .as_ptr()
+                .cast(),
+            &[m, 2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let gate_raw = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, m as usize, 1.0).as_ptr().cast(),
+            &[m, 1],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let inject_w = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 4, 1.0).as_ptr().cast(),
+            &[m, 4],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let gu_in = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 1024, 0.5)
+                .as_ptr()
+                .cast(),
+            &[m, 1024],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sm_x = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 64, 0.5).as_ptr().cast(),
+            &[m, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sm_g = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, (m as usize) * 64, 0.5).as_ptr().cast(),
+            &[m, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+
+        for (name, arr) in [
+            ("streams", streams),
+            ("scale", scale),
+            ("weight", weight),
+            ("raw260", raw260),
+            ("up_raw", up_raw),
+            ("block_out", block_out),
+            ("shared_out", shared_out),
+            ("gate_raw", gate_raw),
+            ("inject_w", inject_w),
+            ("gu_in", gu_in),
+            ("sm_x", sm_x),
+            ("sm_g", sm_g),
+        ] {
+            ctx.bind(&out_ref(name, FP16, false), arr);
+        }
+
+        // 1. handle_hc_norm vs unfused_hc_norm
+        let n_hcn = make_fused_node(
+            "hcn".into(),
+            OP_HC_NORM,
+            vec![t_inter("streams"), t_inter("scale"), t_inter("weight")],
+            vec![out_ref("hcn_out", FP16, false)],
+            HashMap::new(),
+            HashMap::from([("epsilon".into(), 1e-6f32)]),
+        );
+        handle_hc_norm(&mut ctx, &n_hcn).unwrap();
+        let got_hcn = ctx.resolve(&t_inter("hcn_out")).unwrap();
+        let ref_hcn = unfused_hc_norm(&mut ctx, streams, scale, weight, 1e-6).unwrap();
+        assert_f16_close(
+            &eval_to_f16_bits(ref_hcn, (m as usize) * 8192),
+            &eval_to_f16_bits(got_hcn, (m as usize) * 8192),
+            2e-3,
+            "handle_hc_norm",
+        );
+
+        // 2. handle_hc_down_act vs hc_down_act_arrays
+        let n_da = make_fused_node(
+            "da".into(),
+            OP_HC_DOWN_ACT,
+            vec![t_inter("raw260")],
+            vec![
+                out_ref("da_down", FP16, false),
+                out_ref("da_inj", FP16, false),
+            ],
+            HashMap::new(),
+            HashMap::new(),
+        );
+        handle_hc_down_act(&mut ctx, &n_da).unwrap();
+        let (ref_down, ref_inj) = hc_down_act_arrays(&mut ctx, raw260).unwrap();
+        assert_f16_close(
+            &eval_to_f16_bits(ref_down, (m as usize) * 256),
+            &eval_to_f16_bits(
+                ctx.resolve(&t_inter("da_down")).unwrap(),
+                (m as usize) * 256,
+            ),
+            2e-3,
+            "handle_hc_down_act down",
+        );
+        assert_f16_close(
+            &eval_to_f16_bits(ref_inj, (m as usize) * 4),
+            &eval_to_f16_bits(ctx.resolve(&t_inter("da_inj")).unwrap(), (m as usize) * 4),
+            2e-3,
+            "handle_hc_down_act inj",
+        );
+
+        // 3. handle_hc_pre_mix_mean vs hc_pre_mix_mean_array
+        let n_pm = make_fused_node(
+            "pm".into(),
+            OP_HC_PRE_MIX_MEAN,
+            vec![t_inter("streams"), t_inter("up_raw")],
+            vec![out_ref("pm_out", FP16, false)],
+            HashMap::new(),
+            HashMap::new(),
+        );
+        handle_hc_pre_mix_mean(&mut ctx, &n_pm).unwrap();
+        let ref_pm = hc_pre_mix_mean_array(&mut ctx, streams, up_raw).unwrap();
+        assert_f16_close(
+            &eval_to_f16_bits(ref_pm, (m as usize) * 2048),
+            &eval_to_f16_bits(
+                ctx.resolve(&t_inter("pm_out")).unwrap(),
+                (m as usize) * 2048,
+            ),
+            2e-3,
+            "handle_hc_pre_mix_mean",
+        );
+
+        // 4. handle_hc_inject & handle_hc_inject_and_norm
+        let n_inj = make_fused_node(
+            "inj".into(),
+            OP_HC_INJECT,
+            vec![
+                t_inter("streams"),
+                t_inter("block_out"),
+                t_inter("inject_w"),
+            ],
+            vec![out_ref("inj_out", FP16, false)],
+            HashMap::new(),
+            HashMap::new(),
+        );
+        handle_hc_inject(&mut ctx, &n_inj).unwrap();
+        let ref_inj_st = unfused_hc_inject(&mut ctx, streams, block_out, inject_w).unwrap();
+        let ref_inj_st_bits = eval_to_f16_bits(ref_inj_st, (m as usize) * 8192);
+        assert_f16_close(
+            &ref_inj_st_bits,
+            &eval_to_f16_bits(
+                ctx.resolve(&t_inter("inj_out")).unwrap(),
+                (m as usize) * 8192,
+            ),
+            2e-3,
+            "handle_hc_inject",
+        );
+
+        let n_inj_n = make_fused_node(
+            "inj_n".into(),
+            OP_HC_INJECT_AND_NORM,
+            vec![
+                t_inter("streams"),
+                t_inter("block_out"),
+                t_inter("inject_w"),
+                t_inter("scale"),
+                t_inter("weight"),
+            ],
+            vec![
+                out_ref("inj_n_st", FP16, false),
+                out_ref("inj_n_nm", FP16, false),
+            ],
+            HashMap::new(),
+            HashMap::from([("epsilon".into(), 1e-6f32)]),
+        );
+        handle_hc_inject_and_norm(&mut ctx, &n_inj_n).unwrap();
+        let ref_inj_nm = unfused_hc_norm(&mut ctx, ref_inj_st, scale, weight, 1e-6).unwrap();
+        assert_f16_close(
+            &ref_inj_st_bits,
+            &eval_to_f16_bits(
+                ctx.resolve(&t_inter("inj_n_st")).unwrap(),
+                (m as usize) * 8192,
+            ),
+            2e-3,
+            "handle_hc_inject_and_norm streams",
+        );
+        assert_f16_close(
+            &eval_to_f16_bits(ref_inj_nm, (m as usize) * 8192),
+            &eval_to_f16_bits(
+                ctx.resolve(&t_inter("inj_n_nm")).unwrap(),
+                (m as usize) * 8192,
+            ),
+            2e-3,
+            "handle_hc_inject_and_norm norm",
+        );
+
+        // 5. handle_split_swiglu vs unfused split + silu * up
+        let n_sw = make_fused_node(
+            "sw".into(),
+            OP_SPLIT_SWIGLU,
+            vec![t_inter("gu_in")],
+            vec![out_ref("sw_out", FP16, false)],
+            HashMap::new(),
+            HashMap::new(),
+        );
+        handle_split_swiglu(&mut ctx, &n_sw).unwrap();
+        let mut parts = VectorArray::new();
+        assert_eq!(
+            unsafe { mlx::mlx_split(parts.as_mut_ptr(), gu_in, 2, -1, stream.as_raw()) },
+            0
+        );
+        let p0 = ctx.keep(parts.get(0));
+        let p1 = ctx.keep(parts.get(1));
+        let sig_p0 = ctx.unary(mlx::mlx_sigmoid, p0).unwrap();
+        let silu_p0 = ctx.mul(p0, sig_p0).unwrap();
+        let ref_sw = ctx.mul(silu_p0, p1).unwrap();
+        assert_f16_close(
+            &eval_to_f16_bits(ref_sw, (m as usize) * 512),
+            &eval_to_f16_bits(ctx.resolve(&t_inter("sw_out")).unwrap(), (m as usize) * 512),
+            2e-3,
+            "handle_split_swiglu",
+        );
+
+        // 6. handle_sigmoid_mul vs unfused x * sigmoid(g)
+        let n_sm = make_fused_node(
+            "sm".into(),
+            OP_SIGMOID_MUL,
+            vec![t_inter("sm_x"), t_inter("sm_g")],
+            vec![out_ref("sm_out", FP16, false)],
+            HashMap::new(),
+            HashMap::new(),
+        );
+        handle_sigmoid_mul(&mut ctx, &n_sm).unwrap();
+        let sig_g = ctx.unary(mlx::mlx_sigmoid, sm_g).unwrap();
+        let ref_sm = ctx.mul(sm_x, sig_g).unwrap();
+        assert_f16_close(
+            &eval_to_f16_bits(ref_sm, (m as usize) * 64),
+            &eval_to_f16_bits(ctx.resolve(&t_inter("sm_out")).unwrap(), (m as usize) * 64),
+            2e-3,
+            "handle_sigmoid_mul",
+        );
+
+        // 7. handle_gated_add_hc_inject & handle_gated_add_hc_inject_and_norm
+        let ga_sig = ctx.unary(mlx::mlx_sigmoid, gate_raw).unwrap();
+        let ga_scaled = ctx.mul(shared_out, ga_sig).unwrap();
+        let ga_sum = ctx.add(block_out, ga_scaled).unwrap();
+        let ref_ga_st = unfused_hc_inject(&mut ctx, streams, ga_sum, inject_w).unwrap();
+        let ref_ga_nm = unfused_hc_norm(&mut ctx, ref_ga_st, scale, weight, 1e-6).unwrap();
+        let ref_ga_st_bits = eval_to_f16_bits(ref_ga_st, (m as usize) * 8192);
+        let ref_ga_nm_bits = eval_to_f16_bits(ref_ga_nm, (m as usize) * 8192);
+
+        let n_ga = make_fused_node(
+            "ga".into(),
+            OP_GATED_ADD_HC_INJECT,
+            vec![
+                t_inter("streams"),
+                t_inter("block_out"),
+                t_inter("shared_out"),
+                t_inter("gate_raw"),
+                t_inter("inject_w"),
+            ],
+            vec![out_ref("ga_st", FP16, false)],
+            HashMap::new(),
+            HashMap::new(),
+        );
+        handle_gated_add_hc_inject(&mut ctx, &n_ga).unwrap();
+        assert_f16_close(
+            &ref_ga_st_bits,
+            &eval_to_f16_bits(ctx.resolve(&t_inter("ga_st")).unwrap(), (m as usize) * 8192),
+            2e-3,
+            "handle_gated_add_hc_inject",
+        );
+
+        let n_ga_n = make_fused_node(
+            "ga_n".into(),
+            OP_GATED_ADD_HC_INJECT_AND_NORM,
+            vec![
+                t_inter("streams"),
+                t_inter("block_out"),
+                t_inter("shared_out"),
+                t_inter("gate_raw"),
+                t_inter("inject_w"),
+                t_inter("scale"),
+                t_inter("weight"),
+            ],
+            vec![
+                out_ref("ga_n_st", FP16, false),
+                out_ref("ga_n_nm", FP16, false),
+            ],
+            HashMap::new(),
+            HashMap::from([("epsilon".into(), 1e-6f32)]),
+        );
+        handle_gated_add_hc_inject_and_norm(&mut ctx, &n_ga_n).unwrap();
+        assert_f16_close(
+            &ref_ga_st_bits,
+            &eval_to_f16_bits(
+                ctx.resolve(&t_inter("ga_n_st")).unwrap(),
+                (m as usize) * 8192,
+            ),
+            2e-3,
+            "handle_gated_add_hc_inject_and_norm streams",
+        );
+        assert_f16_close(
+            &ref_ga_nm_bits,
+            &eval_to_f16_bits(
+                ctx.resolve(&t_inter("ga_n_nm")).unwrap(),
+                (m as usize) * 8192,
+            ),
+            2e-3,
+            "handle_gated_add_hc_inject_and_norm norm",
+        );
     }
 
     #[test]
