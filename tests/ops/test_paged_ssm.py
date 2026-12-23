@@ -970,9 +970,18 @@ def test_gated_delta_fp16_decay_beta_routes(
         session = ort.InferenceSession(serialized, options, providers=["MLXExecutionProvider"])
         session.disable_fallback()
     except ort.capi.onnxruntime_pybind11_state.InvalidGraph as exc:
-        if (decay_dtype == np.float16 or beta_dtype == np.float16) and (
-            "does not match expected type (tensor(float))" in str(exc)
-        ):
+        msg = str(exc)
+        is_fp16_gate_schema_error = (
+            decay_dtype == np.float16 or beta_dtype == np.float16
+        ) and (
+            "does not match expected type (tensor(float))" in msg
+            or (
+                "Type 'tensor(float16)'" in msg
+                and "GatedDeltaNet" in msg
+                and ("(decay)" in msg or "(beta)" in msg)
+            )
+        )
+        if is_fp16_gate_schema_error:
             pytest.skip(
                 "Installed ONNX Runtime GatedDeltaNet schema requires FP32 decay/beta; "
                 "FP16 gate paths are covered by Rust unit tests in paged_ssm::gdn_direct_tests."
