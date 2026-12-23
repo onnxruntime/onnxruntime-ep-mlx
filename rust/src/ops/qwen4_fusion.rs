@@ -362,7 +362,8 @@ fn can_use_hc_inject_fast(
     block_out: mlx::mlx_array,
     inject_w: mlx::mlx_array,
 ) -> Result<bool, MlxError> {
-    if !ctx.is_gpu_stream()?
+    if !has_qwen4_fused_kernels()
+        || !ctx.is_gpu_stream()?
         || ctx.dtype_of(streams) != mlx::mlx_dtype__MLX_FLOAT16
         || ctx.dtype_of(block_out) != mlx::mlx_dtype__MLX_FLOAT16
         || ctx.dtype_of(inject_w) != mlx::mlx_dtype__MLX_FLOAT16
@@ -439,7 +440,8 @@ fn handle_hc_norm(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
     let scale = ctx.resolve(&n.inputs[1])?;
     let weight = ctx.resolve(&n.inputs[2])?;
     let eps = n.floats.get("epsilon").copied().unwrap_or(1e-5);
-    if ctx.is_gpu_stream()?
+    if has_qwen4_fused_kernels()
+        && ctx.is_gpu_stream()?
         && ctx.dtype_of(streams) == mlx::mlx_dtype__MLX_FLOAT16
         && ctx.size_of(streams).is_multiple_of(8192)
         && can_use_hc_norm_weights_fast(ctx, scale, weight)
@@ -472,7 +474,8 @@ fn hc_down_act_arrays(
     raw: mlx::mlx_array,
 ) -> Result<(mlx::mlx_array, mlx::mlx_array), MlxError> {
     let raw_shape = ctx.shape_of(raw);
-    if ctx.is_gpu_stream()?
+    if has_qwen4_fused_kernels()
+        && ctx.is_gpu_stream()?
         && ctx.dtype_of(raw) == mlx::mlx_dtype__MLX_FLOAT16
         && raw_shape.last().copied() == Some(260)
     {
@@ -509,7 +512,8 @@ fn hc_pre_mix_mean_array(
     hc_norm: mlx::mlx_array,
     up_raw: mlx::mlx_array,
 ) -> Result<mlx::mlx_array, MlxError> {
-    if ctx.is_gpu_stream()?
+    if has_qwen4_fused_kernels()
+        && ctx.is_gpu_stream()?
         && ctx.dtype_of(hc_norm) == mlx::mlx_dtype__MLX_FLOAT16
         && ctx.dtype_of(up_raw) == mlx::mlx_dtype__MLX_FLOAT16
         && ctx.size_of(hc_norm).is_multiple_of(8192)
@@ -630,7 +634,8 @@ fn handle_split_swiglu(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(),
     let x = ctx.resolve(&n.inputs[0])?;
     let x_shape = ctx.shape_of(x);
     let last_dim = x_shape.last().copied().unwrap_or(0);
-    if ctx.is_gpu_stream()?
+    if has_qwen4_fused_kernels()
+        && ctx.is_gpu_stream()?
         && ctx.dtype_of(x) == mlx::mlx_dtype__MLX_FLOAT16
         && !x_shape.is_empty()
         && last_dim >= 8
@@ -743,7 +748,8 @@ fn handle_dflash2_dynconv(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<
     let delta_pair = n.ints.get("delta_pair").copied().unwrap_or(0) as c_int;
     let out_fp32 = n.ints.get("out_fp32").copied().unwrap_or(0) as c_int;
     let x_shape = ctx.shape_of(x);
-    let can_fast = ctx.is_gpu_stream()?
+    let can_fast = has_qwen4_fused_kernels()
+        && ctx.is_gpu_stream()?
         && (delta_pair == 0 || delta_pair == 1)
         && ctx.dtype_of(x) == mlx::mlx_dtype__MLX_FLOAT16
         && x_shape.len() == 2
@@ -970,7 +976,8 @@ fn handle_gated_add_hc_inject_and_norm(
 fn handle_sigmoid_mul(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let x = ctx.resolve(&n.inputs[0])?;
     let g = ctx.resolve(&n.inputs[1])?;
-    if ctx.is_gpu_stream()?
+    if has_qwen4_fused_kernels()
+        && ctx.is_gpu_stream()?
         && ctx.dtype_of(x) == mlx::mlx_dtype__MLX_FLOAT16
         && ctx.dtype_of(g) == mlx::mlx_dtype__MLX_FLOAT16
         && ctx.shape_of(x) == ctx.shape_of(g)
@@ -1130,38 +1137,6 @@ pub fn register(registry: &mut OpRegistry) {
     }
 }
 
-fn align_qmoe_u32_weight(
-    ctx: &mut TranslationContext,
-    tref: &TensorRef,
-    raw: mlx::mlx_array,
-) -> Result<mlx::mlx_array, MlxError> {
-    let is_const = tref.constant || tref.source == Src::Initializer;
-    let key = if is_const {
-        let k = format!("{}#nax_qmoe_u32_aligned16", tref.cache_key());
-        if let Some(cached) = ctx.cache_get(&k) {
-            return Ok(cached);
-        }
-        Some(k)
-    } else {
-        None
-    };
-    // Check alignment on the materialized raw buffer BEFORE contiguous/view,
-    // because lazy views report `is_available() == false`.
-    let raw_aligned = crate::ops::packed_matmul::array_is_aligned(raw, 16);
-    let raw_c = ctx.contiguous(raw)?;
-    let viewed = ctx.emit(|res, stream| unsafe {
-        mlx::mlx_view(res, raw_c, mlx::mlx_dtype__MLX_UINT32, stream)
-    })?;
-    if raw_aligned {
-        return Ok(viewed);
-    }
-    if let Some(key) = key {
-        let copied = ctx.emit(|res, stream| unsafe { mlx::mlx_copy(res, viewed, stream) })?;
-        return ctx.cache_contiguous(key, copied);
-    }
-    Ok(viewed)
-}
-
 fn handle_moe_block_impl(
     ctx: &mut TranslationContext,
     n: &NodeDesc,
@@ -1273,8 +1248,8 @@ fn handle_moe_block_impl(
         )?;
 
     if can_fast {
-        let fc1_w = align_qmoe_u32_weight(ctx, &n.inputs[11], fc1_raw)?;
-        let fc2_w = align_qmoe_u32_weight(ctx, &n.inputs[13], fc2_raw)?;
+        let fc1_w = crate::ops::quant::align_nax_qmoe_u32_weight(ctx, &n.inputs[11], fc1_raw)?;
+        let fc2_w = crate::ops::quant::align_nax_qmoe_u32_weight(ctx, &n.inputs[13], fc2_raw)?;
         let mut err = [0 as c_char; 256];
         let mut raw0 = null_arr;
         let mut raw1 = null_arr;
@@ -6173,8 +6148,18 @@ mod tests {
                     4,
                 )
                 .unwrap();
-                let fc1_w = align_qmoe_u32_weight(&mut ctx, &t_inter("fc1_w"), fc1_w_u8).unwrap();
-                let fc2_w = align_qmoe_u32_weight(&mut ctx, &t_inter("fc2_w"), fc2_w_u8).unwrap();
+                let fc1_w = crate::ops::quant::align_nax_qmoe_u32_weight(
+                    &mut ctx,
+                    &t_inter("fc1_w"),
+                    fc1_w_u8,
+                )
+                .unwrap();
+                let fc2_w = crate::ops::quant::align_nax_qmoe_u32_weight(
+                    &mut ctx,
+                    &t_inter("fc2_w"),
+                    fc2_w_u8,
+                )
+                .unwrap();
                 let null_arr = mlx::mlx_array {
                     ctx: std::ptr::null_mut(),
                 };
@@ -6234,6 +6219,12 @@ mod tests {
 
     #[test]
     fn qwen4_individual_fused_handlers_match_unfused() {
+        if !has_qwen4_fused_kernels() {
+            eprintln!(
+                "Qwen4 fused Metal kernels not supported, skipping qwen4_individual_fused_handlers_match_unfused"
+            );
+            return;
+        }
         let stream = Stream::new_default_gpu();
         let mut plan = Plan::new(Vec::new());
         let mut ctx = TranslationContext::new(

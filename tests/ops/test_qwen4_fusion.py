@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import platform
+import re
 import subprocess
 import sys
 import textwrap
@@ -12,6 +14,49 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 import pytest
+
+
+def _ep_and_host_support_metal4_nax() -> bool:
+    """Return True iff the host OS/GPU and built EP binary support Metal 4.0 NAX."""
+    ver_str = platform.mac_ver()[0]
+    try:
+        parts = tuple(int(p) for p in ver_str.split(".")[:2])
+    except ValueError:
+        return False
+    if parts < (26, 2):
+        return False
+    ep_lib = os.environ.get("ONNXRUNTIME_MLX_EP_LIB")
+    if not ep_lib or not os.path.isfile(ep_lib):
+        return False
+    with open(ep_lib, "rb") as fh:
+        if b"ort_qwen4_mhc_pre" not in fh.read():
+            return False
+    arch = ""
+    try:
+        out = subprocess.run(
+            ["ioreg", "-r", "-c", "AGXAccelerator", "-d", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        m_io = re.search(r'"MetalPluginClassName"\s*=\s*"AGXG(\d+)([A-Za-z])Device"', out)
+        if m_io:
+            arch = f"g{m_io.group(1)}{m_io.group(2)}"
+    except Exception:
+        pass
+    if not arch:
+        try:
+            import mlx.core as mx  # type: ignore[import-not-found]
+
+            arch = str(mx.metal.device_info().get("architecture", ""))
+        except Exception:
+            return False
+    match = re.search(r"(?:^|_)g(\d+)([A-Za-z])$", arch)
+    if not match:
+        return False
+    gen = int(match.group(1))
+    tier = match.group(2).lower()
+    return gen >= (18 if tier == "p" else 17)
 
 
 def _build_qwen4_fusion_model(path: Path) -> None:
@@ -253,15 +298,25 @@ def test_qwen4_fusion_on_vs_off_parity(tmp_path: Path, seq_len: int) -> None:
         fuse_enabled=False,
     )
 
-    for fused_op in (
-        "Qwen4HcNorm",
-        "Qwen4MhcPre",
-        "Qwen4SplitSwiglu",
-        "Qwen4SigmoidMul",
-        "Qwen4HcInjectAndNorm",
-    ):
-        assert f'"op_type":"{fused_op}"' in fused_trace, f"expected {fused_op} in fused trace"
-        assert f'"op_type":"{fused_op}"' not in unfused_trace, f"unexpected {fused_op} in unfused trace"
+    if _ep_and_host_support_metal4_nax():
+        for fused_op in (
+            "Qwen4HcNorm",
+            "Qwen4MhcPre",
+            "Qwen4SplitSwiglu",
+            "Qwen4SigmoidMul",
+            "Qwen4HcInjectAndNorm",
+        ):
+            assert f'"op_type":"{fused_op}"' in fused_trace, f"expected {fused_op} in fused trace"
+            assert f'"op_type":"{fused_op}"' not in unfused_trace, f"unexpected {fused_op} in unfused trace"
+        if seq_len <= 16:
+            assert "mlx_qwen4_mhc_pre" in fused_trace, (
+                f"expected NAX mhc_pre fast path for seq_len={seq_len}"
+            )
+        else:
+            assert "mlx_qwen4_mhc_pre" not in fused_trace, (
+                f"expected mhc_pre fallback path for seq_len={seq_len}"
+            )
+        assert "mlx_qwen4_mhc_pre" not in unfused_trace
 
     assert np.all(np.isfinite(fused_streams))
     assert np.all(np.isfinite(fused_norm))
