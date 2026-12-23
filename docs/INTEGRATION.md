@@ -128,3 +128,19 @@ following runtime environment variables:
 | `ORT_MLX_QWEN4_TOP8_ROUTER` | Disabled (`"0"`) | On the non-NAX gather path (`E=256`, `k=8`, `1 <= T <= 8`), replaces generic iterative top-k routing with the fused top-8 Metal router kernel. |
 | `ORT_MLX_QWEN4_GROUPED_QMOE` | Disabled (`"0"`) | On the non-NAX gather path, sorts tokens by expert for grouped `mlx_gather_qmm` dispatch when `T` is between `128` and `512` (inclusive). |
 | `ORT_MLX_QWEN4_WIDE_GROUPED` | Disabled (`"0"`) | Raises the upper token cap for `ORT_MLX_QWEN4_GROUPED_QMOE=1` from `512` to `1024`. |
+
+## Qwen4 sparse and paged attention controls
+
+For the Qwen4 `SparsePagedAttention` (`num_heads=16`, `kv_num_heads=2`,
+`head_dim=256`, `block_size=256`, FP16), `PackedSparseAttentionIndexer` (QSA
+with `heads=4`, `head_dim=128`, `compress_ratio=4`, `rotary_dim=64`, FP16), and
+GQA-4 draft `PagedAttention` (`head_dim=128`) paths, the EP supports:
+
+| Variable | Default | Behavior |
+|---|---|---|
+| `ORT_MLX_QWEN4_SPARSE_DIRECT` | Enabled (`!= "0"`) | Enables direct paged-KV Metal kernels for Qwen4 `SparsePagedAttention` (`1 <= nq <= 16`, or `nq > 16` when `total > 4096` or `ORT_MLX_QWEN4_SPARSE_PREFILL=1`). Set to `0` to fall back to the generic composite path. |
+| `ORT_MLX_QWEN4_SPARSE_GQA8` | Enabled (`!= "0"`) on Metal 4.0 NAX GPUs | Selects the fused GQA-8 `head_dim=256` `SparsePagedAttention` Metal kernel when `ORT_MLX_QWEN4_SPARSE_DIRECT` is active. Set to `0` to use the `capacity=2051` (`1 <= nq <= 8`, `total <= 8192`) `sparse_qwen4` path or generic fallback. |
+| `ORT_MLX_QWEN4_SPARSE_PREFILL` | Disabled (`"0"`) | Enables direct Qwen4 `SparsePagedAttention` on prefill (`nq > 16`) even when `total <= 4096`. |
+| `ORT_MLX_QWEN4_SPARSE_FUSED` | Disabled (`"0"`) | When using the non-GQA-8 `sparse_qwen4` path (`capacity=2051`), selects the single-pass fused kernel instead of the two-pass partitioned kernel. |
+| `ORT_MLX_QWEN4_FUSED_QSA` | Enabled (`!= "0"`) on Metal 4.0 NAX GPUs | Uses the fused Metal QSA `PackedSparseAttentionIndexer` kernel. Set to `0` to fall back to the composite MLX path. |
+| `ORT_MLX_PAGED_GQA4_D128` | Disabled (`"0"`) | Enables the fused Metal GQA-4 `head_dim=128` `PagedAttention` decode kernel. |

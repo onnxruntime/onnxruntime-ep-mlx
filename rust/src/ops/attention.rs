@@ -4848,7 +4848,9 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             .iter()
             .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)
             && !no_paged_direct
-            && env_flag_set("ORT_MLX_QWEN4_SPARSE_DIRECT")
+            && std::env::var("ORT_MLX_QWEN4_SPARSE_DIRECT")
+                .map(|v| v != "0")
+                .unwrap_or(true)
             && super::paged_attention::gpu_stream(ctx)?
         {
             let ids = ctx.resolve(&n.inputs[9])?;

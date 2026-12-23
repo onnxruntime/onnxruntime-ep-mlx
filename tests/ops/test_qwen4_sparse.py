@@ -1206,7 +1206,7 @@ def test_qwen4_sparse_attn_gqa8_and_sparse_qwen4_oracles(monkeypatch):
     rng = np.random.default_rng(314)
     heads, kv_heads, head, block = 16, 2, 256, 256
 
-    def run_case(nq, past, capacity, env_overrides):
+    def run_case(nq, past, capacity, env_overrides, table_perm=None):
         for k_env, v_env in env_overrides.items():
             monkeypatch.setenv(k_env, v_env)
         num_pages = (past + nq + block - 1) // block + 1
@@ -1217,7 +1217,11 @@ def test_qwen4_sparse_attn_gqa8_and_sparse_qwen4_oracles(monkeypatch):
             np.float16
         )
         vc = (rng.normal(size=kc.shape) * 0.25).astype(np.float16)
-        table = np.array([list(reversed(range(num_pages)))], dtype=np.int32)
+        if table_perm is not None:
+            assert len(table_perm) == num_pages
+            table = np.array([table_perm], dtype=np.int32)
+        else:
+            table = np.array([list(reversed(range(num_pages)))], dtype=np.int32)
         ids = np.full((nq, capacity), -1, dtype=np.int32)
         counts = np.zeros((nq,), dtype=np.int32)
         for r in range(nq):
@@ -1348,6 +1352,41 @@ def test_qwen4_sparse_attn_gqa8_and_sparse_qwen4_oracles(monkeypatch):
             "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
             "ORT_MLX_QWEN4_SPARSE_FUSED": "1",
         },
+    )
+    # Multi-page lookup (past=600 spans 3 pages of 256 tokens) with non-trivial shuffled block_table.
+    shuffled_4 = [2, 0, 3, 1]
+    run_case(
+        4,
+        600,
+        256,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "1",
+            "ORT_MLX_QWEN4_SPARSE_PREFILL": "1",
+        },
+        table_perm=shuffled_4,
+    )
+    run_case(
+        4,
+        600,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "0",
+        },
+        table_perm=shuffled_4,
+    )
+    run_case(
+        4,
+        600,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "1",
+        },
+        table_perm=shuffled_4,
     )
 
 
@@ -1488,6 +1527,15 @@ def test_qwen4_fused_qsa_indexer_ordering_ties_capture_and_chunking(monkeypatch)
     # Case 4: Larger vis > K crossing K=128 blocks (512 tokens) + non-power-of-two K=20.
     run_qsa(old=600, rows=9, budget=80, capacity=200, capture=0, capture_count=0, tie_row=0)
 
+    # Case 5: Realistic Qwen4 budget=2048 (K=512 blocks, exercising multi-iteration 256-stride
+    # sort and expand loops) with >512 visible blocks (old=2400 -> vis=600).
+    ids_512, cnt_512, *_ = run_qsa(
+        old=2400, rows=4, budget=2048, capacity=640, capture=0, capture_count=0, tie_row=2
+    )
+    assert cnt_512[2] == 2051
+    expected_tie_512 = list(range(2048)) + [2400, 2401, 2402]
+    np.testing.assert_array_equal(ids_512[2, :2051], expected_tie_512)
+
 
 def test_qwen4_sparse_attn_nan_propagation_and_huge_scale(monkeypatch):
     """Verify NaN in selected KV propagates (is not zeroed by sum/mass checks)
@@ -1614,15 +1662,10 @@ def test_qwen4_sparse_attn_nan_propagation_and_huge_scale(monkeypatch):
     )
 
 
-def test_qwen4_qsa_overflow_nan_ordering_multichunk_and_dispatch(monkeypatch, tmp_path):
+def test_qwen4_qsa_overflow_nan_ordering_and_multichunk(monkeypatch):
     """Covers: (1) fused QSA capacity overflow falls through to non-fatal contract,
-    (2) QSA NaN score ordering places finite/zero scores ahead of NaN,
-    (3) multi-chunk QSA score crossing (> 16 MiB score scratch), and
-    (4) subprocess ONNXRUNTIME_EP_MLX_TRACE dispatch assertions for GQA-8 and QSA."""
-    import os
-    import subprocess
-    import sys
-
+    (2) QSA NaN score ordering places finite/zero scores ahead of NaN, and
+    (3) multi-chunk QSA score crossing (> 16 MiB score scratch)."""
     head, heads, ratio, rotary = 128, 4, 4, 64
 
     def build_qsa(rows, budget, capacity, state, buffer, feeds):
@@ -1747,13 +1790,28 @@ def test_qwen4_qsa_overflow_nan_ordering_multichunk_and_dispatch(monkeypatch, tm
     for r in (0, 837, 838, 899):
         np.testing.assert_array_equal(ids_cf[r], ids_cr[r])
 
-    # 4. Dispatch trace proof in a fresh subprocess (TRACER is a process-wide OnceLock).
+
+def test_qwen4_nax_sparse_and_qsa_dispatch_trace(tmp_path):
+    """Subprocess ONNXRUNTIME_EP_MLX_TRACE dispatch proof under default env settings
+    for GQA-8 SparsePagedAttention and fused QSA indexer on Metal 4.0 NAX hardware."""
+    import os
+    import subprocess
+    import sys
+
+    if not _ep_and_host_support_metal4_nax():
+        pytest.skip(
+            "Metal 4.0 NAX sparse/QSA trace test requires macOS 26.2+ on Apple M5+ with NAX EP build"
+        )
+
     trace_path = tmp_path / "qwen4_sparse_trace.json"
     env = os.environ.copy()
     env["ONNXRUNTIME_EP_MLX_TRACE"] = str(trace_path)
-    env["ORT_MLX_QWEN4_SPARSE_DIRECT"] = "1"
-    env["ORT_MLX_QWEN4_SPARSE_GQA8"] = "1"
-    env["ORT_MLX_QWEN4_FUSED_QSA"] = "1"
+    for key in (
+        "ORT_MLX_QWEN4_SPARSE_DIRECT",
+        "ORT_MLX_QWEN4_SPARSE_GQA8",
+        "ORT_MLX_QWEN4_FUSED_QSA",
+    ):
+        env.pop(key, None)
     test_dirs = [os.path.dirname(__file__), os.path.dirname(os.path.dirname(__file__))]
     existing_pp = env.get("PYTHONPATH")
     if existing_pp:
@@ -1795,10 +1853,9 @@ def test_qwen4_qsa_overflow_nan_ordering_multichunk_and_dispatch(monkeypatch, tm
     )
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, f"trace subprocess failed: {proc.stderr}"
-    if _ep_and_host_support_metal4_nax():
-        trace_text = trace_path.read_text()
-        assert "paged_sparse_gqa8_direct_kv" in trace_text, "expected GQA-8 sparse Metal kernel dispatch"
-        assert "mlx_qwen4_qsa_indexer" in trace_text, "expected fused QSA Metal kernel dispatch"
+    trace_text = trace_path.read_text()
+    assert "paged_sparse_gqa8_direct_kv" in trace_text, "expected GQA-8 sparse Metal kernel dispatch"
+    assert "mlx_qwen4_qsa_indexer" in trace_text, "expected fused QSA Metal kernel dispatch"
 
 
 def _ep_and_host_support_metal4_nax() -> bool:
@@ -1955,7 +2012,7 @@ def test_qwen4_sparse_attn_repeated_neg_inf_and_post_dot_scale(monkeypatch):
 
 def test_qwen4_qsa_rope_bounds_error_when_past_plus_rows_exceeds_cos_cache(monkeypatch):
     """Fused QSA must reject past + rows > cos_cache.shape[0] instead of silently clamping."""
-    heads, head, rotary, ratio, cap, budget = 4, 128, 32, 4, 8, 8
+    heads, head, rotary, ratio, cap, budget = 4, 128, 64, 4, 8, 8
     old, rows, positions = 4, 4, 6  # past + rows = 8 > positions = 6
     state = np.zeros((1, cap, head), dtype=np.float16)
     buf = np.zeros((1, 2 * ratio - 1, head), dtype=np.float16)
