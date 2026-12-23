@@ -4475,6 +4475,41 @@ fn qwen4_top8_router(
     Ok((mask, ids))
 }
 
+pub(crate) fn align_nax_qmoe_u32_weight(
+    ctx: &mut TranslationContext,
+    tref: &crate::engine::TensorRef,
+    raw: mlx::mlx_array,
+) -> Result<mlx::mlx_array, MlxError> {
+    let is_const = tref.constant || tref.source == Src::Initializer;
+    let key = if is_const {
+        let k = format!("{}#nax_qmoe_u32_aligned16", tref.cache_key());
+        if let Some(cached) = ctx.cache_get(&k) {
+            return Ok(cached);
+        }
+        Some(k)
+    } else {
+        None
+    };
+    // Check alignment on the already-materialized raw buffer BEFORE contiguous/view,
+    // because lazy views report `is_available() == false`.
+    let raw_aligned = crate::ops::packed_matmul::array_is_aligned(raw, 16);
+    let raw_c = ctx.contiguous(raw)?;
+    let viewed = ctx.emit(|res, stream| unsafe {
+        mlx::mlx_view(res, raw_c, mlx::mlx_dtype__MLX_UINT32, stream)
+    })?;
+    if raw_aligned {
+        return Ok(viewed);
+    }
+    if let Some(key) = key {
+        // Allocate a genuinely fresh MLX buffer (offset 0, 256-byte aligned) once
+        // in plan.cache instead of copying the full weight bank on every eval_gpu.
+        return ctx.build_cached(key, crate::resources::Class::Weights, |ctx| {
+            crate::ops::packed_matmul::copy_to_aligned(ctx, viewed, 16)
+        });
+    }
+    Ok(viewed)
+}
+
 fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let k_top = *n.ints.get("k").unwrap_or(&1) as i32;
     let bits = *n.ints.get("expert_weight_bits").unwrap_or(&4);
@@ -4639,43 +4674,10 @@ fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
                 "fp16",
             )?
         {
-            let align_u32_weight = |ctx: &mut TranslationContext,
-                                    tref: &crate::engine::TensorRef,
-                                    raw: mlx::mlx_array|
-             -> Result<mlx::mlx_array, MlxError> {
-                let is_const = tref.constant || tref.source == Src::Initializer;
-                let key = if is_const {
-                    let k = format!("{}#nax_qmoe_u32_aligned16", tref.cache_key());
-                    if let Some(cached) = ctx.cache_get(&k) {
-                        return Ok(cached);
-                    }
-                    Some(k)
-                } else {
-                    None
-                };
-                // Check alignment on the already-materialized raw buffer BEFORE contiguous/view,
-                // because lazy views report `is_available() == false`.
-                let raw_aligned = crate::ops::packed_matmul::array_is_aligned(raw, 16);
-                let raw_c = ctx.contiguous(raw)?;
-                let viewed = ctx.emit(|res, stream| unsafe {
-                    mlx::mlx_view(res, raw_c, mlx::mlx_dtype__MLX_UINT32, stream)
-                })?;
-                if raw_aligned {
-                    return Ok(viewed);
-                }
-                if let Some(key) = key {
-                    // Allocate a genuinely fresh MLX buffer (offset 0, 256-byte aligned) once
-                    // in plan.cache instead of copying the full weight bank on every eval_gpu.
-                    return ctx.build_cached(key, crate::resources::Class::Weights, |ctx| {
-                        crate::ops::packed_matmul::copy_to_aligned(ctx, viewed, 16)
-                    });
-                }
-                Ok(viewed)
-            };
             let xc = ctx.astype(x, comp_dt)?;
             let x2 = ctx.reshape(xc, &[t as i32, hidden as i32])?;
-            let fc1_w = align_u32_weight(ctx, &n.inputs[QMOE_IN_FC1_W], fc1_raw)?;
-            let fc2_w = align_u32_weight(ctx, &n.inputs[QMOE_IN_FC2_W], fc2_raw)?;
+            let fc1_w = align_nax_qmoe_u32_weight(ctx, &n.inputs[QMOE_IN_FC1_W], fc1_raw)?;
+            let fc2_w = align_nax_qmoe_u32_weight(ctx, &n.inputs[QMOE_IN_FC2_W], fc2_raw)?;
             ctx.mark_fast("mlx_nax_qwen4_qmoe");
             let out = crate::ops::packed_matmul::nax_qwen4_qmoe(
                 ctx, x2, router, fc1_w, fc1_s_raw, fc2_w, fc2_s_raw,
@@ -5540,5 +5542,88 @@ mod compile_shape_safety_tests {
         assert_eq!(claim_quant_axis(1, 1, &[]), Some(0));
         assert_eq!(claim_quant_axis(1, 1, &[1]), Some(0));
         assert_eq!(claim_quant_axis(1, 1, &[3]), None);
+    }
+
+    #[test]
+    fn align_nax_qmoe_u32_weight_caches_aligned_copy_for_constant_offset_slice() {
+        use super::{Src, TranslationContext, align_nax_qmoe_u32_weight, mlx};
+        use crate::engine::{Plan, TensorRef};
+        use crate::mlx::{Array, Stream};
+
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+
+        let payload_u32: Vec<u32> = (0..64u32)
+            .map(|i| 0x2468_ace0u32 ^ (i * 0x0101_0101))
+            .collect();
+        let mut bytes = vec![0x55u8; 8 + payload_u32.len() * 4];
+        for (idx, &w) in payload_u32.iter().enumerate() {
+            bytes[8 + idx * 4..8 + (idx + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let base = ctx.keep(Array::from_data(
+            bytes.as_ptr().cast(),
+            &[bytes.len() as i32],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        let starts = [8i32];
+        let stops = [bytes.len() as i32];
+        let strides = [1i32];
+        let sliced = ctx
+            .emit(|res, s| unsafe {
+                mlx::mlx_slice(
+                    res,
+                    base,
+                    starts.as_ptr(),
+                    1,
+                    stops.as_ptr(),
+                    1,
+                    strides.as_ptr(),
+                    1,
+                    s,
+                )
+            })
+            .unwrap();
+        unsafe {
+            assert_eq!(mlx::mlx_array_eval(sliced), 0);
+        }
+        assert!(
+            !crate::ops::packed_matmul::array_is_aligned(sliced, 16),
+            "test precondition: byte-offset-8 slice must be misaligned mod 16"
+        );
+
+        let tref = TensorRef {
+            name: "const_qmoe_w".into(),
+            source: Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: true,
+            init: None,
+        };
+        let aligned = align_nax_qmoe_u32_weight(&mut ctx, &tref, sliced).unwrap();
+        unsafe {
+            assert_eq!(mlx::mlx_array_eval(aligned), 0);
+        }
+        assert!(
+            crate::ops::packed_matmul::array_is_aligned(aligned, 16),
+            "constant offset-8 weight must be cached in a 16-byte-aligned u32 buffer"
+        );
+        let cache_key = format!("{}#nax_qmoe_u32_aligned16", tref.cache_key());
+        assert!(ctx.cache_get(&cache_key).is_some());
+
+        let ptr = unsafe { mlx::mlx_array_data_uint32(aligned) };
+        assert!(!ptr.is_null());
+        let got = unsafe { std::slice::from_raw_parts(ptr, payload_u32.len()) };
+        assert_eq!(got, payload_u32.as_slice());
+
+        // Second call must hit the cached aligned array directly.
+        let cached = align_nax_qmoe_u32_weight(&mut ctx, &tref, sliced).unwrap();
+        assert!(crate::ops::packed_matmul::array_is_aligned(cached, 16));
     }
 }
