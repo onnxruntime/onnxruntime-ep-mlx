@@ -1001,8 +1001,9 @@ def test_qwen4_nax_qmoe_parity_ties_nan_and_boundaries(
             router[0, 1::2] = np.float16(-0.0)
             # Row 1: NaN router row -> must output all NaN without OOB
             router[1, 17] = np.float16(np.nan)
-            # Row 2: large zero-mean activation to trigger genuine FP16 overflow in SwiGLU/FC2
-            x[2] = (rng.normal(size=(H,)) * 500.0).astype(np.float16)
+            # Row 2: large zero-mean activation that produces a mix of finite and Inf
+            # entries in FP16 SwiGLU/FC2 so both Inf handling and finite parity are exercised.
+            x[2] = (rng.normal(size=(H,)) * 12.0).astype(np.float16)
         feeds = {"input": x, "router": router}
 
         monkeypatch.setenv("ORT_MLX_QWEN4_NAX_QMOE", "0")
@@ -1018,13 +1019,14 @@ def test_qwen4_nax_qmoe_parity_ties_nan_and_boundaries(
             assert float(np.max(np.abs(ref[0]))) > 0.5, "expected O(1) reference magnitude"
             np.testing.assert_allclose(got[0], ref[0], rtol=2e-2, atol=2e-2)
             assert np.all(np.isnan(got[1])) and np.all(np.isnan(ref[1]))
-            assert np.any(~np.isfinite(ref[2])), "expected row 2 to exercise FP16 overflow"
+            assert np.any(np.isfinite(ref[2])), "expected row 2 to retain finite entries"
+            assert np.any(np.isinf(ref[2])), "expected row 2 to produce FP16 Inf overflow entries"
             assert np.array_equal(np.isnan(got[2]), np.isnan(ref[2]))
             assert np.array_equal(np.isposinf(got[2]), np.isposinf(ref[2]))
             assert np.array_equal(np.isneginf(got[2]), np.isneginf(ref[2]))
             fin = np.isfinite(ref[2]) & np.isfinite(got[2])
-            if np.any(fin):
-                np.testing.assert_allclose(got[2][fin], ref[2][fin], rtol=5e-2, atol=1e-1)
+            assert np.any(fin)
+            np.testing.assert_allclose(got[2][fin], ref[2][fin], rtol=5e-2, atol=1e-1)
         else:
             assert float(np.max(np.abs(ref))) > 0.5, f"expected O(1) reference magnitude for T={T}"
             np.testing.assert_allclose(got, ref, rtol=2e-2, atol=2e-2)
