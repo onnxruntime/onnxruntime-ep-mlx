@@ -762,6 +762,57 @@ def test_qmoe_fp32_cancellation_mixed_magnitude_below_cutoff(monkeypatch, eager)
     np.testing.assert_allclose(out, np.ones((T, H), dtype=np.float32), rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("eager", [True, False])
+def test_qmoe_fp16_inf_scale_centered_fallback(monkeypatch, eager) -> None:
+    """FP16 +Inf scales with all-one activations and int4 codes 9 must produce +Inf, not NaN."""
+    monkeypatch.setenv("ONNXRUNTIME_EP_MLX_NO_COMPILE", "1" if eager else "0")
+    E, H, I, K, T, block = 2, 32, 32, 1, 2, 32
+    fc1_w = np.full((E, I, H // 2), 0x99, dtype=np.uint8)
+    fc2_w = np.full((E, H, I // 2), 0x99, dtype=np.uint8)
+    fc1_s = np.full((E, I, H // block), np.float16(np.inf), dtype=np.float16)
+    fc2_s = np.ones((E, H, I // block), dtype=np.float16)
+    inits = [
+        ir.Value(name="fc1w", type=ir.TensorType(DT.UINT8), shape=ir.Shape(fc1_w.shape), const_value=ir.tensor(fc1_w)),
+        ir.Value(name="fc1s", type=ir.TensorType(DT.FLOAT16), shape=ir.Shape(fc1_s.shape), const_value=ir.tensor(fc1_s)),
+        ir.Value(name="fc2w", type=ir.TensorType(DT.UINT8), shape=ir.Shape(fc2_w.shape), const_value=ir.tensor(fc2_w)),
+        ir.Value(name="fc2s", type=ir.TensorType(DT.FLOAT16), shape=ir.Shape(fc2_s.shape), const_value=ir.tensor(fc2_s)),
+    ]
+    x_in = m.tensor("input", DT.FLOAT16, [T, H])
+    r_in = m.tensor("router", DT.FLOAT16, [T, E])
+    outputs = [m.tensor("output", DT.FLOAT16, [T, H])]
+    attrs = {
+        "k": K,
+        "activation_type": "relu",
+        "expert_weight_bits": 4,
+        "normalize_routing_weights": 1,
+        "swiglu_fusion": 0,
+        "block_size": block,
+    }
+    node = ir.node(
+        "QMoE",
+        [x_in, r_in, inits[0], inits[1], _absent(), inits[2], inits[3]],
+        attributes=attrs,
+        domain="com.microsoft",
+        outputs=outputs,
+    )
+    graph = ir.Graph(
+        inputs=[x_in, r_in],
+        outputs=outputs,
+        nodes=[node],
+        initializers=inits,
+        opset_imports={"": 17, "com.microsoft": 1},
+    )
+    model = ir.to_proto(ir.Model(graph, ir_version=10)).SerializeToString()
+    feeds = {
+        "input": np.ones((T, H), dtype=np.float16),
+        "router": np.array([[2.0, 0.0], [0.0, 2.0]], dtype=np.float16),
+    }
+    _assert_mlx_claims(model, feeds)
+    out = m.run_mlx(model, feeds)[0]
+    assert np.all(np.isposinf(out)), f"Expected +Inf for FP16 +Inf scale, got {out[0, :4]}"
+
+
+
 
 
 

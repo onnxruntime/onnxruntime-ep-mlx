@@ -4152,7 +4152,6 @@ fn qmoe_gather_projection(
         native_tag,
     )?;
     let fp32_safe = native_safe
-        || ctx.dtype_of(scales_raw) == mlx::mlx_dtype__MLX_FLOAT16
         || qmoe_gather_scales_safe(ctx, &n.inputs[scale], bits, block, k_dim, fp32_max, "fp32")?;
     let on_gpu = crate::mlx::metal::is_gpu(ctx)?;
     let mut output = if fp32_safe {

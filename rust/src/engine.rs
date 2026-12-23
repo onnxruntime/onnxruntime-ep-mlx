@@ -4181,6 +4181,17 @@ impl<'a> TranslationContext<'a> {
     }
 
     pub(crate) fn translate_nodes(&mut self, nodes: &[NodeDesc]) -> Result<(), MlxError> {
+        // Partial-slice callers (e.g. `Schedule::execute`, region traces, and subgraphs) only
+        // pass a sub-range of the partition, so intra-slice liveness pruning would drop
+        // intermediates consumed by later regions or external outputs produced earlier.
+        self.translate_nodes_with_streaming(nodes, false)
+    }
+
+    fn translate_nodes_with_streaming(
+        &mut self,
+        nodes: &[NodeDesc],
+        allow_streaming: bool,
+    ) -> Result<(), MlxError> {
         static STREAM_QMOE_EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let stream_every = *STREAM_QMOE_EVERY.get_or_init(|| {
             std::env::var("ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY")
@@ -4188,10 +4199,22 @@ impl<'a> TranslationContext<'a> {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0)
         });
-        // Only stream during eager small-T decode (never while tracing compiled closures) so
-        // mid-translation `mlx_async_eval` overlaps CPU translation behind GPU work without
-        // pinning large prefill activations or passing tracer arrays to `mlx_async_eval`.
-        let mut stream_enabled = !self.is_capturing() && stream_every > 0 && nodes.len() >= 128;
+        self.translate_nodes_inner(nodes, allow_streaming, stream_every)
+    }
+
+    fn translate_nodes_inner(
+        &mut self,
+        nodes: &[NodeDesc],
+        allow_streaming: bool,
+        stream_every: usize,
+    ) -> Result<(), MlxError> {
+        // Only stream during full-partition eager small-T decode (never while tracing compiled
+        // closures or translating partial slices from `Schedule::execute`) so mid-translation
+        // `mlx_async_eval` overlaps CPU translation behind GPU work without dropping cross-region
+        // intermediates/external outputs, pinning large prefill activations, or passing tracer
+        // arrays to `mlx_async_eval`.
+        let mut stream_enabled =
+            allow_streaming && !self.is_capturing() && stream_every > 0 && nodes.len() >= 128;
         let mut stream_checked_t = false;
         let mut qmoe_seen: usize = 0;
         let mut chunk_start: usize = 0;
@@ -4479,7 +4502,7 @@ impl<'a> TranslationContext<'a> {
             if let Some(schedule) = &mut schedule {
                 schedule.execute(self, &nodes)
             } else {
-                self.translate_nodes(&nodes)
+                self.translate_nodes_with_streaming(&nodes, true)
             }
         };
         if allow_regional {
@@ -5987,6 +6010,149 @@ mod tests {
         drop(owned);
         drop(ctx);
         drop(backing);
+    }
+
+    #[test]
+    fn partial_slice_translate_nodes_preserves_cross_region_intermediates_and_external_outputs() {
+        let gpu = crate::mlx::Stream::new_default_gpu();
+        let make_nodes = || {
+            let mut qmoe = node(
+                "QMoE",
+                &["x", "router", "fc1w", "fc1s", "", "fc2w", "fc2s"],
+                "qmoe_out",
+            );
+            qmoe.domain = "com.microsoft".into();
+            qmoe.inputs[4] = TensorRef::absent();
+            qmoe.outputs[0].external = false;
+            qmoe.outputs[0].otype =
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            qmoe.ints.insert("k".into(), 1);
+            qmoe.ints.insert("expert_weight_bits".into(), 4);
+            qmoe.ints.insert("normalize_routing_weights".into(), 1);
+            qmoe.ints.insert("swiglu_fusion".into(), 0);
+            qmoe.ints.insert("block_size".into(), 32);
+            qmoe.strings.insert("activation_type".into(), "relu".into());
+
+            let mut nodes = Vec::with_capacity(140);
+            let mut dead_prod = node("Identity", &["x"], "dead_before_qmoe");
+            dead_prod.outputs[0].external = false;
+            nodes.push(dead_prod);
+            nodes.push(qmoe);
+            let mut prev = "qmoe_out".to_string();
+            for i in 0..130 {
+                let out_name = format!("tail_{i}");
+                let mut id = node("Identity", &[&prev], &out_name);
+                id.outputs[0].external = i == 129;
+                nodes.push(id);
+                prev = out_name;
+            }
+            nodes
+        };
+
+        let seed_env = |ctx: &mut TranslationContext<'_>| {
+            let x_data = [1.0f32; 32];
+            let r_data = [1.0f32, 0.0f32];
+            let w_data = vec![0x99u8; 2 * 32 * 16];
+            let s_data = vec![1.0f32; 2 * 32];
+            let earlier_ext_data = [42.0f32; 4];
+            let cross_region_data = [7.0f32; 4];
+
+            let x = ctx.keep(Array::from_data(
+                x_data.as_ptr().cast(),
+                &[1, 32],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            let r = ctx.keep(Array::from_data(
+                r_data.as_ptr().cast(),
+                &[1, 2],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            let w = ctx.keep(Array::from_data(
+                w_data.as_ptr().cast(),
+                &[2, 32, 16],
+                mlxsys::mlx_dtype__MLX_UINT8,
+            ));
+            let s = ctx.keep(Array::from_data(
+                s_data.as_ptr().cast(),
+                &[2, 32, 1],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            let earlier_ext = ctx.keep(Array::from_data(
+                earlier_ext_data.as_ptr().cast(),
+                &[4],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            let cross_region = ctx.keep(Array::from_data(
+                cross_region_data.as_ptr().cast(),
+                &[4],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            ctx.env.insert("x".into(), x);
+            ctx.env.insert("router".into(), r);
+            ctx.env.insert("fc1w".into(), w);
+            ctx.env.insert("fc1s".into(), s);
+            ctx.env.insert("fc2w".into(), w);
+            ctx.env.insert("fc2s".into(), s);
+            ctx.env
+                .insert("earlier_region_external".into(), earlier_ext);
+            ctx.env
+                .insert("later_region_intermediate".into(), cross_region);
+        };
+
+        // Partial-slice execution (as called by `Schedule::execute`) must NOT stream/prune,
+        // preserving earlier-region external outputs and cross-region intermediates.
+        let nodes_partial = make_nodes();
+        let mut plan_partial = Plan::new(vec![]);
+        let mut ctx_partial = TranslationContext::new(
+            &mut plan_partial,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_partial);
+        ctx_partial
+            .translate_nodes_inner(&nodes_partial, false, 1)
+            .expect("partial-slice translation must succeed");
+        assert!(
+            ctx_partial.env.contains_key("earlier_region_external"),
+            "partial-slice translation must preserve external outputs from earlier regions"
+        );
+        assert!(
+            ctx_partial.env.contains_key("later_region_intermediate"),
+            "partial-slice translation must preserve intermediates needed by later regions"
+        );
+        assert!(!ctx_partial.has_in_flight_async_eval);
+        drop(ctx_partial);
+
+        // Full-partition streaming (from `execute_eager`) DOES prune dead intermediates
+        // while retaining downstream dependencies and external outputs.
+        let nodes_full = make_nodes();
+        let mut plan_full = Plan::new(vec![]);
+        let mut ctx_full = TranslationContext::new(
+            &mut plan_full,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_full);
+        ctx_full
+            .translate_nodes_inner(&nodes_full, true, 1)
+            .expect("full-partition streaming translation must succeed");
+        assert!(
+            !ctx_full.env.contains_key("dead_before_qmoe"),
+            "full-partition streaming should prune dead pre-chunk intermediates"
+        );
+        assert!(
+            ctx_full.env.contains_key("tail_129"),
+            "full-partition streaming must retain partition external output"
+        );
+        assert!(ctx_full.has_in_flight_async_eval);
+        let pending = ctx_full.take_in_flight_async_eval_roots();
+        unsafe { mlxsys::mlx_synchronize(gpu.as_raw()) };
+        drop(pending);
+        drop(ctx_full);
     }
 }
 
