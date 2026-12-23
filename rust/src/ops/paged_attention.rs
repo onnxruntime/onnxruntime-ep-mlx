@@ -435,7 +435,7 @@ fn vector_with_gqa4_d128(
 #pragma unroll
             for (int p = 0; p < PARTITIONS; ++p) value += factors[p] * states[p][col >> 2][col & 3];
             output[((h_base + g) * nq + row) * 128 + col] =
-                half(mass == 0.0f ? 0.0f : value / mass);
+                half(mass == 0.0f ? value : value / mass);
         }
     }
 "#;
@@ -11786,6 +11786,133 @@ mod tests {
                             max_err < 3e-3,
                             "FUSED_GQA4_D128 mismatch kv_heads={kv_heads} nq={nq} causal={causal} patched={patched}: max_err={max_err}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_gqa4_d128_zero_mass_neg_inf_logits_nonfinite_v_matches_default() {
+        let Some(stream) = GpuStream::new() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        if !super::gpu_stream(&ctx).unwrap() {
+            return;
+        }
+        let heads = 16i32;
+        let kv_heads = 4i32;
+        let head = 128i32;
+        let block = 16i32;
+        let num_pages = 2i32;
+        let past = 8i32;
+        let nq = 4i32;
+        let max_blocks = 2i32;
+        // q = 2, k = -1, scale = 3e38 -> every score overflows to -Inf, so mass == 0.0.
+        let scale = 3e38_f32;
+
+        let make_const_f16 =
+            |ctx: &mut TranslationContext, shape: &[i32], val: f32| -> mlx::mlx_array {
+                let n: usize = shape.iter().map(|&x| x as usize).product();
+                let a = f32_array(ctx, &vec![val; n], shape);
+                ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT16).unwrap()
+            };
+
+        let query = make_const_f16(&mut ctx, &[1, heads, nq, head], 2.0);
+        let keys = make_const_f16(&mut ctx, &[num_pages, block, kv_heads, head], -1.0);
+        let new_key = make_const_f16(&mut ctx, &[1, kv_heads, nq, head], -1.0);
+
+        let v_shape = [num_pages, block, kv_heads, head];
+        let mut v_host = vec![1.0_f32; v_shape.iter().map(|&x| x as usize).product()];
+        for kh in 0..kv_heads as usize {
+            let base = kh * head as usize; // slot 0 (visible to all causal & non-causal rows)
+            v_host[base] = f32::INFINITY;
+            v_host[base + 1] = f32::NEG_INFINITY;
+            v_host[base + 2] = f32::NAN;
+        }
+        let values = {
+            let a = f32_array(&mut ctx, &v_host, &v_shape);
+            ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT16).unwrap()
+        };
+        let new_value = make_const_f16(&mut ctx, &[1, kv_heads, nq, head], 1.0);
+        let table = i32_array(&mut ctx, &[0, 1], &[1, max_blocks]);
+        let mut pos = vec![past, nq, max_blocks, 0, 0];
+        pos.extend(std::iter::repeat_n(-1, nq as usize));
+        let position = i32_array(&mut ctx, &pos, &[pos.len() as i32]);
+        let arrays = [query, keys, values, table, new_key, new_value, position];
+
+        for &causal in &[false, true] {
+            let out_fused = super::vector_with_gqa4_d128(
+                &mut ctx,
+                &arrays,
+                heads,
+                kv_heads,
+                head,
+                block,
+                max_blocks,
+                0,
+                nq,
+                past + nq,
+                causal,
+                -1,
+                scale,
+                true,
+            )
+            .unwrap();
+            let out_default = super::vector_with_gqa4_d128(
+                &mut ctx,
+                &arrays,
+                heads,
+                kv_heads,
+                head,
+                block,
+                max_blocks,
+                0,
+                nq,
+                past + nq,
+                causal,
+                -1,
+                scale,
+                false,
+            )
+            .unwrap();
+            let fused_cast = ctx.astype(out_fused, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+            let fused_f32 = ctx.contiguous(fused_cast).unwrap();
+            let def_cast = ctx
+                .astype(out_default, mlx::mlx_dtype__MLX_FLOAT32)
+                .unwrap();
+            let def_f32 = ctx.contiguous(def_cast).unwrap();
+            let mut all = VectorArray::new();
+            all.append(fused_f32);
+            all.append(def_f32);
+            crate::mlx::eval(&all).unwrap();
+
+            let len = (heads * nq * head) as usize;
+            let got =
+                unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(fused_f32), len) };
+            let got_def =
+                unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(def_f32), len) };
+            for h in 0..heads as usize {
+                for r in 0..nq as usize {
+                    for d_i in 0..head as usize {
+                        let idx = (h * nq as usize + r) * head as usize + d_i;
+                        if d_i < 3 {
+                            assert!(
+                                got[idx].is_nan() && got_def[idx].is_nan(),
+                                "causal={causal} h={h} r={r} d={d_i}: expected NaN for 0 * nonfinite V, got fused={} default={}",
+                                got[idx],
+                                got_def[idx]
+                            );
+                        } else {
+                            assert_eq!(
+                                got[idx], 0.0,
+                                "causal={causal} h={h} r={r} d={d_i}: expected 0.0 for finite V, got {}",
+                                got[idx]
+                            );
+                            assert_eq!(got[idx], got_def[idx]);
+                        }
                     }
                 }
             }
