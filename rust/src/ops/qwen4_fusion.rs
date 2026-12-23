@@ -5814,14 +5814,14 @@ mod tests {
             )
             .unwrap();
             let raw260 = ctx.reshape(raw260_2d, &[1, m as i32, 260]).unwrap();
-            let (down, ref_inj) = hc_down_act_arrays(&mut ctx, raw260).unwrap();
+            let (down, ref_inj) = unfused_hc_down_act(&mut ctx, raw260).unwrap();
             let down2 = ctx.reshape(down, &[m as i32, 256]).unwrap();
             let up_2d = crate::ops::quant::matmulnbits_qmm_std_int4(
                 &mut ctx, down2, wu, su, &s_up_ref, 8192, 8,
             )
             .unwrap();
             let up = ctx.reshape(up_2d, &[1, m as i32, 8192]).unwrap();
-            let ref_mix = hc_pre_mix_mean_array(&mut ctx, hn, up).unwrap();
+            let ref_mix = unfused_hc_pre_mix_mean(&mut ctx, hn, up).unwrap();
 
             assert_eq!(ctx.shape_of(got_mix), ctx.shape_of(ref_mix));
             assert_eq!(ctx.shape_of(got_inj), ctx.shape_of(ref_inj));
@@ -5996,40 +5996,41 @@ mod tests {
             &[256, 64],
             mlx::mlx_dtype__MLX_FLOAT16,
         ));
-        // Compact sparse expert weights: only keep deterministic pattern to stay fast.
-        let mut fc1_bytes = vec![0x88u8; 256 * 1024 * 1024];
-        for e in 0..256usize {
-            let b = ((next_u32(&mut seed) & 0x77) | 0x44) as u8;
-            for r in 0..8usize {
-                fc1_bytes[(e * 1024 + r) * 1024] = b;
+        // Dense deterministic 4-bit expert weights with O(1) routed expert contribution.
+        let fill_dense_u8 = |seed: &mut u64, len: usize| -> Vec<u8> {
+            assert_eq!(len % 8, 0);
+            let mut out = Vec::with_capacity(len);
+            let mut s = *seed;
+            for _ in 0..(len / 8) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                out.extend_from_slice(&s.to_le_bytes());
             }
-        }
+            *seed = s;
+            out
+        };
+        let fc1_bytes = fill_dense_u8(&mut seed, 256 * 1024 * 1024);
         let fc1_w_u8 = ctx.keep(Array::from_data(
             fc1_bytes.as_ptr().cast(),
             &[256, 1024, 1024],
             mlx::mlx_dtype__MLX_UINT8,
         ));
         let fc1_s = ctx.keep(Array::from_data(
-            vec![half::f16::from_f32(0.01).to_bits(); 256 * 1024 * 64]
+            vec![half::f16::from_f32(0.025).to_bits(); 256 * 1024 * 64]
                 .as_ptr()
                 .cast(),
             &[256, 1024, 64],
             mlx::mlx_dtype__MLX_FLOAT16,
         ));
-        let mut fc2_bytes = vec![0x88u8; 256 * 2048 * 256];
-        for e in 0..256usize {
-            let b = ((next_u32(&mut seed) & 0x77) | 0x44) as u8;
-            for r in 0..8usize {
-                fc2_bytes[(e * 2048 + r) * 256] = b;
-            }
-        }
+        let fc2_bytes = fill_dense_u8(&mut seed, 256 * 2048 * 256);
         let fc2_w_u8 = ctx.keep(Array::from_data(
             fc2_bytes.as_ptr().cast(),
             &[256, 2048, 256],
             mlx::mlx_dtype__MLX_UINT8,
         ));
         let fc2_s = ctx.keep(Array::from_data(
-            vec![half::f16::from_f32(0.01).to_bits(); 256 * 2048 * 16]
+            vec![half::f16::from_f32(0.025).to_bits(); 256 * 2048 * 16]
                 .as_ptr()
                 .cast(),
             &[256, 2048, 16],
@@ -6057,6 +6058,160 @@ mod tests {
         ] {
             ctx.bind(&out_ref(name, FP16, false), arr);
         }
+
+        // Build the original unfused node sequence reference (works on all hosts including
+        // non-NAX CI) and verify routed experts contribute >> tolerance to out_streams.
+        let ref_sh_gu_w = crate::ops::quant::matmulnbits_repack_ref(
+            &mut ctx,
+            &t_inter("sh_gu_w"),
+            1024,
+            2048,
+            32,
+            4,
+        )
+        .unwrap();
+        let ref_sh_dn_w = crate::ops::quant::matmulnbits_repack_ref(
+            &mut ctx,
+            &t_inter("sh_dn_w"),
+            2048,
+            512,
+            32,
+            4,
+        )
+        .unwrap();
+        let ref_sh_gate_w = crate::ops::quant::matmulnbits_repack_ref(
+            &mut ctx,
+            &t_inter("sh_gate_w"),
+            1,
+            2048,
+            32,
+            4,
+        )
+        .unwrap();
+        let ref_router_w = crate::ops::quant::matmulnbits_repack_ref(
+            &mut ctx,
+            &t_inter("router_w"),
+            256,
+            2048,
+            32,
+            4,
+        )
+        .unwrap();
+        let ref_sh_gu = crate::ops::quant::matmulnbits_qmm_std_int4(
+            &mut ctx,
+            x,
+            ref_sh_gu_w,
+            sh_gu_s,
+            &t_inter("sh_gu_s"),
+            1024,
+            64,
+        )
+        .unwrap();
+        let mut ref_parts = VectorArray::new();
+        assert_eq!(
+            unsafe { mlx::mlx_split(ref_parts.as_mut_ptr(), ref_sh_gu, 2, -1, ctx.stream()) },
+            0
+        );
+        let ref_g = ctx.keep(ref_parts.get(0));
+        let ref_u = ctx.keep(ref_parts.get(1));
+        let ref_g_sig = ctx.unary(mlx::mlx_sigmoid, ref_g).unwrap();
+        let ref_g_silu = ctx.mul(ref_g, ref_g_sig).unwrap();
+        let ref_sw = ctx.mul(ref_g_silu, ref_u).unwrap();
+        let ref_sh_dn = crate::ops::quant::matmulnbits_qmm_std_int4(
+            &mut ctx,
+            ref_sw,
+            ref_sh_dn_w,
+            sh_dn_s,
+            &t_inter("sh_dn_s"),
+            2048,
+            16,
+        )
+        .unwrap();
+        let ref_sh_gate = crate::ops::quant::matmulnbits_qmm_std_int4(
+            &mut ctx,
+            x,
+            ref_sh_gate_w,
+            sh_gate_s,
+            &t_inter("sh_gate_s"),
+            1,
+            64,
+        )
+        .unwrap();
+        let ref_router = crate::ops::quant::matmulnbits_qmm_std_int4(
+            &mut ctx,
+            x,
+            ref_router_w,
+            router_s,
+            &t_inter("router_s"),
+            256,
+            64,
+        )
+        .unwrap();
+        ctx.bind(&out_ref("ref_router", FP16, false), ref_router);
+        let ref_qmoe_node = NodeDesc {
+            node_id: 999,
+            name: "ref_qmoe".into(),
+            op_type: "QMoE".into(),
+            domain: "com.microsoft".into(),
+            since_version: 1,
+            compile_shape_safety: CompileShapeSafety::ShapeKeyedOnly {
+                reason: "test unfused QMoE reference",
+            },
+            ints: HashMap::from([
+                ("k".into(), 8),
+                ("expert_weight_bits".into(), 4),
+                ("block_size".into(), 32),
+                ("swiglu_fusion".into(), 1),
+            ]),
+            floats: HashMap::from([
+                ("activation_alpha".into(), 1.0f32),
+                ("activation_beta".into(), 0.0f32),
+            ]),
+            int_arrays: HashMap::new(),
+            float_arrays: HashMap::new(),
+            strings: HashMap::from([("activation_type".into(), "swiglu".into())]),
+            string_arrays: HashMap::new(),
+            tensors: HashMap::new(),
+            inputs: vec![
+                t_inter("x"),
+                t_inter("ref_router"),
+                t_inter("fc1_w"),
+                t_inter("fc1_s"),
+                t_empty(),
+                t_inter("fc2_w"),
+                t_inter("fc2_s"),
+            ],
+            outputs: vec![out_ref("ref_qmoe_out", FP16, false)],
+            subgraphs: Vec::new(),
+            qdq: None,
+            lut4: None,
+            packed_weight: None,
+            gdn_updates_cols: None,
+        };
+        crate::ops::quant::qmoe_op(&mut ctx, &ref_qmoe_node).unwrap();
+        let ref_qmoe_out = ctx.resolve(&t_inter("ref_qmoe_out")).unwrap();
+        let ref_gate_sig = ctx.unary(mlx::mlx_sigmoid, ref_sh_gate).unwrap();
+        let ref_shared_scaled = ctx.mul(ref_sh_dn, ref_gate_sig).unwrap();
+        let ref_block_out = ctx.add(ref_qmoe_out, ref_shared_scaled).unwrap();
+        let ref_st = unfused_hc_inject(&mut ctx, streams, ref_block_out, inject_w).unwrap();
+        let ref_st_no_experts =
+            unfused_hc_inject(&mut ctx, streams, ref_shared_scaled, inject_w).unwrap();
+        let ref_nm = unfused_hc_norm(&mut ctx, ref_st, next_scale, next_weight, 1e-6).unwrap();
+
+        let ref_st_bits = eval_to_f16_bits(ref_st, (m as usize) * 8192);
+        let ref_st_no_exp_bits = eval_to_f16_bits(ref_st_no_experts, (m as usize) * 8192);
+        let ref_nm_bits = eval_to_f16_bits(ref_nm, (m as usize) * 8192);
+        let max_expert_delta = ref_st_bits
+            .iter()
+            .zip(ref_st_no_exp_bits.iter())
+            .map(|(&a, &b)| {
+                (half::f16::from_bits(a).to_f32() - half::f16::from_bits(b).to_f32()).abs()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_expert_delta > 0.5,
+            "expected routed experts to contribute > 0.5 to out_streams, got {max_expert_delta}"
+        );
 
         for and_norm in [false, true] {
             let mut inputs = vec![
@@ -6102,52 +6257,28 @@ mod tests {
                     .iter()
                     .all(|&b| half::f16::from_bits(b).is_finite())
             );
+            assert_f16_close(
+                &ref_st_bits,
+                &fb_st_bits,
+                0.02,
+                &format!("handle_moe_block_impl fallback vs unfused streams and_norm={and_norm}"),
+            );
             let fb_nm_bits = if and_norm {
                 let fb_nm = ctx.resolve(&t_inter("fb_nm")).unwrap();
                 let bits = eval_to_f16_bits(fb_nm, (m as usize) * 8192);
                 assert!(bits.iter().all(|&b| half::f16::from_bits(b).is_finite()));
+                assert_f16_close(
+                    &ref_nm_bits,
+                    &bits,
+                    0.02,
+                    "handle_moe_block_impl fallback vs unfused norm",
+                );
                 Some(bits)
             } else {
                 None
             };
 
             if crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
-                let sh_gu_w = crate::ops::quant::matmulnbits_repack_ref(
-                    &mut ctx,
-                    &t_inter("sh_gu_w"),
-                    1024,
-                    2048,
-                    32,
-                    4,
-                )
-                .unwrap();
-                let sh_dn_w = crate::ops::quant::matmulnbits_repack_ref(
-                    &mut ctx,
-                    &t_inter("sh_dn_w"),
-                    2048,
-                    512,
-                    32,
-                    4,
-                )
-                .unwrap();
-                let sh_gate_w = crate::ops::quant::matmulnbits_repack_ref(
-                    &mut ctx,
-                    &t_inter("sh_gate_w"),
-                    1,
-                    2048,
-                    32,
-                    4,
-                )
-                .unwrap();
-                let router_w = crate::ops::quant::matmulnbits_repack_ref(
-                    &mut ctx,
-                    &t_inter("router_w"),
-                    256,
-                    2048,
-                    32,
-                    4,
-                )
-                .unwrap();
                 let fc1_w = crate::ops::quant::align_nax_qmoe_u32_weight(
                     &mut ctx,
                     &t_inter("fc1_w"),
@@ -6173,13 +6304,13 @@ mod tests {
                         x,
                         streams,
                         inject_w,
-                        sh_gu_w,
+                        ref_sh_gu_w,
                         sh_gu_s,
-                        sh_dn_w,
+                        ref_sh_dn_w,
                         sh_dn_s,
-                        sh_gate_w,
+                        ref_sh_gate_w,
                         sh_gate_s,
-                        router_w,
+                        ref_router_w,
                         router_s,
                         fc1_w,
                         fc1_s,
@@ -6198,19 +6329,19 @@ mod tests {
                 let nax_st = ctx.keep(Array::from_raw(r0));
                 let nax_st_bits = eval_to_f16_bits(nax_st, (m as usize) * 8192);
                 assert_f16_close(
+                    &ref_st_bits,
                     &nax_st_bits,
-                    &fb_st_bits,
                     0.02,
-                    &format!("handle_moe_block_impl fallback streams and_norm={and_norm}"),
+                    &format!("handle_moe_block_impl NAX vs unfused streams and_norm={and_norm}"),
                 );
-                if let Some(fb_nm_bits) = fb_nm_bits {
+                if fb_nm_bits.is_some() {
                     let nax_nm = ctx.keep(Array::from_raw(r1));
                     let nax_nm_bits = eval_to_f16_bits(nax_nm, (m as usize) * 8192);
                     assert_f16_close(
+                        &ref_nm_bits,
                         &nax_nm_bits,
-                        &fb_nm_bits,
                         0.02,
-                        &format!("handle_moe_block_impl fallback norm and_norm={and_norm}"),
+                        "handle_moe_block_impl NAX vs unfused norm",
                     );
                 }
             }
@@ -6352,7 +6483,7 @@ mod tests {
             "handle_hc_norm",
         );
 
-        // 2. handle_hc_down_act vs hc_down_act_arrays
+        // 2. handle_hc_down_act vs unfused_hc_down_act
         let n_da = make_fused_node(
             "da".into(),
             OP_HC_DOWN_ACT,
@@ -6365,7 +6496,7 @@ mod tests {
             HashMap::new(),
         );
         handle_hc_down_act(&mut ctx, &n_da).unwrap();
-        let (ref_down, ref_inj) = hc_down_act_arrays(&mut ctx, raw260).unwrap();
+        let (ref_down, ref_inj) = unfused_hc_down_act(&mut ctx, raw260).unwrap();
         assert_f16_close(
             &eval_to_f16_bits(ref_down, (m as usize) * 256),
             &eval_to_f16_bits(
@@ -6382,7 +6513,7 @@ mod tests {
             "handle_hc_down_act inj",
         );
 
-        // 3. handle_hc_pre_mix_mean vs hc_pre_mix_mean_array
+        // 3. handle_hc_pre_mix_mean vs unfused_hc_pre_mix_mean
         let n_pm = make_fused_node(
             "pm".into(),
             OP_HC_PRE_MIX_MEAN,
@@ -6392,7 +6523,7 @@ mod tests {
             HashMap::new(),
         );
         handle_hc_pre_mix_mean(&mut ctx, &n_pm).unwrap();
-        let ref_pm = hc_pre_mix_mean_array(&mut ctx, streams, up_raw).unwrap();
+        let ref_pm = unfused_hc_pre_mix_mean(&mut ctx, streams, up_raw).unwrap();
         assert_f16_close(
             &eval_to_f16_bits(ref_pm, (m as usize) * 2048),
             &eval_to_f16_bits(

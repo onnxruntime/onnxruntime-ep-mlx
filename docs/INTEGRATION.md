@@ -144,3 +144,14 @@ GQA-4 draft `PagedAttention` (`head_dim=128`) paths, the EP supports:
 | `ORT_MLX_QWEN4_SPARSE_FUSED` | Disabled (`"0"`) | When using the non-GQA-8 `sparse_qwen4` path (`capacity=2051`), selects the single-pass fused kernel instead of the two-pass partitioned kernel. |
 | `ORT_MLX_QWEN4_FUSED_QSA` | Enabled (`!= "0"`) on Metal 4.0 NAX GPUs | Uses the fused Metal QSA `PackedSparseAttentionIndexer` kernel. Set to `0` to fall back to the composite MLX path. |
 | `ORT_MLX_PAGED_GQA4_D128` | Disabled (`"0"`) | Enables the fused Metal GQA-4 `head_dim=128` `PagedAttention` decode kernel. |
+
+## Qwen4 graph fusion controls
+
+On Metal 4.0 NAX GPUs, the EP runs pattern-matching graph fusions for Qwen4
+mHC, SwiGLU/SigmoidMul, and MoE blocks. These can be controlled via:
+
+| Variable | Default | Behavior |
+|---|---|---|
+| `ORT_MLX_FUSE_QWEN4_MHC` | Enabled (`!= "0"`) on Metal 4.0 NAX GPUs | Master toggle for Qwen4 mHC, Split-SwiGLU, SigmoidMul, DFlash2 DynConv, `Qwen4MhcPre`, and `Qwen4MoeBlock` graph fusions. Set to `0` to disable all Qwen4 fusions. |
+| `ORT_MLX_FUSE_MHC_PRE` | Enabled (`!= "0"`) when `ORT_MLX_FUSE_QWEN4_MHC` is active | Enables super-fusing the mHC pre-mix subgraphs into `Qwen4MhcPre` (dispatches fused NAX kernel for `M <= 16`, MLX fallback for `M > 16`). |
+| `ORT_MLX_FUSE_MOE_BLOCK` | Enabled (`!= "0"`) when `ORT_MLX_FUSE_QWEN4_MHC` and `ORT_MLX_QWEN4_NAX_QMOE` are active and `ORT_MLX_QWEN4_SCOPED_QMOE != "1"` | Enables super-fusing the shared expert, router, `QMoE`, and mHC inject(+norm) subgraph into `Qwen4MoeBlock` / `Qwen4MoeBlockAndNorm`. |
