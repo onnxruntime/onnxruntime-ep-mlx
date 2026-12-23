@@ -6061,4 +6061,458 @@ mod tests {
             .expect("expected surviving anchor");
         assert_eq!(surviving.node_id, 103);
     }
+
+    #[test]
+    fn dflash2_dynconv_gpu_fp16_and_fp32_parity_and_rounding_boundaries() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+            return;
+        }
+
+        let eval_f32 = |arr: mlx::mlx_array, count: usize| -> Vec<f32> {
+            let rc = unsafe { mlx::mlx_array_eval(arr) };
+            assert_eq!(rc, 0, "mlx_array_eval failed");
+            let ptr = unsafe { mlx::mlx_array_data_float32(arr) };
+            assert!(!ptr.is_null());
+            unsafe { std::slice::from_raw_parts(ptr, count) }.to_vec()
+        };
+
+        let f16_add = |a: u16, b: u16| -> u16 {
+            half::f16::from_f32(half::f16::from_bits(a).to_f32() + half::f16::from_bits(b).to_f32())
+                .to_bits()
+        };
+        let f16_mul = |a: u16, b: u16| -> u16 {
+            half::f16::from_f32(half::f16::from_bits(a).to_f32() * half::f16::from_bits(b).to_f32())
+                .to_bits()
+        };
+
+        let ref_fp16 = |x: &[u16],
+                        kp: &[u16],
+                        b0: &[u16],
+                        b1: &[u16],
+                        mask: &[u16],
+                        t_len: usize,
+                        delta_pair: usize|
+         -> Vec<u16> {
+            let mut out = vec![0u16; t_len * 2048];
+            for t in 0..t_len {
+                let prev_t = t.saturating_sub(1);
+                let kp_base = t * 512 + delta_pair * 256;
+                let m = mask[t];
+                for col in 0..2048 {
+                    let g = col / 16;
+                    let c0 = f16_add(b0[col], kp[kp_base + g]);
+                    let c1 = f16_add(b1[col], kp[kp_base + 128 + g]);
+                    let p0 = f16_mul(x[t * 2048 + col], c0);
+                    let p1 = f16_mul(x[prev_t * 2048 + col], c1);
+                    let p1m = f16_mul(p1, m);
+                    out[t * 2048 + col] = f16_add(p0, p1m);
+                }
+            }
+            out
+        };
+
+        let ref_fp32 = |x: &[u16],
+                        kp: &[u16],
+                        b0: &[u16],
+                        b1: &[u16],
+                        mask: &[u16],
+                        t_len: usize,
+                        delta_pair: usize|
+         -> Vec<f32> {
+            let mut out = vec![0.0f32; t_len * 2048];
+            for t in 0..t_len {
+                let prev_t = t.saturating_sub(1);
+                let kp_base = t * 512 + delta_pair * 256;
+                let m = half::f16::from_bits(mask[t]).to_f32();
+                for col in 0..2048 {
+                    let g = col / 16;
+                    let c0 = half::f16::from_bits(f16_add(b0[col], kp[kp_base + g])).to_f32();
+                    let c1 = half::f16::from_bits(f16_add(b1[col], kp[kp_base + 128 + g])).to_f32();
+                    let x_cur = half::f16::from_bits(x[t * 2048 + col]).to_f32();
+                    let x_prv = half::f16::from_bits(x[prev_t * 2048 + col]).to_f32();
+                    let p0 = x_cur * c0;
+                    let p1 = x_prv * c1;
+                    let p1m = p1 * m;
+                    out[t * 2048 + col] = p0 + p1m;
+                }
+            }
+            out
+        };
+
+        let mut seed = 0xd1a5_2026_c0de_5123u64;
+        let rand_f16 = |seed: &mut u64, n: usize, scale: f32| -> Vec<u16> {
+            (0..n)
+                .map(|_| {
+                    let v = ((next_u32(seed) % 2001) as f32 / 1000.0 - 1.0) * scale;
+                    half::f16::from_f32(v).to_bits()
+                })
+                .collect()
+        };
+
+        // 1. Randomized GPU parity for T=1 (first-token shift only) and T=5 (first-token shift +
+        //    shifted rows) with nontrivial masks (0, 1, fractional, negative, >1), across both
+        //    delta_pair values (0 and 1) and both output dtypes (FP16 and FP32 finish).
+        let cases: &[(usize, &[f32])] = &[
+            (1, &[0.75]),
+            (5, &[0.75, 0.0, 1.0, -0.5, 1.25]),
+            (5, &[0.0, 1.0, -0.25, 0.5, -1.5]),
+        ];
+        for (case_idx, &(t_len, mask_f32)) in cases.iter().enumerate() {
+            let x_bits = rand_f16(&mut seed, t_len * 2048, 1.5);
+            let kp_bits = rand_f16(&mut seed, t_len * 512, 0.75);
+            let b0_bits = rand_f16(&mut seed, 2048, 1.0);
+            let b1_bits = rand_f16(&mut seed, 2048, 1.0);
+            let mask_bits: Vec<u16> = mask_f32
+                .iter()
+                .map(|&v| half::f16::from_f32(v).to_bits())
+                .collect();
+
+            let x_arr = ctx.keep(Array::from_data(
+                x_bits.as_ptr().cast(),
+                &[t_len as i32, 2048],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let kp_arr = ctx.keep(Array::from_data(
+                kp_bits.as_ptr().cast(),
+                &[t_len as i32, 512],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let b0_arr = ctx.keep(Array::from_data(
+                b0_bits.as_ptr().cast(),
+                &[1, 128, 16],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let b1_arr = ctx.keep(Array::from_data(
+                b1_bits.as_ptr().cast(),
+                &[1, 128, 16],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let mask_arr = ctx.keep(Array::from_data(
+                mask_bits.as_ptr().cast(),
+                &[t_len as i32, 1],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+
+            for delta_pair in 0..=1i32 {
+                for out_fp32 in 0..=1i32 {
+                    let mut err = [0 as c_char; 256];
+                    let direct_out = ctx
+                        .emit(|res, s| unsafe {
+                            onnxrt_mlx_dflash2_dynconv(
+                                res,
+                                x_arr,
+                                kp_arr,
+                                b0_arr,
+                                b1_arr,
+                                mask_arr,
+                                delta_pair,
+                                out_fp32,
+                                s,
+                                err.as_mut_ptr(),
+                                err.len(),
+                            )
+                        })
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "onnxrt_mlx_dflash2_dynconv failed (case={case_idx}, dp={delta_pair}, fp32={out_fp32}): {}",
+                                c_err_string(&err)
+                            )
+                        });
+
+                    // Also exercise handle_dflash2_dynconv dispatch end-to-end on the GPU stream.
+                    let tag = format!("c{case_idx}_dp{delta_pair}_f{out_fp32}");
+                    let out_dt = if out_fp32 != 0 { FP32 } else { FP16 };
+                    let x_n = format!("x_{tag}");
+                    let kp_n = format!("kp_{tag}");
+                    let b0_n = format!("b0_{tag}");
+                    let b1_n = format!("b1_{tag}");
+                    let m_n = format!("m_{tag}");
+                    let y_n = format!("y_{tag}");
+                    ctx.bind(&out_ref(&x_n, FP16, false), x_arr);
+                    ctx.bind(&out_ref(&kp_n, FP16, false), kp_arr);
+                    ctx.bind(&out_ref(&b0_n, FP16, false), b0_arr);
+                    ctx.bind(&out_ref(&b1_n, FP16, false), b1_arr);
+                    ctx.bind(&out_ref(&m_n, FP16, false), mask_arr);
+                    let dc_node = make_fused_node(
+                        format!("dc_{tag}"),
+                        OP_DFLASH2_DYNCONV,
+                        vec![
+                            t_inter(&x_n),
+                            t_inter(&kp_n),
+                            t_inter(&b0_n),
+                            t_inter(&b1_n),
+                            t_inter(&m_n),
+                        ],
+                        vec![out_ref(&y_n, out_dt, false)],
+                        HashMap::from([
+                            ("delta_pair".to_string(), delta_pair as i64),
+                            ("out_fp32".to_string(), out_fp32 as i64),
+                        ]),
+                        HashMap::new(),
+                    );
+                    handle_dflash2_dynconv(&mut ctx, &dc_node).unwrap();
+                    let handler_out = ctx.resolve(&t_inter(&y_n)).unwrap();
+                    let unfused_out = unfused_dflash2_dynconv(
+                        &mut ctx, x_arr, kp_arr, b0_arr, b1_arr, mask_arr, delta_pair, out_fp32,
+                    )
+                    .unwrap();
+
+                    let total = t_len * 2048;
+                    if out_fp32 == 0 {
+                        assert_eq!(ctx.dtype_of(direct_out), mlx::mlx_dtype__MLX_FLOAT16);
+                        assert_eq!(ctx.dtype_of(handler_out), mlx::mlx_dtype__MLX_FLOAT16);
+                        let want = ref_fp16(
+                            &x_bits,
+                            &kp_bits,
+                            &b0_bits,
+                            &b1_bits,
+                            &mask_bits,
+                            t_len,
+                            delta_pair as usize,
+                        );
+                        let got_direct = eval_to_f16_bits(direct_out, total);
+                        let got_handler = eval_to_f16_bits(handler_out, total);
+                        let got_unfused = eval_to_f16_bits(unfused_out, total);
+                        assert_eq!(got_direct, want, "FP16 Metal kernel != Rust ref ({tag})");
+                        assert_eq!(got_handler, want, "FP16 handler != Rust ref ({tag})");
+                        assert_eq!(got_unfused, want, "FP16 unfused != Rust ref ({tag})");
+                    } else {
+                        assert_eq!(ctx.dtype_of(direct_out), mlx::mlx_dtype__MLX_FLOAT32);
+                        assert_eq!(ctx.dtype_of(handler_out), mlx::mlx_dtype__MLX_FLOAT32);
+                        let want = ref_fp32(
+                            &x_bits,
+                            &kp_bits,
+                            &b0_bits,
+                            &b1_bits,
+                            &mask_bits,
+                            t_len,
+                            delta_pair as usize,
+                        );
+                        let got_direct = eval_f32(direct_out, total);
+                        let got_handler = eval_f32(handler_out, total);
+                        let got_unfused = eval_f32(unfused_out, total);
+                        let to_bits =
+                            |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+                        assert_eq!(
+                            to_bits(&got_direct),
+                            to_bits(&want),
+                            "FP32 Metal kernel != Rust ref ({tag})"
+                        );
+                        assert_eq!(
+                            to_bits(&got_handler),
+                            to_bits(&want),
+                            "FP32 handler != Rust ref ({tag})"
+                        );
+                        assert_eq!(
+                            to_bits(&got_unfused),
+                            to_bits(&want),
+                            "FP32 unfused != Rust ref ({tag})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Targeted rounding, non-FMA, and overflow boundaries for both Metal kernels:
+        //    - t=0, col 0 (g=0, mask[0]=0.0): x=1.0, b0=2048.0, d0=0.5 -> FP16 tie-to-even in
+        //      b0+d0 yields 2048.0 (not 2048.5) even in the FP32 finish path.
+        //    - t=0, col 16 (g=1, mask[0]=0.0): x=256.0, b0=256.0, d0=0.0 -> FP16 overflows to
+        //      +Inf (0x7c00) while FP32 stays finite at 65536.0.
+        //    - t=1, col 32 (g=2, mask[1]=1.0): x_cur=1+2^-10 (0x3c01), b0=1-2^-10 (0x3bfe),
+        //      x_prv=x[0,32]=1.0, b1=-1.0 -> FP16 non-FMA yields +0.0 (FMA would give -2^-20),
+        //      while FP32 finish preserves exact -2^-20.
+        //    - (d) Separate t=1, col 0 (mask[1]=1-2^-10) case verifies FP32 non-FMA contract(off):
+        //      p0 + f32(p1 * m) = -2^-20 (0xb580_0000), not fma(p1, m, p0) = -2^-20 - 2^-30.
+        let t_b = 2usize;
+        let mut xb = vec![0u16; t_b * 2048];
+        let mut kpb = vec![0u16; t_b * 512];
+        let mut b0b = vec![0u16; 2048];
+        let mut b1b = vec![0u16; 2048];
+        let one = half::f16::from_f32(1.0).to_bits();
+        let neg_one = half::f16::from_f32(-1.0).to_bits();
+        let one_plus = 0x3c01u16; // 1 + 2^-10
+        let one_minus = 0x3bfeu16; // 1 - 2^-10
+        let neg_one_plus = 0xbc01u16; // -(1 + 2^-10)
+        assert_eq!(
+            half::f16::from_bits(one_plus).to_f32(),
+            1.0 + 2.0f32.powi(-10)
+        );
+        assert_eq!(
+            half::f16::from_bits(one_minus).to_f32(),
+            1.0 - 2.0f32.powi(-10)
+        );
+
+        // (a) t=0, col 0 (g=0): b0=2048.0, d0=0.5 (in both delta pairs so we test both); x=1.0
+        xb[0] = one;
+        b0b[0] = half::f16::from_f32(2048.0).to_bits();
+        kpb[0] = half::f16::from_f32(0.5).to_bits(); // dp=0, slot 0, g=0
+        kpb[256] = half::f16::from_f32(0.5).to_bits(); // dp=1, slot 2, g=0
+
+        // (b) t=0, col 16 (g=1): x=256.0, b0=256.0 -> FP16 +Inf, FP32 65536.0
+        xb[16] = half::f16::from_f32(256.0).to_bits();
+        b0b[16] = half::f16::from_f32(256.0).to_bits();
+
+        // (c) t=1, col 32 (g=2): x_prv=x[0,32]=1.0, x_cur=1+2^-10, b0=1-2^-10, b1=-1.0, mask[1]=1.0
+        xb[32] = one;
+        xb[2048 + 32] = one_plus;
+        b0b[32] = one_minus;
+        b1b[32] = neg_one;
+
+        let mb_a = [0u16, one]; // mask = [0.0, 1.0]
+        let x_ba = ctx.keep(Array::from_data(
+            xb.as_ptr().cast(),
+            &[t_b as i32, 2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let kp_ba = ctx.keep(Array::from_data(
+            kpb.as_ptr().cast(),
+            &[t_b as i32, 512],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let b0_ba = ctx.keep(Array::from_data(
+            b0b.as_ptr().cast(),
+            &[1, 128, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let b1_ba = ctx.keep(Array::from_data(
+            b1b.as_ptr().cast(),
+            &[1, 128, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let m_ba = ctx.keep(Array::from_data(
+            mb_a.as_ptr().cast(),
+            &[t_b as i32, 1],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+
+        for delta_pair in 0..=1i32 {
+            let mut err = [0 as c_char; 256];
+            let out16 = ctx
+                .emit(|res, s| unsafe {
+                    onnxrt_mlx_dflash2_dynconv(
+                        res,
+                        x_ba,
+                        kp_ba,
+                        b0_ba,
+                        b1_ba,
+                        m_ba,
+                        delta_pair,
+                        0,
+                        s,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                })
+                .unwrap();
+            let out32 = ctx
+                .emit(|res, s| unsafe {
+                    onnxrt_mlx_dflash2_dynconv(
+                        res,
+                        x_ba,
+                        kp_ba,
+                        b0_ba,
+                        b1_ba,
+                        m_ba,
+                        delta_pair,
+                        1,
+                        s,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                })
+                .unwrap();
+            let g16 = eval_to_f16_bits(out16, t_b * 2048);
+            let g32 = eval_f32(out32, t_b * 2048);
+            // (a) FP16 tie-to-even in base + delta before FP32 promotion
+            assert_eq!(g16[0], half::f16::from_f32(2048.0).to_bits());
+            assert_eq!(g32[0], 2048.0f32);
+            // (b) FP16 overflow vs FP32 finite
+            assert_eq!(g16[16], 0x7c00u16, "FP16 256*256 must overflow to +Inf");
+            assert_eq!(g32[16], 65536.0f32, "FP32 256*256 must remain finite 65536");
+            // (c) FP16 non-FMA cancellation to 0.0 vs FP32 exact -2^-20
+            assert_eq!(
+                g16[2048 + 32],
+                0x0000u16,
+                "FP16 non-FMA boundary must be +0.0"
+            );
+            assert_eq!(
+                g32[2048 + 32].to_bits(),
+                (-(2.0f32.powi(-20))).to_bits(),
+                "FP32 finish must preserve exact -2^-20"
+            );
+        }
+
+        // (d) FP32 non-FMA boundary with m = 1 - 2^-10:
+        //     p0 = -(1+2^-10), p1 = (1+2^-10)^2, p1m = f32(p1 * (1-2^-10)) = 1+2^-10-2^-20,
+        //     p0 + p1m = -2^-20 (0xb580_0000), NOT fma(p1, m, p0) = -2^-20 - 2^-30 (0xb580_0400).
+        let mut xf = vec![0u16; t_b * 2048];
+        let kpf = vec![0u16; t_b * 512];
+        let mut b0f = vec![0u16; 2048];
+        let mut b1f = vec![0u16; 2048];
+        xf[0] = one_plus;
+        xf[2048] = neg_one_plus;
+        b0f[0] = one;
+        b1f[0] = one_plus;
+        let mf = [0u16, one_minus];
+        let x_bf = ctx.keep(Array::from_data(
+            xf.as_ptr().cast(),
+            &[t_b as i32, 2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let kp_bf = ctx.keep(Array::from_data(
+            kpf.as_ptr().cast(),
+            &[t_b as i32, 512],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let b0_bf = ctx.keep(Array::from_data(
+            b0f.as_ptr().cast(),
+            &[1, 128, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let b1_bf = ctx.keep(Array::from_data(
+            b1f.as_ptr().cast(),
+            &[1, 128, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let m_bf = ctx.keep(Array::from_data(
+            mf.as_ptr().cast(),
+            &[t_b as i32, 1],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        for delta_pair in 0..=1i32 {
+            let mut err = [0 as c_char; 256];
+            let out32 = ctx
+                .emit(|res, s| unsafe {
+                    onnxrt_mlx_dflash2_dynconv(
+                        res,
+                        x_bf,
+                        kp_bf,
+                        b0_bf,
+                        b1_bf,
+                        m_bf,
+                        delta_pair,
+                        1,
+                        s,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                })
+                .unwrap();
+            let g32 = eval_f32(out32, t_b * 2048);
+            assert_eq!(
+                g32[2048].to_bits(),
+                (-(2.0f32.powi(-20))).to_bits(),
+                "FP32 Metal kernel must honor fp contract(off) (dp={delta_pair})"
+            );
+        }
+    }
 }
