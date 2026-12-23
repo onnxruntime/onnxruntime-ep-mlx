@@ -1,6 +1,7 @@
 """GPU reference checks for Qwen4's packed QSA operators."""
 
 import math
+import os
 
 import numpy as np
 import onnx_ir as ir
@@ -1490,15 +1491,66 @@ def test_qwen4_fused_qsa_indexer_ordering_ties_capture_and_chunking(monkeypatch)
         monkeypatch.setenv("ORT_MLX_QWEN4_FUSED_QSA", "0")
         ref_res = build_sess().run(None, feeds)
 
-        # Exact parity on counts, indices (including descending-score order & tie-breaking!),
-        # state, tail, lengths, and capture.
+        # Exact parity on counts, state, tail, lengths, and capture.
         np.testing.assert_array_equal(fused_res[1], ref_res[1])
-        np.testing.assert_array_equal(fused_res[0], ref_res[0])
         np.testing.assert_allclose(fused_res[2], ref_res[2], rtol=2e-3, atol=2e-3)
         np.testing.assert_allclose(fused_res[3], ref_res[3], rtol=2e-3, atol=2e-3)
         np.testing.assert_array_equal(fused_res[4], ref_res[4])
         if capture > 0:
             np.testing.assert_allclose(fused_res[5], ref_res[5], rtol=2e-3, atol=2e-3)
+
+        # Verify fused Metal indices bit-for-bit against an exact FP64 NumPy reference, and
+        # check unfused MLX indices (on M5, MLX's unfused FP32 matmul defaults to TF32 unless
+        # MLX_ENABLE_TF32=0, which can swap blocks whose true FP64 scores differ by < 5e-3).
+        width = budget + ratio - 1
+        half_rot = rotary // 2
+        for r in range(rows):
+            end = old + r + 1
+            vis = end // ratio
+            tail_cnt = end % ratio
+            sel = min(vis, budget // ratio)
+            sel_toks = sel * ratio
+            expected = np.full((width,), -1, dtype=np.int32)
+            sc64 = None
+            if sel > 0:
+                qr = queries[r].astype(np.float64)
+                rms = np.sqrt(np.mean(qr * qr, axis=-1, keepdims=True) + 1e-6)
+                qrn = (qr / rms) * q_weight.astype(np.float64)
+                c64 = cos[old + r].astype(np.float64)
+                s64 = sin[old + r].astype(np.float64)
+                qrr = qrn.copy()
+                x1, x2 = qrn[:, :half_rot], qrn[:, half_rot:rotary]
+                qrr[:, :half_rot] = x1 * c64[:half_rot] - x2 * s64[:half_rot]
+                qrr[:, half_rot:rotary] = x1 * s64[half_rot:] + x2 * c64[half_rot:]
+                st64 = fused_res[2][0, :vis].astype(np.float64)
+                sc64 = np.maximum(qrr @ st64.T, 0.0).sum(axis=0)
+                order = np.argsort(-sc64, kind="stable")[:sel].astype(np.int32)
+                expected[:sel_toks] = (
+                    order[:, None] * ratio + np.arange(ratio, dtype=np.int32)[None, :]
+                ).reshape(-1)
+            if tail_cnt > 0:
+                expected[sel_toks : sel_toks + tail_cnt] = vis * ratio + np.arange(
+                    tail_cnt, dtype=np.int32
+                )
+            np.testing.assert_array_equal(fused_res[0][r], expected)
+            np.testing.assert_array_equal(
+                fused_res[0][r, sel_toks:], ref_res[0][r, sel_toks:]
+            )
+            if r == tie_row or os.environ.get("MLX_ENABLE_TF32") == "0":
+                np.testing.assert_array_equal(fused_res[0][r], ref_res[0][r])
+            elif sel > 0 and not np.array_equal(
+                fused_res[0][r, :sel_toks], ref_res[0][r, :sel_toks]
+            ):
+                ref_blocks = ref_res[0][r, :sel_toks].reshape(sel, ratio)
+                np.testing.assert_array_equal(
+                    ref_blocks,
+                    ref_blocks[:, :1] + np.arange(ratio, dtype=np.int32)[None, :],
+                )
+                fb = fused_res[0][r, :sel_toks:ratio] // ratio
+                rb = ref_blocks[:, 0] // ratio
+                assert len(np.unique(rb)) == sel
+                diff = fb != rb
+                assert np.all(np.abs(sc64[fb[diff]] - sc64[rb[diff]]) < 5e-3)
         return fused_res
 
     # Case 1: vis == 0 (tail-only: old=0, rows=3 -> total=3 < 4).
