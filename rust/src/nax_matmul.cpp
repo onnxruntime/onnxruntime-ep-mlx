@@ -9,6 +9,7 @@
 #include "nax_support.hpp"
 
 #include <mlx/backend/metal/device.h>
+#include <mlx/backend/metal/metal.h>
 #include <mlx/c/array.h>
 #include <mlx/c/stream.h>
 #include <mlx/ops.h>
@@ -138,6 +139,32 @@ struct NaxQwen4SparsePipelines {
   MTL::ComputePipelineState* qwen4_qsa_topk_expand = nullptr;
 };
 
+struct NaxQwen4FusionPipelines {
+  // Wave 2E + 2F + 2G-1: Qwen4 hyper-connection, SwiGLU, DFlash2 DynConv, and GatedRMSNorm.
+  MTL::ComputePipelineState* qwen4_hc_norm = nullptr;
+  MTL::ComputePipelineState* qwen4_hc_down_act = nullptr;
+  MTL::ComputePipelineState* qwen4_hc_pre_mix_mean = nullptr;
+  MTL::ComputePipelineState* qwen4_hc_inject = nullptr;
+  MTL::ComputePipelineState* qwen4_hc_inject_and_norm = nullptr;
+  MTL::ComputePipelineState* qwen4_split_swiglu = nullptr;
+  MTL::ComputePipelineState* dflash2_dynconv_fp16 = nullptr;
+  MTL::ComputePipelineState* dflash2_dynconv_fp32 = nullptr;
+  MTL::ComputePipelineState* qwen4_gated_rms_norm = nullptr;
+  MTL::ComputePipelineState* qwen4_gated_add_hc_inject = nullptr;
+  MTL::ComputePipelineState* qwen4_gated_add_hc_inject_and_norm = nullptr;
+  MTL::ComputePipelineState* qwen4_sigmoid_mul = nullptr;
+
+  // Wave 2G-3c: fused NAX MHC pre-stage and fused Qwen4 MoE block.
+  MTL::ComputePipelineState* qwen4_mhc_down_act_m8 = nullptr;
+  MTL::ComputePipelineState* qwen4_mhc_down_act_m16 = nullptr;
+  MTL::ComputePipelineState* qwen4_mhc_up_premix_m8 = nullptr;
+  MTL::ComputePipelineState* qwen4_mhc_up_premix_m16 = nullptr;
+  MTL::ComputePipelineState* qwen4_moe_pre_m8 = nullptr;
+  MTL::ComputePipelineState* qwen4_moe_pre_m16 = nullptr;
+  MTL::ComputePipelineState* qwen4_qmoe_reduce8_gated_inject = nullptr;
+  MTL::ComputePipelineState* qwen4_qmoe_reduce8_gated_inject_and_norm = nullptr;
+};
+
 MTL::Library* load_nax_matmul_library(mx::metal::Device& device) {
   static const auto library = [&device] {
     auto data = dispatch_data_create(
@@ -252,6 +279,44 @@ const NaxQwen4SparsePipelines& load_nax_qwen4_sparse_pipelines(mx::metal::Device
   return pipelines;
 }
 
+// Qwen4 graph-fusion pipelines are loaded lazily on first fused kernel evaluation.
+const NaxQwen4FusionPipelines& load_nax_qwen4_fusion_pipelines(mx::metal::Device& device) {
+  static const NaxQwen4FusionPipelines pipelines = [&device] {
+    auto* lib = load_nax_matmul_library(device);
+    NaxQwen4FusionPipelines p;
+    auto req = [&](const char* name) {
+      auto* k = device.get_kernel(name, lib);
+      if (!k) {
+        throw std::runtime_error(
+            std::string("Failed to resolve NAX Qwen4 fusion kernel: ") + name);
+      }
+      return k;
+    };
+    p.qwen4_hc_norm = req("ort_qwen4_hc_norm");
+    p.qwen4_hc_down_act = req("ort_qwen4_hc_down_act");
+    p.qwen4_hc_pre_mix_mean = req("ort_qwen4_hc_pre_mix_mean");
+    p.qwen4_hc_inject = req("ort_qwen4_hc_inject");
+    p.qwen4_hc_inject_and_norm = req("ort_qwen4_hc_inject_and_norm");
+    p.qwen4_split_swiglu = req("ort_qwen4_split_swiglu");
+    p.dflash2_dynconv_fp16 = req("ort_dflash2_dynconv_fp16");
+    p.dflash2_dynconv_fp32 = req("ort_dflash2_dynconv_fp32");
+    p.qwen4_gated_rms_norm = req("ort_qwen4_gated_rms_norm");
+    p.qwen4_gated_add_hc_inject = req("ort_qwen4_gated_add_hc_inject");
+    p.qwen4_gated_add_hc_inject_and_norm = req("ort_qwen4_gated_add_hc_inject_and_norm");
+    p.qwen4_sigmoid_mul = req("ort_qwen4_sigmoid_mul");
+    p.qwen4_mhc_down_act_m8 = req("ort_qwen4_mhc_down_act_nax_m8");
+    p.qwen4_mhc_down_act_m16 = req("ort_qwen4_mhc_down_act_nax_m16");
+    p.qwen4_mhc_up_premix_m8 = req("ort_qwen4_mhc_up_premix_nax_m8");
+    p.qwen4_mhc_up_premix_m16 = req("ort_qwen4_mhc_up_premix_nax_m16");
+    p.qwen4_moe_pre_m8 = req("ort_qwen4_moe_pre_nax_m8");
+    p.qwen4_moe_pre_m16 = req("ort_qwen4_moe_pre_nax_m16");
+    p.qwen4_qmoe_reduce8_gated_inject = req("ort_qwen4_qmoe_reduce8_gated_inject");
+    p.qwen4_qmoe_reduce8_gated_inject_and_norm =
+        req("ort_qwen4_qmoe_reduce8_gated_inject_and_norm");
+    return p;
+  }();
+  return pipelines;
+}
 mx::array materialize_aligned(
     mx::metal::CommandEncoder& encoder,
     const NaxMatMulPipelines& pipelines,
@@ -781,6 +846,564 @@ class NaxQwen4QMoE : public mx::Primitive {
   }
 };
 
+struct Qwen4HcNormParams {
+  uint32_t T;
+  float eps;
+};
+
+struct Qwen4HcSimpleParams {
+  uint32_t T;
+  uint32_t H;
+};
+
+struct Dflash2DynConvParams {
+  uint32_t T;
+  uint32_t delta_pair;
+};
+
+static mx::Shape replace_last_dim(const mx::Shape& s, int last_dim) {
+  mx::Shape out = s;
+  if (out.empty()) {
+    out.push_back(last_dim);
+  } else {
+    out.back() = last_dim;
+  }
+  return out;
+}
+
+static size_t leading_rows(const mx::array& a, size_t last_dim) {
+  if (last_dim == 0 || a.size() == 0) return 0;
+  return a.size() / last_dim;
+}
+
+class Qwen4HcNormPrim final : public mx::Primitive {
+ public:
+  Qwen4HcNormPrim(mx::Stream stream, float eps) : mx::Primitive(stream), eps_(eps) {}
+  const char* name() const override { return "Qwen4HcNorm"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* o = dynamic_cast<const Qwen4HcNormPrim*>(&other);
+    return o && o->eps_ == eps_;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {mx::Shape{static_cast<int>(inputs[0].size() / 8192), 8192}};
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4HcNorm only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    const size_t t = inputs[0].size() / 8192;
+    if (t == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false, c1 = false, c2 = false;
+    auto st = materialize_aligned(encoder, pipelines, inputs[0], 8, c0);
+    auto sc = materialize_aligned(encoder, pipelines, inputs[1], 8, c1);
+    auto wt = materialize_aligned(encoder, pipelines, inputs[2], 8, c2);
+    if (c0 || c1 || c2) {
+      encoder.barrier();
+    }
+
+    Qwen4HcNormParams params{static_cast<uint32_t>(t), eps_};
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_hc_norm);
+    encoder.set_input_array(st, 0);
+    encoder.set_input_array(sc, 1);
+    encoder.set_input_array(wt, 2);
+    encoder.set_output_array(out, 3);
+    encoder.set_bytes(params, 4);
+    encoder.dispatch_threadgroups({4, t, 1}, {256, 1, 1});
+  }
+ private:
+  float eps_;
+};
+
+class Qwen4HcDownActPrim final : public mx::Primitive {
+ public:
+  explicit Qwen4HcDownActPrim(mx::Stream stream) : mx::Primitive(stream) {}
+  const char* name() const override { return "Qwen4HcDownAct"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return dynamic_cast<const Qwen4HcDownActPrim*>(&other) != nullptr;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {
+        replace_last_dim(inputs[0].shape(), 256),
+        replace_last_dim(inputs[0].shape(), 4),
+    };
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4HcDownAct only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out_down = outputs[0];
+    auto& out_inj = outputs[1];
+    out_down.set_data(mx::allocator::malloc(out_down.nbytes()));
+    out_inj.set_data(mx::allocator::malloc(out_inj.nbytes()));
+    const size_t t = leading_rows(inputs[0], 260);
+    if (t == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    Qwen4HcSimpleParams params{static_cast<uint32_t>(t), 260u};
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_hc_down_act);
+    encoder.set_input_array(inputs[0], 0);
+    encoder.set_output_array(out_down, 1);
+    encoder.set_output_array(out_inj, 2);
+    encoder.set_bytes(params, 3);
+    encoder.dispatch_threadgroups({t, 1, 1}, {288, 1, 1});
+  }
+};
+
+class Qwen4HcPreMixMeanPrim final : public mx::Primitive {
+ public:
+  explicit Qwen4HcPreMixMeanPrim(mx::Stream stream) : mx::Primitive(stream) {}
+  const char* name() const override { return "Qwen4HcPreMixMean"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return dynamic_cast<const Qwen4HcPreMixMeanPrim*>(&other) != nullptr;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {mx::Shape{static_cast<int>(inputs[0].size() / 8192), 2048}};
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4HcPreMixMean only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    const size_t t = inputs[0].size() / 8192;
+    if (t == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false, c1 = false;
+    auto hn = materialize_aligned(encoder, pipelines, inputs[0], 8, c0);
+    auto ur = materialize_aligned(encoder, pipelines, inputs[1], 8, c1);
+    if (c0 || c1) {
+      encoder.barrier();
+    }
+
+    Qwen4HcSimpleParams params{static_cast<uint32_t>(t), 2048u};
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_hc_pre_mix_mean);
+    encoder.set_input_array(hn, 0);
+    encoder.set_input_array(ur, 1);
+    encoder.set_output_array(out, 2);
+    encoder.set_bytes(params, 3);
+    encoder.dispatch_threadgroups({2, t, 1}, {256, 1, 1});
+  }
+};
+
+class Qwen4HcInjectPrim final : public mx::Primitive {
+ public:
+  explicit Qwen4HcInjectPrim(mx::Stream stream) : mx::Primitive(stream) {}
+  const char* name() const override { return "Qwen4HcInject"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return dynamic_cast<const Qwen4HcInjectPrim*>(&other) != nullptr;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4HcInject only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    const size_t t = leading_rows(inputs[0], 8192);
+    if (t == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false, c1 = false;
+    auto st = materialize_aligned(encoder, pipelines, inputs[0], 8, c0);
+    auto bo = materialize_aligned(encoder, pipelines, inputs[1], 8, c1);
+    if (c0 || c1) {
+      encoder.barrier();
+    }
+
+    Qwen4HcSimpleParams params{static_cast<uint32_t>(t), 2048u};
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_hc_inject);
+    encoder.set_input_array(st, 0);
+    encoder.set_input_array(bo, 1);
+    encoder.set_input_array(inputs[2], 2);
+    encoder.set_output_array(out, 3);
+    encoder.set_bytes(params, 4);
+    encoder.dispatch_threadgroups({4, t, 1}, {256, 1, 1});
+  }
+};
+
+class Qwen4HcInjectAndNormPrim final : public mx::Primitive {
+ public:
+  Qwen4HcInjectAndNormPrim(mx::Stream stream, float eps) : mx::Primitive(stream), eps_(eps) {}
+  const char* name() const override { return "Qwen4HcInjectAndNorm"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* o = dynamic_cast<const Qwen4HcInjectAndNormPrim*>(&other);
+    return o && o->eps_ == eps_;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {
+        inputs[0].shape(),
+        mx::Shape{static_cast<int>(leading_rows(inputs[0], 8192)), 8192},
+    };
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4HcInjectAndNorm only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out_st = outputs[0];
+    auto& out_nm = outputs[1];
+    out_st.set_data(mx::allocator::malloc(out_st.nbytes()));
+    out_nm.set_data(mx::allocator::malloc(out_nm.nbytes()));
+    const size_t t = leading_rows(inputs[0], 8192);
+    if (t == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false, c1 = false, c3 = false, c4 = false;
+    auto st = materialize_aligned(encoder, pipelines, inputs[0], 8, c0);
+    auto bo = materialize_aligned(encoder, pipelines, inputs[1], 8, c1);
+    auto sc = materialize_aligned(encoder, pipelines, inputs[3], 8, c3);
+    auto nw = materialize_aligned(encoder, pipelines, inputs[4], 8, c4);
+    if (c0 || c1 || c3 || c4) {
+      encoder.barrier();
+    }
+
+    Qwen4HcNormParams params{static_cast<uint32_t>(t), eps_};
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_hc_inject_and_norm);
+    encoder.set_input_array(st, 0);
+    encoder.set_input_array(bo, 1);
+    encoder.set_input_array(inputs[2], 2);
+    encoder.set_input_array(sc, 3);
+    encoder.set_input_array(nw, 4);
+    encoder.set_output_array(out_st, 5);
+    encoder.set_output_array(out_nm, 6);
+    encoder.set_bytes(params, 7);
+    encoder.dispatch_threadgroups({4, t, 1}, {256, 1, 1});
+  }
+ private:
+  float eps_;
+};
+
+class Qwen4SplitSwigluPrim final : public mx::Primitive {
+ public:
+  explicit Qwen4SplitSwigluPrim(mx::Stream stream) : mx::Primitive(stream) {}
+  const char* name() const override { return "Qwen4SplitSwiglu"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return dynamic_cast<const Qwen4SplitSwigluPrim*>(&other) != nullptr;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    const int half_last = inputs[0].shape(-1) / 2;
+    return {replace_last_dim(inputs[0].shape(), half_last)};
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4SplitSwiglu only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    const size_t two_h = static_cast<size_t>(inputs[0].shape(-1));
+    const size_t h = two_h / 2;
+    const size_t t = leading_rows(inputs[0], two_h);
+    if (t == 0 || h == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false;
+    auto x = materialize_aligned(encoder, pipelines, inputs[0], 8, c0);
+    if (c0) {
+      encoder.barrier();
+    }
+
+    const size_t h4 = h / 4;
+    const size_t grid_x = (h4 + 255) / 256;
+    Qwen4HcSimpleParams params{static_cast<uint32_t>(t), static_cast<uint32_t>(h)};
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_split_swiglu);
+    encoder.set_input_array(x, 0);
+    encoder.set_output_array(out, 1);
+    encoder.set_bytes(params, 2);
+    encoder.dispatch_threadgroups({grid_x, t, 1}, {256, 1, 1});
+  }
+};
+
+class Dflash2DynConvPrim final : public mx::Primitive {
+ public:
+  Dflash2DynConvPrim(mx::Stream stream, uint32_t delta_pair, bool out_fp32)
+      : mx::Primitive(stream), delta_pair_(delta_pair), out_fp32_(out_fp32) {}
+  const char* name() const override { return "Dflash2DynConv"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* o = dynamic_cast<const Dflash2DynConvPrim*>(&other);
+    return o && o->delta_pair_ == delta_pair_ && o->out_fp32_ == out_fp32_;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Dflash2DynConv only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    const size_t t = leading_rows(inputs[0], 2048);
+    if (t == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false, c2 = false, c3 = false;
+    auto x = materialize_aligned(encoder, pipelines, inputs[0], 8, c0);
+    auto b0 = materialize_aligned(encoder, pipelines, inputs[2], 8, c2);
+    auto b1 = materialize_aligned(encoder, pipelines, inputs[3], 8, c3);
+    if (c0 || c2 || c3) {
+      encoder.barrier();
+    }
+
+    Dflash2DynConvParams params{static_cast<uint32_t>(t), delta_pair_};
+    encoder.set_compute_pipeline_state(
+        out_fp32_ ? fusion_pipelines.dflash2_dynconv_fp32 : fusion_pipelines.dflash2_dynconv_fp16);
+    encoder.set_input_array(x, 0);
+    encoder.set_input_array(inputs[1], 1);
+    encoder.set_input_array(b0, 2);
+    encoder.set_input_array(b1, 3);
+    encoder.set_input_array(inputs[4], 4);
+    encoder.set_output_array(out, 5);
+    encoder.set_bytes(params, 6);
+    encoder.dispatch_threadgroups({2, t, 1}, {256, 1, 1});
+  }
+ private:
+  uint32_t delta_pair_;
+  bool out_fp32_;
+};
+
+struct Qwen4GatedRmsNormParams {
+  uint32_t rows;
+  uint32_t C;
+  float eps;
+  uint32_t use_silu;
+};
+
+class Qwen4GatedRmsNormPrim : public mx::Primitive {
+ public:
+  Qwen4GatedRmsNormPrim(mx::Stream stream, uint32_t c, float eps, bool use_silu)
+      : Primitive(stream), c_(c), eps_(eps), use_silu_(use_silu) {}
+  const char* name() const override { return "OrtMlxQwen4GatedRmsNorm"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4GatedRmsNormPrim*>(&other);
+    return rhs && c_ == rhs->c_ && eps_ == rhs->eps_ && use_silu_ == rhs->use_silu_;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4GatedRmsNorm only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    const size_t total = inputs[0].size();
+    if (total == 0 || c_ == 0) return;
+    const uint32_t rows = static_cast<uint32_t>(total / c_);
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false, c1 = false, c2 = false;
+    auto x = materialize_aligned(encoder, pipelines, inputs[0], 8, c0);
+    auto sc = materialize_aligned(encoder, pipelines, inputs[1], 8, c1);
+    auto gt = materialize_aligned(encoder, pipelines, inputs[2], 8, c2);
+    if (c0 || c1 || c2) {
+      encoder.barrier();
+    }
+
+    Qwen4GatedRmsNormParams params{rows, c_, eps_, use_silu_ ? 1u : 0u};
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_gated_rms_norm);
+    encoder.set_input_array(x, 0);
+    encoder.set_input_array(sc, 1);
+    encoder.set_input_array(gt, 2);
+    encoder.set_output_array(out, 3);
+    encoder.set_bytes(params, 4);
+    encoder.dispatch_threadgroups({(rows + 3u) / 4u, 1, 1}, {128, 1, 1});
+  }
+ private:
+  uint32_t c_;
+  float eps_;
+  bool use_silu_;
+};
+
+class Qwen4GatedAddHcInjectPrim : public mx::Primitive {
+ public:
+  explicit Qwen4GatedAddHcInjectPrim(mx::Stream stream) : Primitive(stream) {}
+  const char* name() const override { return "OrtMlxQwen4GatedAddHcInject"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return dynamic_cast<const Qwen4GatedAddHcInjectPrim*>(&other) != nullptr;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4GatedAddHcInject only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    const size_t t = leading_rows(inputs[0], 8192);
+    if (t == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false, c1 = false, c2 = false;
+    auto st = materialize_aligned(encoder, pipelines, inputs[0], 8, c0);
+    auto x = materialize_aligned(encoder, pipelines, inputs[1], 8, c1);
+    auto y = materialize_aligned(encoder, pipelines, inputs[2], 8, c2);
+    if (c0 || c1 || c2) {
+      encoder.barrier();
+    }
+
+    Qwen4HcSimpleParams params{static_cast<uint32_t>(t), 2048u};
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_gated_add_hc_inject);
+    encoder.set_input_array(st, 0);
+    encoder.set_input_array(x, 1);
+    encoder.set_input_array(y, 2);
+    encoder.set_input_array(inputs[3], 3);
+    encoder.set_input_array(inputs[4], 4);
+    encoder.set_output_array(out, 5);
+    encoder.set_bytes(params, 6);
+    encoder.dispatch_threadgroups({4, t, 1}, {256, 1, 1});
+  }
+};
+
+class Qwen4GatedAddHcInjectAndNormPrim : public mx::Primitive {
+ public:
+  Qwen4GatedAddHcInjectAndNormPrim(mx::Stream stream, float eps) : Primitive(stream), eps_(eps) {}
+  const char* name() const override { return "OrtMlxQwen4GatedAddHcInjectAndNorm"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4GatedAddHcInjectAndNormPrim*>(&other);
+    return rhs && eps_ == rhs->eps_;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {
+        inputs[0].shape(),
+        mx::Shape{static_cast<int>(leading_rows(inputs[0], 8192)), 8192},
+    };
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4GatedAddHcInjectAndNorm only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out_st = outputs[0];
+    auto& out_nm = outputs[1];
+    out_st.set_data(mx::allocator::malloc(out_st.nbytes()));
+    out_nm.set_data(mx::allocator::malloc(out_nm.nbytes()));
+    const size_t t = leading_rows(inputs[0], 8192);
+    if (t == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false, c1 = false, c2 = false, c5 = false, c6 = false;
+    auto st = materialize_aligned(encoder, pipelines, inputs[0], 8, c0);
+    auto x = materialize_aligned(encoder, pipelines, inputs[1], 8, c1);
+    auto y = materialize_aligned(encoder, pipelines, inputs[2], 8, c2);
+    auto sc = materialize_aligned(encoder, pipelines, inputs[5], 8, c5);
+    auto nw = materialize_aligned(encoder, pipelines, inputs[6], 8, c6);
+    if (c0 || c1 || c2 || c5 || c6) {
+      encoder.barrier();
+    }
+
+    Qwen4HcNormParams params{static_cast<uint32_t>(t), eps_};
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_gated_add_hc_inject_and_norm);
+    encoder.set_input_array(st, 0);
+    encoder.set_input_array(x, 1);
+    encoder.set_input_array(y, 2);
+    encoder.set_input_array(inputs[3], 3);
+    encoder.set_input_array(inputs[4], 4);
+    encoder.set_input_array(sc, 5);
+    encoder.set_input_array(nw, 6);
+    encoder.set_output_array(out_st, 7);
+    encoder.set_output_array(out_nm, 8);
+    encoder.set_bytes(params, 9);
+    encoder.dispatch_threadgroups({4, t, 1}, {256, 1, 1});
+  }
+ private:
+  float eps_;
+};
+
+class Qwen4SigmoidMulPrim : public mx::Primitive {
+ public:
+  explicit Qwen4SigmoidMulPrim(mx::Stream stream) : Primitive(stream) {}
+  const char* name() const override { return "OrtMlxQwen4SigmoidMul"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return dynamic_cast<const Qwen4SigmoidMulPrim*>(&other) != nullptr;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {inputs[0].shape()};
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4SigmoidMul only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    const uint32_t n4 = static_cast<uint32_t>(inputs[0].size() / 4);
+    if (n4 == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false, c1 = false;
+    auto x = materialize_aligned(encoder, pipelines, inputs[0], 8, c0);
+    auto g = materialize_aligned(encoder, pipelines, inputs[1], 8, c1);
+    if (c0 || c1) {
+      encoder.barrier();
+    }
+
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_sigmoid_mul);
+    encoder.set_input_array(x, 0);
+    encoder.set_input_array(g, 1);
+    encoder.set_output_array(out, 2);
+    encoder.set_bytes(n4, 3);
+    encoder.dispatch_threadgroups({(n4 + 255u) / 256u, 1, 1}, {256, 1, 1});
+  }
+};
+
 struct Qwen4SparseAttnParams {
   int32_t past;
   uint32_t nq;
@@ -1220,7 +1843,7 @@ extern "C" int onnxrt_mlx_supports_nax_matmul(mlx_stream stream) {
     if (!ort_mlx::device_supports_metal4_nax(device.mtl_device())) {
       return 0;
     }
-    (void)load_nax_matmul_pipelines(device);
+    (void)load_nax_matmul_library(device);
     return 1;
   } catch (...) {
     return 0;
@@ -1402,12 +2025,590 @@ extern "C" int onnxrt_mlx_nax_qwen4_qmoe(
 #endif
 }
 
+#ifdef ORT_MLX_HAS_METAL4_NAX
 static void store_mlx_array(mlx_array* dst, mx::array&& src) {
   if (dst->ctx) {
     *static_cast<mx::array*>(dst->ctx) = std::move(src);
   } else {
     dst->ctx = new mx::array(std::move(src));
   }
+}
+
+static void require_gpu_stream(const mx::Stream& execution, const char* op_name) {
+  if (execution.device.type != mx::Device::gpu) {
+    throw std::invalid_argument(std::string(op_name) + " requires a Metal GPU stream");
+  }
+}
+
+static size_t require_fp16_rows(
+    const mx::array& arr,
+    int expected_last_dim,
+    const char* op_name,
+    const char* tensor_name) {
+  if (arr.dtype() != mx::float16 || arr.ndim() < 1 || arr.shape(-1) != expected_last_dim) {
+    throw std::invalid_argument(
+        std::string(op_name) + ": " + tensor_name + " must be FP16 with rank >= 1 and last dim " +
+        std::to_string(expected_last_dim));
+  }
+  return leading_rows(arr, static_cast<size_t>(expected_last_dim));
+}
+
+static size_t require_fp16_total_rows(
+    const mx::array& arr,
+    size_t row_elems,
+    const char* op_name,
+    const char* tensor_name) {
+  if (arr.dtype() != mx::float16 || (arr.size() % row_elems) != 0) {
+    throw std::invalid_argument(
+        std::string(op_name) + ": " + tensor_name + " must be FP16 with size divisible by " +
+        std::to_string(row_elems));
+  }
+  const size_t t = arr.size() / row_elems;
+  if (t > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    throw std::invalid_argument(
+        std::string(op_name) + ": " + tensor_name + " row count exceeds int32 range");
+  }
+  return t;
+}
+
+static void require_fp16_1d(
+    const mx::array& arr,
+    int expected_len,
+    const char* op_name,
+    const char* tensor_name) {
+  if (arr.dtype() != mx::float16 || arr.ndim() != 1 || arr.shape(0) != expected_len) {
+    throw std::invalid_argument(
+        std::string(op_name) + ": " + tensor_name + " must be FP16 1-D with length " +
+        std::to_string(expected_len));
+  }
+}
+
+static void require_2d(
+    const mx::array& arr,
+    mx::Dtype dtype,
+    int d0,
+    int d1,
+    const char* op_name,
+    const char* tensor_name) {
+  if (arr.dtype() != dtype || arr.ndim() != 2 || arr.shape(0) != d0 || arr.shape(1) != d1) {
+    throw std::invalid_argument(
+        std::string(op_name) + ": " + tensor_name + " shape/dtype mismatch");
+  }
+}
+
+static void require_3d(
+    const mx::array& arr,
+    mx::Dtype dtype,
+    int d0,
+    int d1,
+    int d2,
+    const char* op_name,
+    const char* tensor_name) {
+  if (arr.dtype() != dtype || arr.ndim() != 3 || arr.shape(0) != d0 || arr.shape(1) != d1 ||
+      arr.shape(2) != d2) {
+    throw std::invalid_argument(
+        std::string(op_name) + ": " + tensor_name + " shape/dtype mismatch");
+  }
+}
+#endif
+
+extern "C" int onnxrt_mlx_has_qwen4_fused_kernels() {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  static const int supported = []() -> int {
+    try {
+      if (!mx::metal::is_available()) {
+        return 0;
+      }
+      auto& device = mx::metal::device(mx::Device::gpu);
+      if (!ort_mlx::device_supports_metal4_nax(device.mtl_device())) {
+        return 0;
+      }
+      (void)load_nax_matmul_library(device);
+      return 1;
+    } catch (...) {
+      return 0;
+    }
+  }();
+  return supported;
+#else
+  return 0;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_hc_norm(
+    mlx_array* result,
+    mlx_array streams_in,
+    mlx_array scale_in,
+    mlx_array weight_in,
+    float eps,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4HcNorm");
+    auto st = mx::contiguous(*static_cast<const mx::array*>(streams_in.ctx), false, execution);
+    auto sc = mx::contiguous(*static_cast<const mx::array*>(scale_in.ctx), false, execution);
+    auto wt = mx::contiguous(*static_cast<const mx::array*>(weight_in.ctx), false, execution);
+    const size_t t = require_fp16_total_rows(st, 8192, "Qwen4HcNorm", "streams");
+    require_fp16_1d(sc, 2048, "Qwen4HcNorm", "scale");
+    require_fp16_1d(wt, 8192, "Qwen4HcNorm", "weight");
+    const mx::Shape out_shape{static_cast<int>(t), 8192};
+    mx::array out(
+        out_shape,
+        mx::float16,
+        std::make_shared<Qwen4HcNormPrim>(execution, eps),
+        {std::move(st), std::move(sc), std::move(wt)});
+    store_mlx_array(result, std::move(out));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result; (void)streams_in; (void)scale_in; (void)weight_in; (void)eps; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_hc_down_act(
+    mlx_array* out_down,
+    mlx_array* out_inj,
+    mlx_array raw260_in,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4HcDownAct");
+    auto raw = mx::contiguous(*static_cast<const mx::array*>(raw260_in.ctx), false, execution);
+    (void)require_fp16_rows(raw, 260, "Qwen4HcDownAct", "raw260");
+    auto s0 = replace_last_dim(raw.shape(), 256);
+    auto s1 = replace_last_dim(raw.shape(), 4);
+    auto outs = mx::array::make_arrays(
+        {std::move(s0), std::move(s1)},
+        {mx::float16, mx::float16},
+        std::make_shared<Qwen4HcDownActPrim>(execution),
+        {std::move(raw)});
+    store_mlx_array(out_down, std::move(outs[0]));
+    store_mlx_array(out_inj, std::move(outs[1]));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)out_down; (void)out_inj; (void)raw260_in; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_hc_pre_mix_mean(
+    mlx_array* result,
+    mlx_array hc_norm_in,
+    mlx_array up_raw_in,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4HcPreMixMean");
+    auto hn = mx::contiguous(*static_cast<const mx::array*>(hc_norm_in.ctx), false, execution);
+    auto ur = mx::contiguous(*static_cast<const mx::array*>(up_raw_in.ctx), false, execution);
+    const size_t t_hn = require_fp16_total_rows(hn, 8192, "Qwen4HcPreMixMean", "hc_norm");
+    const size_t t_ur = require_fp16_total_rows(ur, 8192, "Qwen4HcPreMixMean", "up_raw");
+    if (t_hn != t_ur) {
+      throw std::invalid_argument("Qwen4HcPreMixMean: leading token count mismatch");
+    }
+    const mx::Shape out_shape{static_cast<int>(t_hn), 2048};
+    mx::array out(
+        out_shape,
+        mx::float16,
+        std::make_shared<Qwen4HcPreMixMeanPrim>(execution),
+        {std::move(hn), std::move(ur)});
+    store_mlx_array(result, std::move(out));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result; (void)hc_norm_in; (void)up_raw_in; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_hc_inject(
+    mlx_array* result,
+    mlx_array streams_in,
+    mlx_array block_out_in,
+    mlx_array inject_w_in,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4HcInject");
+    auto st = mx::contiguous(*static_cast<const mx::array*>(streams_in.ctx), false, execution);
+    auto bo = mx::contiguous(*static_cast<const mx::array*>(block_out_in.ctx), false, execution);
+    auto iw = mx::contiguous(*static_cast<const mx::array*>(inject_w_in.ctx), false, execution);
+    const size_t t = require_fp16_rows(st, 8192, "Qwen4HcInject", "streams");
+    if (require_fp16_rows(bo, 2048, "Qwen4HcInject", "block_out") != t ||
+        require_fp16_rows(iw, 4, "Qwen4HcInject", "inject_w") != t) {
+      throw std::invalid_argument("Qwen4HcInject: leading token count mismatch");
+    }
+    const auto out_shape = st.shape();
+    mx::array out(
+        out_shape,
+        mx::float16,
+        std::make_shared<Qwen4HcInjectPrim>(execution),
+        {std::move(st), std::move(bo), std::move(iw)});
+    store_mlx_array(result, std::move(out));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result; (void)streams_in; (void)block_out_in; (void)inject_w_in; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_hc_inject_and_norm(
+    mlx_array* out_streams,
+    mlx_array* out_norm,
+    mlx_array streams_in,
+    mlx_array block_out_in,
+    mlx_array inject_w_in,
+    mlx_array next_scale_in,
+    mlx_array next_weight_in,
+    float eps,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4HcInjectAndNorm");
+    auto st = mx::contiguous(*static_cast<const mx::array*>(streams_in.ctx), false, execution);
+    auto bo = mx::contiguous(*static_cast<const mx::array*>(block_out_in.ctx), false, execution);
+    auto iw = mx::contiguous(*static_cast<const mx::array*>(inject_w_in.ctx), false, execution);
+    auto sc = mx::contiguous(*static_cast<const mx::array*>(next_scale_in.ctx), false, execution);
+    auto nw = mx::contiguous(*static_cast<const mx::array*>(next_weight_in.ctx), false, execution);
+    const size_t t = require_fp16_rows(st, 8192, "Qwen4HcInjectAndNorm", "streams");
+    if (require_fp16_rows(bo, 2048, "Qwen4HcInjectAndNorm", "block_out") != t ||
+        require_fp16_rows(iw, 4, "Qwen4HcInjectAndNorm", "inject_w") != t) {
+      throw std::invalid_argument("Qwen4HcInjectAndNorm: leading token count mismatch");
+    }
+    require_fp16_1d(sc, 2048, "Qwen4HcInjectAndNorm", "next_scale");
+    require_fp16_1d(nw, 8192, "Qwen4HcInjectAndNorm", "next_weight");
+    const auto out_shape = st.shape();
+    const mx::Shape norm_shape{static_cast<int>(t), 8192};
+    auto outs = mx::array::make_arrays(
+        {out_shape, norm_shape},
+        {mx::float16, mx::float16},
+        std::make_shared<Qwen4HcInjectAndNormPrim>(execution, eps),
+        {std::move(st), std::move(bo), std::move(iw), std::move(sc), std::move(nw)});
+    store_mlx_array(out_streams, std::move(outs[0]));
+    store_mlx_array(out_norm, std::move(outs[1]));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)out_streams; (void)out_norm; (void)streams_in; (void)block_out_in;
+  (void)inject_w_in; (void)next_scale_in; (void)next_weight_in; (void)eps; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_split_swiglu(
+    mlx_array* result,
+    mlx_array x_in,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4SplitSwiglu");
+    auto x = mx::contiguous(*static_cast<const mx::array*>(x_in.ctx), false, execution);
+    if (x.dtype() != mx::float16 || x.ndim() < 1 || x.shape(-1) < 8 || (x.shape(-1) % 8) != 0) {
+      throw std::invalid_argument(
+          "Qwen4SplitSwiglu: input must be FP16 with rank >= 1 and last dim >= 8 divisible by 8");
+    }
+    const int half_last = x.shape(-1) / 2;
+    auto out_shape = replace_last_dim(x.shape(), half_last);
+    mx::array out(
+        out_shape,
+        mx::float16,
+        std::make_shared<Qwen4SplitSwigluPrim>(execution),
+        {std::move(x)});
+    store_mlx_array(result, std::move(out));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result; (void)x_in; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_dflash2_dynconv(
+    mlx_array* result,
+    mlx_array x_in,
+    mlx_array kp_in,
+    mlx_array base0_in,
+    mlx_array base1_in,
+    mlx_array mask_in,
+    int delta_pair,
+    int out_fp32,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Dflash2DynConv");
+    if (delta_pair != 0 && delta_pair != 1) {
+      throw std::invalid_argument("Dflash2DynConv: delta_pair must be 0 or 1");
+    }
+    auto x = mx::contiguous(*static_cast<const mx::array*>(x_in.ctx), false, execution);
+    auto kp = mx::contiguous(*static_cast<const mx::array*>(kp_in.ctx), false, execution);
+    auto b0 = mx::contiguous(*static_cast<const mx::array*>(base0_in.ctx), false, execution);
+    auto b1 = mx::contiguous(*static_cast<const mx::array*>(base1_in.ctx), false, execution);
+    auto mk = mx::contiguous(*static_cast<const mx::array*>(mask_in.ctx), false, execution);
+    if (x.dtype() != mx::float16 || x.ndim() != 2 || x.shape(1) != 2048) {
+      throw std::invalid_argument("Dflash2DynConv: x must be 2D FP16 [T, 2048]");
+    }
+    const size_t t = static_cast<size_t>(x.shape(0));
+    if (require_fp16_total_rows(kp, 512, "Dflash2DynConv", "kp") != t) {
+      throw std::invalid_argument("Dflash2DynConv: kp leading token count mismatch");
+    }
+    if (b0.dtype() != mx::float16 || b0.size() != 2048 || b1.dtype() != mx::float16 ||
+        b1.size() != 2048 || mk.dtype() != mx::float16 || mk.size() != t) {
+      throw std::invalid_argument("Dflash2DynConv: base/mask dtype or size mismatch");
+    }
+    const auto out_shape = x.shape();
+    mx::array out(
+        out_shape,
+        out_fp32 ? mx::float32 : mx::float16,
+        std::make_shared<Dflash2DynConvPrim>(
+            execution, static_cast<uint32_t>(delta_pair), out_fp32 != 0),
+        {std::move(x), std::move(kp), std::move(b0), std::move(b1), std::move(mk)});
+    store_mlx_array(result, std::move(out));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result; (void)x_in; (void)kp_in; (void)base0_in; (void)base1_in;
+  (void)mask_in; (void)delta_pair; (void)out_fp32; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_gated_rms_norm(
+    mlx_array* result,
+    mlx_array x_in,
+    mlx_array scale_in,
+    mlx_array gate_in,
+    int c,
+    float eps,
+    int use_silu,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4GatedRmsNorm");
+    if (c <= 0 || (c % 4) != 0) {
+      throw std::invalid_argument("Qwen4GatedRmsNorm: c must be positive and divisible by 4");
+    }
+    auto x = mx::contiguous(*static_cast<const mx::array*>(x_in.ctx), false, execution);
+    auto sc = mx::contiguous(*static_cast<const mx::array*>(scale_in.ctx), false, execution);
+    auto gt = mx::contiguous(*static_cast<const mx::array*>(gate_in.ctx), false, execution);
+    if (x.dtype() != mx::float16 || x.ndim() < 1 || (x.shape(-1) % c) != 0 ||
+        gt.dtype() != mx::float16 || gt.shape() != x.shape()) {
+      throw std::invalid_argument("Qwen4GatedRmsNorm: x/gate shape or dtype mismatch");
+    }
+    require_fp16_1d(sc, c, "Qwen4GatedRmsNorm", "scale");
+    const auto out_shape = x.shape();
+    mx::array out(
+        out_shape,
+        mx::float16,
+        std::make_shared<Qwen4GatedRmsNormPrim>(
+            execution, static_cast<uint32_t>(c), eps, use_silu != 0),
+        {std::move(x), std::move(sc), std::move(gt)});
+    store_mlx_array(result, std::move(out));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result; (void)x_in; (void)scale_in; (void)gate_in; (void)c; (void)eps; (void)use_silu;
+  (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_gated_add_hc_inject(
+    mlx_array* result,
+    mlx_array streams_in,
+    mlx_array x_in,
+    mlx_array y_in,
+    mlx_array gate_raw_in,
+    mlx_array inject_w_in,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4GatedAddHcInject");
+    auto st = mx::contiguous(*static_cast<const mx::array*>(streams_in.ctx), false, execution);
+    auto x = mx::contiguous(*static_cast<const mx::array*>(x_in.ctx), false, execution);
+    auto y = mx::contiguous(*static_cast<const mx::array*>(y_in.ctx), false, execution);
+    auto gr = mx::contiguous(*static_cast<const mx::array*>(gate_raw_in.ctx), false, execution);
+    auto iw = mx::contiguous(*static_cast<const mx::array*>(inject_w_in.ctx), false, execution);
+    const size_t t = require_fp16_rows(st, 8192, "Qwen4GatedAddHcInject", "streams");
+    if (require_fp16_rows(x, 2048, "Qwen4GatedAddHcInject", "x") != t ||
+        require_fp16_rows(y, 2048, "Qwen4GatedAddHcInject", "y") != t ||
+        require_fp16_rows(iw, 4, "Qwen4GatedAddHcInject", "inject_w") != t ||
+        gr.dtype() != mx::float16 || gr.size() != t) {
+      throw std::invalid_argument("Qwen4GatedAddHcInject: input shape or dtype mismatch");
+    }
+    const auto out_shape = st.shape();
+    mx::array out(
+        out_shape,
+        mx::float16,
+        std::make_shared<Qwen4GatedAddHcInjectPrim>(execution),
+        {std::move(st), std::move(x), std::move(y), std::move(gr), std::move(iw)});
+    store_mlx_array(result, std::move(out));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result; (void)streams_in; (void)x_in; (void)y_in; (void)gate_raw_in; (void)inject_w_in;
+  (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_gated_add_hc_inject_and_norm(
+    mlx_array* out_streams,
+    mlx_array* out_norm,
+    mlx_array streams_in,
+    mlx_array x_in,
+    mlx_array y_in,
+    mlx_array gate_raw_in,
+    mlx_array inject_w_in,
+    mlx_array next_scale_in,
+    mlx_array next_weight_in,
+    float eps,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4GatedAddHcInjectAndNorm");
+    auto st = mx::contiguous(*static_cast<const mx::array*>(streams_in.ctx), false, execution);
+    auto x = mx::contiguous(*static_cast<const mx::array*>(x_in.ctx), false, execution);
+    auto y = mx::contiguous(*static_cast<const mx::array*>(y_in.ctx), false, execution);
+    auto gr = mx::contiguous(*static_cast<const mx::array*>(gate_raw_in.ctx), false, execution);
+    auto iw = mx::contiguous(*static_cast<const mx::array*>(inject_w_in.ctx), false, execution);
+    auto sc = mx::contiguous(*static_cast<const mx::array*>(next_scale_in.ctx), false, execution);
+    auto nw = mx::contiguous(*static_cast<const mx::array*>(next_weight_in.ctx), false, execution);
+    const size_t t = require_fp16_rows(st, 8192, "Qwen4GatedAddHcInjectAndNorm", "streams");
+    if (require_fp16_rows(x, 2048, "Qwen4GatedAddHcInjectAndNorm", "x") != t ||
+        require_fp16_rows(y, 2048, "Qwen4GatedAddHcInjectAndNorm", "y") != t ||
+        require_fp16_rows(iw, 4, "Qwen4GatedAddHcInjectAndNorm", "inject_w") != t ||
+        gr.dtype() != mx::float16 || gr.size() != t) {
+      throw std::invalid_argument("Qwen4GatedAddHcInjectAndNorm: input shape or dtype mismatch");
+    }
+    require_fp16_1d(sc, 2048, "Qwen4GatedAddHcInjectAndNorm", "next_scale");
+    require_fp16_1d(nw, 8192, "Qwen4GatedAddHcInjectAndNorm", "next_weight");
+    const auto out_shape = st.shape();
+    const mx::Shape norm_shape{static_cast<int>(t), 8192};
+    auto outs = mx::array::make_arrays(
+        {out_shape, norm_shape},
+        {mx::float16, mx::float16},
+        std::make_shared<Qwen4GatedAddHcInjectAndNormPrim>(execution, eps),
+        {std::move(st), std::move(x), std::move(y), std::move(gr), std::move(iw),
+         std::move(sc), std::move(nw)});
+    store_mlx_array(out_streams, std::move(outs[0]));
+    store_mlx_array(out_norm, std::move(outs[1]));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)out_streams; (void)out_norm; (void)streams_in; (void)x_in; (void)y_in; (void)gate_raw_in;
+  (void)inject_w_in; (void)next_scale_in; (void)next_weight_in; (void)eps; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_sigmoid_mul(
+    mlx_array* result,
+    mlx_array x_in,
+    mlx_array g_in,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4SigmoidMul");
+    auto x = mx::contiguous(*static_cast<const mx::array*>(x_in.ctx), false, execution);
+    auto g = mx::contiguous(*static_cast<const mx::array*>(g_in.ctx), false, execution);
+    if (x.dtype() != mx::float16 || g.dtype() != mx::float16 || g.shape() != x.shape() ||
+        (x.size() % 4) != 0) {
+      throw std::invalid_argument(
+          "Qwen4SigmoidMul: x and g must be matching-shape FP16 with size divisible by 4");
+    }
+    const auto out_shape = x.shape();
+    mx::array out(
+        out_shape,
+        mx::float16,
+        std::make_shared<Qwen4SigmoidMulPrim>(execution),
+        {std::move(x), std::move(g)});
+    store_mlx_array(result, std::move(out));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result; (void)x_in; (void)g_in; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
 }
 
 extern "C" int onnxrt_mlx_qwen4_sparse_attn_gqa8(
@@ -1620,3 +2821,668 @@ extern "C" int onnxrt_mlx_qwen4_qsa_indexer(
   return 1;
 #endif
 }
+
+#ifdef ORT_MLX_HAS_METAL4_NAX
+class Qwen4MhcPrePrim final : public mx::Primitive {
+ public:
+  explicit Qwen4MhcPrePrim(mx::Stream stream) : mx::Primitive(stream) {}
+  const char* name() const override { return "Qwen4MhcPre"; }
+  bool is_equivalent(const mx::Primitive& other) const override {
+    return dynamic_cast<const Qwen4MhcPrePrim*>(&other) != nullptr;
+  }
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {
+        mx::Shape{static_cast<int>(leading_rows(inputs[0], 8192)), 2048},
+        replace_last_dim(inputs[0].shape(), 4),
+    };
+  }
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4MhcPre only supports Metal GPU");
+  }
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out_mixed = outputs[0];
+    auto& out_inj = outputs[1];
+    out_mixed.set_data(mx::allocator::malloc(out_mixed.nbytes()));
+    out_inj.set_data(mx::allocator::malloc(out_inj.nbytes()));
+    const size_t t = leading_rows(inputs[0], 8192);
+    if (t == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c_hn = false, c_wd = false, c_wu = false;
+    auto hn = materialize_aligned(encoder, pipelines, inputs[0], 8, c_hn);
+    auto w_down = materialize_aligned(encoder, pipelines, inputs[1], 16, c_wd);
+    auto w_up = materialize_aligned(encoder, pipelines, inputs[3], 16, c_wu);
+    if (c_hn || c_wd || c_wu) {
+      encoder.barrier();
+    }
+
+    const bool m_gt_8 = t > 8u;
+    const size_t m_tiles = m_gt_8 ? ((t + 15u) / 16u) : 1u;
+    const size_t split_k = m_gt_8 ? 4u : 8u;
+    const size_t down_threads = m_gt_8 ? 256u : 128u;
+
+    // Small [split_k, T, 260] FP32 split-K partial scratch (~66 KB at T=8, stays in L2 cache).
+    mx::array part_buf({static_cast<int>(split_k), static_cast<int>(t), 260}, mx::float32, nullptr, {});
+    part_buf.set_data(mx::allocator::malloc(part_buf.nbytes()));
+    encoder.add_temporary(part_buf);
+
+    NaxMatMulParams p_down{static_cast<uint32_t>(t), 8192u, 260u, 256u};
+    encoder.set_compute_pipeline_state(
+        m_gt_8 ? fusion_pipelines.qwen4_mhc_down_act_m16 : fusion_pipelines.qwen4_mhc_down_act_m8);
+    encoder.set_input_array(hn, 0);
+    encoder.set_input_array(w_down, 1);
+    encoder.set_input_array(inputs[2], 2);
+    encoder.set_output_array(part_buf, 3);
+    encoder.set_bytes(p_down, 4);
+    encoder.dispatch_threadgroups({9u, split_k, m_tiles}, {down_threads, 1u, 1u});
+    encoder.barrier();
+
+    NaxMatMulParams p_up{static_cast<uint32_t>(t), 256u, 8192u, 8u};
+    encoder.set_compute_pipeline_state(
+        m_gt_8 ? fusion_pipelines.qwen4_mhc_up_premix_m16 : fusion_pipelines.qwen4_mhc_up_premix_m8);
+    encoder.set_input_array(hn, 0);
+    encoder.set_input_array(part_buf, 1);
+    encoder.set_input_array(w_up, 2);
+    encoder.set_input_array(inputs[4], 3);
+    encoder.set_output_array(out_mixed, 4);
+    encoder.set_output_array(out_inj, 5);
+    encoder.set_bytes(p_up, 6);
+    encoder.dispatch_threadgroups({64u, m_tiles, 1u}, {256u, 1u, 1u});
+  }
+};
+#endif
+
+extern "C" int onnxrt_mlx_qwen4_mhc_pre(
+    mlx_array* out_mixed,
+    mlx_array* out_inj,
+    mlx_array hc_norm_in,
+    mlx_array w_down_in,
+    mlx_array s_down_in,
+    mlx_array w_up_in,
+    mlx_array s_up_in,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4MhcPre");
+    auto hn = mx::contiguous(*static_cast<const mx::array*>(hc_norm_in.ctx), false, execution);
+    auto wd = mx::contiguous(*static_cast<const mx::array*>(w_down_in.ctx), false, execution);
+    auto sd = mx::contiguous(*static_cast<const mx::array*>(s_down_in.ctx), false, execution);
+    auto wu = mx::contiguous(*static_cast<const mx::array*>(w_up_in.ctx), false, execution);
+    auto su = mx::contiguous(*static_cast<const mx::array*>(s_up_in.ctx), false, execution);
+    const size_t t = require_fp16_rows(hn, 8192, "Qwen4MhcPre", "hc_norm");
+    require_2d(wd, mx::uint32, 260, 1024, "Qwen4MhcPre", "w_down");
+    require_2d(sd, mx::float16, 260, 256, "Qwen4MhcPre", "s_down");
+    require_2d(wu, mx::uint32, 8192, 32, "Qwen4MhcPre", "w_up");
+    require_2d(su, mx::float16, 8192, 8, "Qwen4MhcPre", "s_up");
+    mx::Shape s0{static_cast<int>(t), 2048};
+    auto s1 = replace_last_dim(hn.shape(), 4);
+    auto outs = mx::array::make_arrays(
+        {std::move(s0), std::move(s1)},
+        {mx::float16, mx::float16},
+        std::make_shared<Qwen4MhcPrePrim>(execution),
+        {std::move(hn), std::move(wd), std::move(sd), std::move(wu), std::move(su)});
+    store_mlx_array(out_mixed, std::move(outs[0]));
+    store_mlx_array(out_inj, std::move(outs[1]));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)out_mixed; (void)out_inj; (void)hc_norm_in; (void)w_down_in; (void)s_down_in;
+  (void)w_up_in; (void)s_up_in; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+#ifdef ORT_MLX_HAS_METAL4_NAX
+namespace {
+
+// Wave 2G-3c Step 2: Single-primitive Qwen4 MoE Block (40x/forward).
+// Fuses 8 ops into 1 MLX primitive & 5 Metal stages (with stage 2a/2b concurrent):
+//   Stage 1 : ort_qwen4_moe_pre_nax (sh_gu + SplitSwiGLU, router, sh_gate)
+//   Stage 2a: qmoe_route_and_build_tiles (T<=8) / qmoe_route (T>8)
+//   Stage 2b: std_int4_ks8p (sh_dn: [T,512] -> [T,2048]) -- CONCURRENT with 2a!
+//   Stage 3 : qmoe_fc1_bm8|16|32 (or smallm_fc1 if ORT_MLX_QMOE_SMALLM=1)
+//   Stage 4 : qmoe_fc2_bm8|16|32 (or smallm_fc2 if ORT_MLX_QMOE_SMALLM=1)
+//   Stage 5 : ort_qwen4_qmoe_reduce8_gated_inject[_and_norm]
+class Qwen4MoeBlockPrim : public mx::Primitive {
+ public:
+  Qwen4MoeBlockPrim(mx::Stream stream, bool and_norm, float eps)
+      : Primitive(stream), and_norm_(and_norm), eps_(eps) {}
+
+  const char* name() const override {
+    return and_norm_ ? "OrtQwen4MoeBlockAndNorm" : "OrtQwen4MoeBlock";
+  }
+
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const Qwen4MoeBlockPrim*>(&other);
+    return rhs && and_norm_ == rhs->and_norm_ && eps_ == rhs->eps_;
+  }
+
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    if (and_norm_) {
+      return {
+          inputs[1].shape(),
+          mx::Shape{static_cast<int>(leading_rows(inputs[1], 8192)), 8192},
+      };
+    }
+    return {inputs[1].shape()};
+  }
+
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4MoeBlockPrim is GPU-only");
+  }
+
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override {
+    // Inputs:
+    //  [0]  x          [.., 2048]  f16
+    //  [1]  streams    [.., 8192]  f16
+    //  [2]  inject_w   [.., 4]     f16
+    //  [3]  sh_gu_w    [1024, 256] u32
+    //  [4]  sh_gu_s    [1024, 64]  f16
+    //  [5]  sh_dn_w    [2048, 64]  u32
+    //  [6]  sh_dn_s    [2048, 16]  f16
+    //  [7]  sh_gate_w  [1, 256]    u32
+    //  [8]  sh_gate_s  [1, 64]     f16
+    //  [9]  router_w   [256, 256]  u32
+    //  [10] router_s   [256, 64]   f16
+    //  [11] fc1_w      [256,1024,256] u32
+    //  [12] fc1_s      [256,1024,64]  f16
+    //  [13] fc2_w      [256,2048,64]  u32
+    //  [14] fc2_s      [256,2048,16]  f16
+    //  if and_norm_:
+    //  [15] next_scale  [2048]     f16
+    //  [16] next_weight [8192]     f16
+    const auto& x = inputs[0];
+    const auto& streams = inputs[1];
+    const auto& inject_w = inputs[2];
+    const auto& sh_gu_w = inputs[3];
+    const auto& sh_gu_s = inputs[4];
+    const auto& sh_dn_w = inputs[5];
+    const auto& sh_dn_s = inputs[6];
+    const auto& sh_gate_w = inputs[7];
+    const auto& sh_gate_s = inputs[8];
+    const auto& router_w = inputs[9];
+    const auto& router_s = inputs[10];
+    const auto& fc1_w = inputs[11];
+    const auto& fc1_s = inputs[12];
+    const auto& fc2_w = inputs[13];
+    const auto& fc2_s = inputs[14];
+
+    auto& out_streams = outputs[0];
+    out_streams.set_data(mx::allocator::malloc(out_streams.nbytes()));
+    if (and_norm_) {
+      outputs[1].set_data(mx::allocator::malloc(outputs[1].nbytes()));
+    }
+
+    const int64_t t = static_cast<int64_t>(x.size()) / 2048;
+    if (t == 0) {
+      return;
+    }
+
+    const uint32_t tu = static_cast<uint32_t>(t);
+    const uint32_t routes = tu * 8u;
+    const uint32_t bm = (tu <= 8u) ? 8u : ((tu <= 16u) ? 16u : 32u);
+    const uint32_t max_tiles =
+        (tu <= bm) ? routes : (std::min<uint32_t>(256u, routes) + routes / bm);
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& qmoe_pipelines = load_nax_qmoe_pipelines(device);
+    const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool copied = false;
+    mx::array x_al = materialize_aligned(encoder, pipelines, x, 16, copied);
+    mx::array streams_al = materialize_aligned(encoder, pipelines, streams, 8, copied);
+    mx::array sh_gu_w_al = materialize_aligned(encoder, pipelines, sh_gu_w, 16, copied);
+    mx::array sh_dn_w_al = materialize_aligned(encoder, pipelines, sh_dn_w, 16, copied);
+    mx::array router_w_al = materialize_aligned(encoder, pipelines, router_w, 16, copied);
+    mx::array fc1_w_al = materialize_aligned(encoder, pipelines, fc1_w, 16, copied);
+    mx::array fc2_w_al = materialize_aligned(encoder, pipelines, fc2_w, 16, copied);
+    mx::array next_scale_al = and_norm_
+        ? materialize_aligned(encoder, pipelines, inputs[15], 8, copied)
+        : x_al;
+    mx::array next_weight_al = and_norm_
+        ? materialize_aligned(encoder, pipelines, inputs[16], 8, copied)
+        : x_al;
+    if (copied) {
+      encoder.barrier();
+    }
+
+    const NaxQwen4QMoEParams qparams{tu, max_tiles, bm, 0u};
+    const NaxMatMulParams dn_params{tu, 512u, 2048u, 16u};
+
+    const char* smallm_env = std::getenv("ORT_MLX_QMOE_SMALLM");
+    const bool use_smallm = (smallm_env && smallm_env[0] == '1' && smallm_env[1] == '\0');
+
+    if (tu <= 8u) {
+      // Single packed 256-byte-aligned scratch buffer for all intermediates:
+      // sh_act [T,512], router_out [T,256], gate_raw [T], sh_out [T,2048],
+      // route_exp [routes], tile_cnt [1], tile_meta [max_tiles,4],
+      // sorted_tok/slot/gate [routes], a2 [routes,512], c2 [routes,2048].
+      auto align256 = [](int64_t n) -> int64_t { return (n + 255) & ~int64_t(255); };
+      int64_t off = 0;
+      const int64_t off_sh_act = off;
+      off = align256(off + t * 512 * 2);
+      const int64_t off_router_out = off;
+      off = align256(off + t * 256 * 2);
+      const int64_t off_gate_raw = off;
+      off = align256(off + t * 2);
+      const int64_t off_sh_out = off;
+      off = align256(off + t * 2048 * 2);
+      const int64_t off_route_exp = off;
+      off = align256(off + int64_t(routes) * 4);
+      const int64_t off_tile_cnt = off;
+      off = align256(off + 4);
+      const int64_t off_tile_meta = off;
+      off = align256(off + int64_t(max_tiles) * 16);
+      const int64_t off_sorted_tok = off;
+      off = align256(off + int64_t(routes) * 4);
+      const int64_t off_sorted_slot = off;
+      off = align256(off + int64_t(routes) * 4);
+      const int64_t off_sorted_gate = off;
+      off = align256(off + int64_t(routes) * 2);
+      const int64_t off_a2 = off;
+      off = align256(off + int64_t(routes) * 512 * 2);
+      const int64_t off_c2 = off;
+      off = align256(off + int64_t(routes) * 2048 * 2);
+
+      mx::array scratch({static_cast<int>(off)}, mx::uint8, nullptr, {});
+      scratch.set_data(mx::allocator::malloc(scratch.nbytes()));
+      encoder.add_temporary(scratch);
+
+      // Stage 1: sh_gu+SwiGLU + router + sh_gate (1 dispatch, 25 TGs)
+      encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_moe_pre_m8);
+      encoder.set_input_array(x_al, 0);
+      encoder.set_input_array(sh_gu_w_al, 1);
+      encoder.set_input_array(sh_gu_s, 2);
+      encoder.set_input_array(router_w_al, 3);
+      encoder.set_input_array(router_s, 4);
+      encoder.set_input_array(sh_gate_w, 5);
+      encoder.set_input_array(sh_gate_s, 6);
+      encoder.set_output_array(scratch, 7, off_sh_act);
+      encoder.set_output_array(scratch, 8, off_router_out);
+      encoder.set_output_array(scratch, 9, off_gate_raw);
+      encoder.set_bytes(tu, 10);
+      encoder.dispatch_threadgroups({25, 1, 1}, {256, 1, 1});
+      encoder.barrier();
+
+      // Stage 2a: Fused top-8 routing + tile builder (1 TG)
+      encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route_and_build_tiles);
+      encoder.set_input_array(scratch, 0, off_router_out);
+      encoder.set_output_array(scratch, 1, off_route_exp);
+      encoder.set_output_array(scratch, 2, off_tile_cnt);
+      encoder.set_output_array(scratch, 3, off_tile_meta);
+      encoder.set_output_array(scratch, 4, off_sorted_tok);
+      encoder.set_output_array(scratch, 5, off_sorted_slot);
+      encoder.set_output_array(scratch, 6, off_sorted_gate);
+      encoder.set_bytes(qparams, 7);
+      encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1});
+      encoder.barrier();
+
+      // Stage 2b & Stage 3 CONCURRENT (sh_dn writes sh_out, fc1 writes a2 — disjoint subranges
+      // of `scratch`). Use `start_concurrent()` so MLX's buffer-level hazard tracker does not
+      // serialize them on the shared `scratch` MTLBuffer; the explicit barrier afterward covers
+      // both outputs before Stage 4/5.
+      {
+        auto concurrent = encoder.start_concurrent();
+
+        // 2b: Shared expert down projection [T, 512] @ [2048, 512]^T -> sh_out [T, 2048] (64 TGs)
+        encoder.set_compute_pipeline_state(pipelines.std_int4_ks8p_m8);
+        encoder.set_input_array(scratch, 0, off_sh_act);
+        encoder.set_input_array(sh_dn_w_al, 1);
+        encoder.set_input_array(sh_dn_s, 2);
+        encoder.set_output_array(scratch, 3, off_sh_out);
+        encoder.set_bytes(dn_params, 4);
+        encoder.dispatch_threadgroups({64, 1, 1}, {256, 1, 1});
+
+        // Stage 3: QMoE FC1 + SwiGLU
+        if (use_smallm) {
+          encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_smallm_fc1);
+          encoder.set_input_array(x_al, 0);
+          encoder.set_input_array(fc1_w_al, 1);
+          encoder.set_input_array(fc1_s, 2);
+          encoder.set_input_array(scratch, 3, off_tile_cnt);
+          encoder.set_input_array(scratch, 4, off_tile_meta);
+          encoder.set_input_array(scratch, 5, off_sorted_tok);
+          encoder.set_output_array(scratch, 6, off_a2);
+          encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {128, 1, 1});
+        } else {
+          encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_fc1_bm8);
+          encoder.set_input_array(x_al, 0);
+          encoder.set_input_array(fc1_w_al, 1);
+          encoder.set_input_array(fc1_s, 2);
+          encoder.set_input_array(scratch, 3, off_tile_cnt);
+          encoder.set_input_array(scratch, 4, off_tile_meta);
+          encoder.set_input_array(scratch, 5, off_sorted_tok);
+          encoder.set_output_array(scratch, 6, off_a2);
+          encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
+        }
+      }
+      encoder.barrier();
+
+      // Stage 4: QMoE FC2 + weighted scatter
+      if (use_smallm) {
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_smallm_fc2);
+        encoder.set_input_array(scratch, 0, off_a2);
+        encoder.set_input_array(fc2_w_al, 1);
+        encoder.set_input_array(fc2_s, 2);
+        encoder.set_input_array(scratch, 3, off_tile_cnt);
+        encoder.set_input_array(scratch, 4, off_tile_meta);
+        encoder.set_input_array(scratch, 5, off_sorted_slot);
+        encoder.set_input_array(scratch, 6, off_sorted_gate);
+        encoder.set_output_array(scratch, 7, off_c2);
+        encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {128, 1, 1});
+        encoder.barrier();
+      } else {
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_fc2_bm8);
+        encoder.set_input_array(scratch, 0, off_a2);
+        encoder.set_input_array(fc2_w_al, 1);
+        encoder.set_input_array(fc2_s, 2);
+        encoder.set_input_array(scratch, 3, off_tile_cnt);
+        encoder.set_input_array(scratch, 4, off_tile_meta);
+        encoder.set_input_array(scratch, 5, off_sorted_slot);
+        encoder.set_input_array(scratch, 6, off_sorted_gate);
+        encoder.set_output_array(scratch, 7, off_c2);
+        encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
+        encoder.barrier();
+      }
+
+      // Stage 5: Fused reduce8 + gated_add + hc_inject [+ next-layer RMSNorm]
+      if (and_norm_) {
+        const Qwen4HcNormParams np{tu, eps_};
+        encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_qmoe_reduce8_gated_inject_and_norm);
+        encoder.set_input_array(streams_al, 0);
+        encoder.set_input_array(scratch, 1, off_route_exp);
+        encoder.set_input_array(scratch, 2, off_c2);
+        encoder.set_input_array(scratch, 3, off_sh_out);
+        encoder.set_input_array(scratch, 4, off_gate_raw);
+        encoder.set_input_array(inject_w, 5);
+        encoder.set_input_array(next_scale_al, 6);
+        encoder.set_input_array(next_weight_al, 7);
+        encoder.set_output_array(out_streams, 8);
+        encoder.set_output_array(outputs[1], 9);
+        encoder.set_bytes(np, 10);
+        encoder.dispatch_threadgroups({4, static_cast<size_t>(t), 1}, {256, 1, 1});
+      } else {
+        encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_qmoe_reduce8_gated_inject);
+        encoder.set_input_array(streams_al, 0);
+        encoder.set_input_array(scratch, 1, off_route_exp);
+        encoder.set_input_array(scratch, 2, off_c2);
+        encoder.set_input_array(scratch, 3, off_sh_out);
+        encoder.set_input_array(scratch, 4, off_gate_raw);
+        encoder.set_input_array(inject_w, 5);
+        encoder.set_output_array(out_streams, 6);
+        encoder.set_bytes(tu, 7);
+        encoder.dispatch_threadgroups({4, static_cast<size_t>(t), 1}, {256, 1, 1});
+      }
+      return;
+    }
+
+    // T > 8 (prefill / wider batches): separate temporaries + m16 pre/down + bm16/bm32 QMoE.
+    auto make_tmp = [&](mx::Shape shape, mx::Dtype dt) {
+      mx::array arr(std::move(shape), dt, nullptr, {});
+      arr.set_data(mx::allocator::malloc(arr.nbytes()));
+      encoder.add_temporary(arr);
+      return arr;
+    };
+    const int ti = static_cast<int>(t);
+    const int ri = static_cast<int>(routes);
+    const int mti = static_cast<int>(max_tiles);
+    const size_t m_tiles = (static_cast<size_t>(t) + 15u) / 16u;
+
+    mx::array sh_act = make_tmp({ti, 512}, mx::float16);
+    mx::array router_out = make_tmp({ti, 256}, mx::float16);
+    mx::array gate_raw = make_tmp({ti}, mx::float16);
+    mx::array sh_out = make_tmp({ti, 2048}, mx::float16);
+    mx::array route_expert = make_tmp({ri}, mx::int32);
+    mx::array route_gate = make_tmp({ri}, mx::float16);
+    mx::array tile_count = make_tmp({1}, mx::uint32);
+    mx::array tile_meta = make_tmp({mti, 4}, mx::uint32);
+    mx::array sorted_token = make_tmp({ri}, mx::uint32);
+    mx::array sorted_slot = make_tmp({ri}, mx::uint32);
+    mx::array sorted_gate = make_tmp({ri}, mx::float16);
+    mx::array a2 = make_tmp({ri, 512}, mx::float16);
+    mx::array c2 = make_tmp({ri, 2048}, mx::float16);
+
+    // Stage 1: sh_gu+SwiGLU + router + sh_gate (m16)
+    encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_moe_pre_m16);
+    encoder.set_input_array(x_al, 0);
+    encoder.set_input_array(sh_gu_w_al, 1);
+    encoder.set_input_array(sh_gu_s, 2);
+    encoder.set_input_array(router_w_al, 3);
+    encoder.set_input_array(router_s, 4);
+    encoder.set_input_array(sh_gate_w, 5);
+    encoder.set_input_array(sh_gate_s, 6);
+    encoder.set_output_array(sh_act, 7);
+    encoder.set_output_array(router_out, 8);
+    encoder.set_output_array(gate_raw, 9);
+    encoder.set_bytes(tu, 10);
+    encoder.dispatch_threadgroups({25, m_tiles, 1}, {256, 1, 1});
+    encoder.barrier();
+
+    // Stage 2a & 2b CONCURRENT: qmoe_route + sh_dn (std_int4_ks8p_m16)
+    encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route);
+    encoder.set_input_array(router_out, 0);
+    encoder.set_output_array(route_expert, 1);
+    encoder.set_output_array(route_gate, 2);
+    encoder.dispatch_threadgroups({1, static_cast<size_t>(t), 1}, {32, 1, 1});
+
+    encoder.set_compute_pipeline_state(pipelines.std_int4_ks8p_m16);
+    encoder.set_input_array(sh_act, 0);
+    encoder.set_input_array(sh_dn_w_al, 1);
+    encoder.set_input_array(sh_dn_s, 2);
+    encoder.set_output_array(sh_out, 3);
+    encoder.set_bytes(dn_params, 4);
+    encoder.dispatch_threadgroups({64, m_tiles, 1}, {256, 1, 1});
+    encoder.barrier();
+
+    // Stage 2c: qmoe_build_tiles
+    encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_build_tiles);
+    encoder.set_input_array(route_expert, 0);
+    encoder.set_input_array(route_gate, 1);
+    encoder.set_output_array(tile_count, 2);
+    encoder.set_output_array(tile_meta, 3);
+    encoder.set_output_array(sorted_token, 4);
+    encoder.set_output_array(sorted_slot, 5);
+    encoder.set_output_array(sorted_gate, 6);
+    encoder.set_bytes(qparams, 7);
+    encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1});
+    encoder.barrier();
+
+    // Stage 3: Grouped NAX FC1 + fused SwiGLU
+    MTL::ComputePipelineState* fc1_pipe =
+        (bm == 16u) ? qmoe_pipelines.qmoe_fc1_bm16 : qmoe_pipelines.qmoe_fc1_bm32;
+    encoder.set_compute_pipeline_state(fc1_pipe);
+    encoder.set_input_array(x_al, 0);
+    encoder.set_input_array(fc1_w_al, 1);
+    encoder.set_input_array(fc1_s, 2);
+    encoder.set_input_array(tile_count, 3);
+    encoder.set_input_array(tile_meta, 4);
+    encoder.set_input_array(sorted_token, 5);
+    encoder.set_output_array(a2, 6);
+    encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
+    encoder.barrier();
+
+    // Stage 4: Grouped NAX FC2 + weighted scatter
+    MTL::ComputePipelineState* fc2_pipe =
+        (bm == 16u) ? qmoe_pipelines.qmoe_fc2_bm16 : qmoe_pipelines.qmoe_fc2_bm32;
+    encoder.set_compute_pipeline_state(fc2_pipe);
+    encoder.set_input_array(a2, 0);
+    encoder.set_input_array(fc2_w_al, 1);
+    encoder.set_input_array(fc2_s, 2);
+    encoder.set_input_array(tile_count, 3);
+    encoder.set_input_array(tile_meta, 4);
+    encoder.set_input_array(sorted_slot, 5);
+    encoder.set_input_array(sorted_gate, 6);
+    encoder.set_output_array(c2, 7);
+    encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
+    encoder.barrier();
+
+    // Stage 5: Fused reduce8 + gated_add + hc_inject [+ next-layer RMSNorm]
+    if (and_norm_) {
+      const Qwen4HcNormParams np{tu, eps_};
+      encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_qmoe_reduce8_gated_inject_and_norm);
+      encoder.set_input_array(streams_al, 0);
+      encoder.set_input_array(route_expert, 1);
+      encoder.set_input_array(c2, 2);
+      encoder.set_input_array(sh_out, 3);
+      encoder.set_input_array(gate_raw, 4);
+      encoder.set_input_array(inject_w, 5);
+      encoder.set_input_array(next_scale_al, 6);
+      encoder.set_input_array(next_weight_al, 7);
+      encoder.set_output_array(out_streams, 8);
+      encoder.set_output_array(outputs[1], 9);
+      encoder.set_bytes(np, 10);
+      encoder.dispatch_threadgroups({4, static_cast<size_t>(t), 1}, {256, 1, 1});
+    } else {
+      encoder.set_compute_pipeline_state(fusion_pipelines.qwen4_qmoe_reduce8_gated_inject);
+      encoder.set_input_array(streams_al, 0);
+      encoder.set_input_array(route_expert, 1);
+      encoder.set_input_array(c2, 2);
+      encoder.set_input_array(sh_out, 3);
+      encoder.set_input_array(gate_raw, 4);
+      encoder.set_input_array(inject_w, 5);
+      encoder.set_output_array(out_streams, 6);
+      encoder.set_bytes(tu, 7);
+      encoder.dispatch_threadgroups({4, static_cast<size_t>(t), 1}, {256, 1, 1});
+    }
+  }
+
+ private:
+  bool and_norm_;
+  float eps_;
+};
+
+}  // namespace
+#endif  // ORT_MLX_HAS_METAL4_NAX
+
+extern "C" int onnxrt_mlx_qwen4_moe_block(
+    mlx_array* out_streams,
+    mlx_array* out_norm,
+    mlx_array x_in,
+    mlx_array streams_in,
+    mlx_array inject_w_in,
+    mlx_array sh_gu_w_in,
+    mlx_array sh_gu_s_in,
+    mlx_array sh_dn_w_in,
+    mlx_array sh_dn_s_in,
+    mlx_array sh_gate_w_in,
+    mlx_array sh_gate_s_in,
+    mlx_array router_w_in,
+    mlx_array router_s_in,
+    mlx_array fc1_w_in,
+    mlx_array fc1_s_in,
+    mlx_array fc2_w_in,
+    mlx_array fc2_s_in,
+    mlx_array next_scale_in,
+    mlx_array next_weight_in,
+    int and_norm,
+    float eps,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "Qwen4MoeBlock");
+    auto to_contig = [&](mlx_array a) {
+      return mx::contiguous(*static_cast<const mx::array*>(a.ctx), false, execution);
+    };
+    mx::array x = to_contig(x_in);
+    mx::array streams = to_contig(streams_in);
+    mx::array inject_w = to_contig(inject_w_in);
+    mx::array sh_gu_w = to_contig(sh_gu_w_in);
+    mx::array sh_gu_s = to_contig(sh_gu_s_in);
+    mx::array sh_dn_w = to_contig(sh_dn_w_in);
+    mx::array sh_dn_s = to_contig(sh_dn_s_in);
+    mx::array sh_gate_w = to_contig(sh_gate_w_in);
+    mx::array sh_gate_s = to_contig(sh_gate_s_in);
+    mx::array router_w = to_contig(router_w_in);
+    mx::array router_s = to_contig(router_s_in);
+    mx::array fc1_w = to_contig(fc1_w_in);
+    mx::array fc1_s = to_contig(fc1_s_in);
+    mx::array fc2_w = to_contig(fc2_w_in);
+    mx::array fc2_s = to_contig(fc2_s_in);
+
+    const size_t t = require_fp16_rows(x, 2048, "Qwen4MoeBlock", "x");
+    if (require_fp16_rows(streams, 8192, "Qwen4MoeBlock", "streams") != t ||
+        require_fp16_rows(inject_w, 4, "Qwen4MoeBlock", "inject_w") != t) {
+      throw std::invalid_argument("Qwen4MoeBlock: leading token count mismatch");
+    }
+    require_2d(sh_gu_w, mx::uint32, 1024, 256, "Qwen4MoeBlock", "sh_gu_w");
+    require_2d(sh_gu_s, mx::float16, 1024, 64, "Qwen4MoeBlock", "sh_gu_s");
+    require_2d(sh_dn_w, mx::uint32, 2048, 64, "Qwen4MoeBlock", "sh_dn_w");
+    require_2d(sh_dn_s, mx::float16, 2048, 16, "Qwen4MoeBlock", "sh_dn_s");
+    require_2d(sh_gate_w, mx::uint32, 1, 256, "Qwen4MoeBlock", "sh_gate_w");
+    require_2d(sh_gate_s, mx::float16, 1, 64, "Qwen4MoeBlock", "sh_gate_s");
+    require_2d(router_w, mx::uint32, 256, 256, "Qwen4MoeBlock", "router_w");
+    require_2d(router_s, mx::float16, 256, 64, "Qwen4MoeBlock", "router_s");
+    require_3d(fc1_w, mx::uint32, 256, 1024, 256, "Qwen4MoeBlock", "fc1_w");
+    require_3d(fc1_s, mx::float16, 256, 1024, 64, "Qwen4MoeBlock", "fc1_s");
+    require_3d(fc2_w, mx::uint32, 256, 2048, 64, "Qwen4MoeBlock", "fc2_w");
+    require_3d(fc2_s, mx::float16, 256, 2048, 16, "Qwen4MoeBlock", "fc2_s");
+
+    std::vector<mx::array> prim_inputs = {
+        std::move(x), std::move(streams), std::move(inject_w),
+        std::move(sh_gu_w), std::move(sh_gu_s),
+        std::move(sh_dn_w), std::move(sh_dn_s),
+        std::move(sh_gate_w), std::move(sh_gate_s),
+        std::move(router_w), std::move(router_s),
+        std::move(fc1_w), std::move(fc1_s),
+        std::move(fc2_w), std::move(fc2_s),
+    };
+    const mx::Shape out_shape = prim_inputs[1].shape();
+    if (and_norm != 0) {
+      mx::array ns = to_contig(next_scale_in);
+      mx::array nw = to_contig(next_weight_in);
+      require_fp16_1d(ns, 2048, "Qwen4MoeBlockAndNorm", "next_scale");
+      require_fp16_1d(nw, 8192, "Qwen4MoeBlockAndNorm", "next_weight");
+      prim_inputs.push_back(std::move(ns));
+      prim_inputs.push_back(std::move(nw));
+      const mx::Shape norm_shape{static_cast<int>(t), 8192};
+      auto outs = mx::array::make_arrays(
+          {out_shape, norm_shape},
+          {mx::float16, mx::float16},
+          std::make_shared<Qwen4MoeBlockPrim>(execution, true, eps),
+          std::move(prim_inputs));
+      store_mlx_array(out_streams, std::move(outs[0]));
+      store_mlx_array(out_norm, std::move(outs[1]));
+    } else {
+      auto outs = mx::array::make_arrays(
+          {out_shape},
+          {mx::float16},
+          std::make_shared<Qwen4MoeBlockPrim>(execution, false, eps),
+          std::move(prim_inputs));
+      store_mlx_array(out_streams, std::move(outs[0]));
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)out_streams; (void)out_norm; (void)x_in; (void)streams_in; (void)inject_w_in;
+  (void)sh_gu_w_in; (void)sh_gu_s_in; (void)sh_dn_w_in; (void)sh_dn_s_in;
+  (void)sh_gate_w_in; (void)sh_gate_s_in; (void)router_w_in; (void)router_s_in;
+  (void)fc1_w_in; (void)fc1_s_in; (void)fc2_w_in; (void)fc2_s_in;
+  (void)next_scale_in; (void)next_weight_in; (void)and_norm; (void)eps; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+

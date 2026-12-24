@@ -1887,11 +1887,36 @@ fn gated_rms_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), M
     let rows = i32::try_from(ctx.size_of(x) / c as usize)
         .map_err(|_| "GatedRMSNorm: grouped row count exceeds int32; reduce the input size")?;
 
+    let act_str = str_attr(n, "activation", "silu");
+    let use_silu = match act_str.as_str() {
+        "silu" | "swish" => true,
+        "sigmoid" => false,
+        activation => {
+            return Err(format!(
+                "GatedRMSNorm: unsupported activation {activation:?}"
+            ));
+        }
+    };
+    let eps_val = n.floats.get("epsilon").copied().unwrap_or(1e-5);
+
+    if out_dt == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(scale) == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(gate) == mlx::mlx_dtype__MLX_FLOAT16
+        && c % 4 == 0
+        && rows > 0
+        && let Some(out) = crate::ops::qwen4_fusion::try_fused_gated_rms_norm(
+            ctx, x, scale, gate, c, eps_val, use_silu,
+        )?
+    {
+        ctx.bind(&n.outputs[0], out);
+        return Ok(());
+    }
+
     let x32 = ctx.astype(x, mlx::mlx_dtype__MLX_FLOAT32)?;
     let x2 = ctx.reshape(x32, &[rows, c])?;
     let squared = ctx.mul(x2, x2)?;
     let mean = ctx.emit(|res, s| unsafe { mlx::mlx_mean_axis(res, squared, 1, true, s) })?;
-    let eps = ctx.scalar_f32(n.floats.get("epsilon").copied().unwrap_or(1e-5));
+    let eps = ctx.scalar_f32(eps_val);
     let denom = ctx.add(mean, eps)?;
     let inv = ctx.unary(mlx::mlx_rsqrt, denom)?;
     let normalized = ctx.mul(x2, inv)?;
@@ -1901,14 +1926,10 @@ fn gated_rms_norm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), M
     let gate32 = ctx.astype(gate, mlx::mlx_dtype__MLX_FLOAT32)?;
     let gate2 = ctx.reshape(gate32, &[rows, c])?;
     let sigmoid = ctx.unary(mlx::mlx_sigmoid, gate2)?;
-    let activation = match str_attr(n, "activation", "silu").as_str() {
-        "silu" | "swish" => ctx.mul(gate2, sigmoid)?,
-        "sigmoid" => sigmoid,
-        activation => {
-            return Err(format!(
-                "GatedRMSNorm: unsupported activation {activation:?}"
-            ));
-        }
+    let activation = if use_silu {
+        ctx.mul(gate2, sigmoid)?
+    } else {
+        sigmoid
     };
     let out32 = ctx.mul(normalized, activation)?;
     let out = ctx.astype(out32, out_dt)?;

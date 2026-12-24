@@ -417,6 +417,7 @@ fn register_builtin_ops(registry: &mut OpRegistry) {
     crate::ops::quant::register(registry); // quant
     crate::ops::packed::register(registry);
     crate::ops::packed_matmul::register(registry);
+    crate::ops::qwen4_fusion::register(registry);
     crate::ops::stragglers::register(registry); // stragglers
 }
 

@@ -4255,7 +4255,12 @@ impl<'a> TranslationContext<'a> {
 
         for (idx, node) in nodes.iter().enumerate() {
             crate::registry::translate(self, node)?;
-            if stream_enabled && node.op_type == "QMoE" {
+            if stream_enabled
+                && matches!(
+                    node.op_type.as_str(),
+                    "QMoE" | "Qwen4MoeBlock" | "Qwen4MoeBlockAndNorm"
+                )
+            {
                 if !stream_checked_t {
                     stream_checked_t = true;
                     let is_decode = node

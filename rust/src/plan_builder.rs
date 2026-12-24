@@ -57,7 +57,7 @@ pub(crate) unsafe fn build_plan(
     let ctx_input_names = boundary_names(&ctx_inputs, &snapshot);
     let ctx_output_names = boundary_names(&ctx_outputs, &snapshot);
     let no_enclosing_initializers = HashMap::new();
-    let nodes = build_graph(
+    let mut nodes = build_graph(
         api,
         &snapshot,
         &sidecars,
@@ -70,17 +70,21 @@ pub(crate) unsafe fn build_plan(
         immutable_sources,
     )?;
 
-    let has_control_flow = any_control_flow(&nodes);
-    let has_compile_barrier = has_compile_barrier(&nodes);
-    let mut plan = Plan::new(nodes);
-    fence_live_shape_values(&mut plan);
-    if snapshot
+    let requires_cpu_stream = snapshot
         .ir
         .topological_order()
         .map_err(|error| format!("optimized graph IR has no topological order: {error}"))?
         .into_iter()
-        .any(|id| crate::registry::node_uses_float64(&NodeView::new(api, sidecars.nodes[&id])))
-    {
+        .any(|id| crate::registry::node_uses_float64(&NodeView::new(api, sidecars.nodes[&id])));
+    if !requires_cpu_stream {
+        crate::ops::qwen4_fusion::fuse_plan_nodes(&mut nodes);
+    }
+
+    let has_control_flow = any_control_flow(&nodes);
+    let has_compile_barrier = has_compile_barrier(&nodes);
+    let mut plan = Plan::new(nodes);
+    fence_live_shape_values(&mut plan);
+    if requires_cpu_stream {
         plan.requires_cpu_stream = true;
         plan.dedicated_decode_stream = false;
     }
@@ -313,15 +317,18 @@ fn boundary_names(
         .collect()
 }
 
-// Existing compile-time literal matchers inspect FLOAT/INT64 scalars and
-// short axis/shape lists, at most 16 elements (LUT4/packed). SelectiveScan's
-// axis match succeeds only for one element; GatedDelta uses at most four.
-// Larger host integer expressions are resolved live by compiled host decisions.
+// Existing compile-time literal matchers inspect FLOAT/FLOAT16/BFLOAT16/INT64
+// scalars and short axis/shape lists, at most 16 elements (LUT4/packed/Qwen4
+// fusions). SelectiveScan's axis match succeeds only for one element;
+// GatedDelta uses at most four. Larger host integer expressions are resolved
+// live by compiled host decisions.
 fn compile_literal(metadata: &InitData) -> bool {
     metadata.count <= 16
         && matches!(
             metadata.dtype,
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
                 | ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64
         )
 }
@@ -1720,5 +1727,99 @@ mod tests {
             vec![intermediate],
         ));
         assert_eq!(graph.topological_order().unwrap(), vec![producer, consumer]);
+    }
+
+    #[test]
+    fn context_initializer_fp16_bf16_literals_feed_qwen4_hc_down_act() {
+        const FP16: ort::ONNXTensorElementDataType =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+        const BF16: ort::ONNXTensorElementDataType =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
+        const I64: ort::ONNXTensorElementDataType =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+
+        let make_ctx_literal =
+            |name: &str, idx: usize, dtype: ort::ONNXTensorElementDataType, raw: &[u8]| {
+                let count = raw.len() / if dtype == I64 { 8 } else { 2 };
+                let source = InitData {
+                    data: raw.as_ptr().cast(),
+                    shape: vec![count as i64],
+                    dtype,
+                    count,
+                    owned: None,
+                };
+                assert!(compile_literal(&source));
+                let owned = unsafe { own_init_data(&source) }.unwrap();
+                InitializerBinding::Context {
+                    index: idx,
+                    metadata: context_initializer_metadata(&owned),
+                }
+                .tensor(name.to_string())
+            };
+
+        // Both FP16 and BF16 scalar/small literals are retained; >16 elements are rejected.
+        let bf16_four = half::bf16::from_f32(4.0).to_bits().to_le_bytes();
+        let bf16_ref = make_ctx_literal("bf16_four", 1, BF16, &bf16_four);
+        assert!(bf16_ref.init.as_ref().unwrap().owned.is_some());
+        assert!(!compile_literal(&InitData {
+            data: ptr::null(),
+            shape: vec![17],
+            dtype: FP16,
+            count: 17,
+            owned: None,
+        }));
+        assert!(!compile_literal(&InitData {
+            data: ptr::null(),
+            shape: vec![17],
+            dtype: BF16,
+            count: 17,
+            owned: None,
+        }));
+
+        let fp16_four = half::f16::from_f32(4.0).to_bits().to_le_bytes();
+        let fp16_two = half::f16::from_f32(2.0).to_bits().to_le_bytes();
+        let split_sizes: Vec<u8> = [256i64, 4i64]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let c4 = make_ctx_literal("c4", 2, FP16, &fp16_four);
+        let c2 = make_ctx_literal("c2", 3, FP16, &fp16_two);
+        let sizes = make_ctx_literal("split_sizes", 4, I64, &split_sizes);
+
+        let out = |name: &str, external: bool| OutRef {
+            name: name.to_string(),
+            otype: FP16,
+            ctx_index: if external { 0 } else { usize::MAX },
+            external,
+        };
+        let inter = |name: &str| tensor_ref(name.to_string(), Src::Intermediate, 0, None);
+
+        let mut split = node(
+            "Split",
+            vec![tensor_ref("raw260".into(), Src::CtxInput, 0, None), sizes],
+            vec![out("a", false), out("b", false)],
+        );
+        split.ints.insert("axis".into(), -1);
+        split.compile_shape_safety = crate::registry::CompileShapeSafety::ShapeKeyedOnly {
+            reason: "Split is shape-keyed",
+        };
+        let mut nodes = vec![
+            split,
+            node("Div", vec![inter("a"), c4.clone()], vec![out("d0", false)]),
+            node("Sigmoid", vec![inter("d0")], vec![out("s0", false)]),
+            node(
+                "Mul",
+                vec![inter("d0"), inter("s0")],
+                vec![out("down_silu", true)],
+            ),
+            node("Div", vec![inter("b"), c4], vec![out("d1", false)]),
+            node("Sigmoid", vec![inter("d1")], vec![out("s1", false)]),
+            node("Mul", vec![inter("s1"), c2], vec![out("inject_w", true)]),
+        ];
+        crate::ops::qwen4_fusion::fuse_plan_nodes_unconditional(&mut nodes, false, false);
+        assert!(
+            nodes.iter().any(|n| n.op_type == "Qwen4HcDownAct"),
+            "context-bound FP16 scalar initializers must fuse into Qwen4HcDownAct"
+        );
     }
 }
