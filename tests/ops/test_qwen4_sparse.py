@@ -1,6 +1,7 @@
 """GPU reference checks for Qwen4's packed QSA operators."""
 
 import math
+import os
 
 import numpy as np
 import onnx_ir as ir
@@ -1160,6 +1161,1096 @@ def test_sparse_paged_attention_nq1_softcap_and_sink_nonfinite():
     )
 
 
+
+
+
+
+
+def _qwen4_sparse_attention_ref(q, k, v, kc, vc, table, ids, counts, past, block):
+    heads, kv_heads, head = 16, 2, 256
+    nq = len(q)
+    expected_k, expected_v = kc.copy(), vc.copy()
+    for i in range(nq):
+        page, slot = divmod(past + i, block)
+        phys = int(table[0, page])
+        expected_k[phys, slot] = k[i].reshape(kv_heads, head)
+        expected_v[phys, slot] = v[i].reshape(kv_heads, head)
+    total_pages = (past + nq + block - 1) // block
+    logical_k = np.concatenate(
+        [expected_k[int(table[0, p])] for p in range(total_pages)], axis=0
+    ).astype(np.float64)
+    logical_v = np.concatenate(
+        [expected_v[int(table[0, p])] for p in range(total_pages)], axis=0
+    ).astype(np.float64)
+    expected = np.zeros_like(q)
+    g = heads // kv_heads
+    for i in range(nq):
+        cnt = max(0, min(int(counts[i]), ids.shape[1]))
+        selected = [int(j) for j in ids[i, :cnt] if 0 <= int(j) <= past + i]
+        if not selected:
+            continue
+        qi = q[i].reshape(heads, head).astype(np.float64)
+        ks = np.repeat(logical_k[selected], g, axis=1)
+        vs = np.repeat(logical_v[selected], g, axis=1)
+        out_row = np.zeros((heads, head), dtype=np.float64)
+        for h in range(heads):
+            scores = (qi[h] @ ks[:, h].T) / math.sqrt(head)
+            ex = np.exp(scores - scores.max())
+            out_row[h] = (ex / ex.sum()) @ vs[:, h]
+        expected[i] = out_row.reshape(-1).astype(np.float16)
+    return expected, expected_k, expected_v
+
+
+def test_qwen4_sparse_attn_gqa8_and_sparse_qwen4_oracles(monkeypatch):
+    """Covers Qwen4 GQA-8 Metal partitions (nq<=8, 9..16, >16), counts==0,
+    duplicate/OOB/causal token IDs, and sparse_qwen4 fallback (fused & two-pass)."""
+    rng = np.random.default_rng(314)
+    heads, kv_heads, head, block = 16, 2, 256, 256
+
+    def run_case(nq, past, capacity, env_overrides, table_perm=None):
+        for k_env, v_env in env_overrides.items():
+            monkeypatch.setenv(k_env, v_env)
+        num_pages = (past + nq + block - 1) // block + 1
+        q = (rng.normal(size=(nq, heads * head)) * 0.25).astype(np.float16)
+        k = (rng.normal(size=(nq, kv_heads * head)) * 0.25).astype(np.float16)
+        v = (rng.normal(size=(nq, kv_heads * head)) * 0.25).astype(np.float16)
+        kc = (rng.normal(size=(num_pages, block, kv_heads, head)) * 0.25).astype(
+            np.float16
+        )
+        vc = (rng.normal(size=kc.shape) * 0.25).astype(np.float16)
+        if table_perm is not None:
+            assert len(table_perm) == num_pages
+            table = np.array([table_perm], dtype=np.int32)
+        else:
+            table = np.array([list(reversed(range(num_pages)))], dtype=np.int32)
+        ids = np.full((nq, capacity), -1, dtype=np.int32)
+        counts = np.zeros((nq,), dtype=np.int32)
+        for r in range(nq):
+            if r == 0:
+                # Explicitly test counts == 0 -> all-zero output row.
+                counts[r] = 0
+                ids[r, :4] = [0, 1, 2, 3]
+            elif r == 1:
+                # Duplicate, negative, OOB, and future-causal (> past + r) IDs mixed with valid ones.
+                sample = [0, 0, -5, past + r + 1, past + nq + 99, past - 1, past + r]
+                ids[r, : len(sample)] = sample
+                counts[r] = len(sample)
+            else:
+                avail = past + r + 1
+                pick = min(capacity, max(12, avail // 2))
+                ids[r, :pick] = rng.integers(0, avail, size=pick, dtype=np.int32)
+                counts[r] = pick
+        feeds = dict(
+            q=q,
+            k=k,
+            v=v,
+            kc=kc,
+            vc=vc,
+            cum=np.array([0, nq], np.int32),
+            past=np.array([past], np.int32),
+            table=table,
+            ids=ids,
+            counts=counts,
+            cos=np.ones((past + nq + 4, head // 2), dtype=np.float16),
+            sin=np.zeros((past + nq + 4, head // 2), dtype=np.float16),
+            metadata=np.array([nq, 0, capacity, 0, capacity], dtype=np.int32),
+        )
+        inputs = [
+            _input(name, feeds[name]) if name else ir.Value(name="")
+            for name in (
+                "q",
+                "k",
+                "v",
+                "kc",
+                "vc",
+                "cum",
+                "past",
+                "table",
+                "",
+                "ids",
+                "counts",
+                "",
+                "",
+                "",
+                "cos",
+                "sin",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "metadata",
+            )
+        ]
+        outputs = [_input("out", q), _input("present_k", kc), _input("present_v", vc)]
+        attrs = dict(
+            num_heads=heads,
+            kv_num_heads=kv_heads,
+            attention_mode="selected_only",
+            selected_kv_source="main",
+            is_causal=1,
+            do_rotary=0,
+        )
+        session = _session("SparsePagedAttention", inputs, outputs, attrs)
+        out, pk, pv = session.run(None, feeds)
+        expected, exp_k, exp_v = _qwen4_sparse_attention_ref(
+            q, k, v, kc, vc, table, ids, counts, past, block
+        )
+        np.testing.assert_array_equal(pk, exp_k)
+        np.testing.assert_array_equal(pv, exp_v)
+        np.testing.assert_array_equal(out[0], 0.0)
+        np.testing.assert_allclose(out, expected, rtol=3e-3, atol=3e-3)
+
+    # GQA-8 Metal primitive across all 3 partition regimes:
+    #   nq<=8 (10 partitions), 9..16 (4 partitions), >16 (1 partition).
+    run_case(
+        3,
+        64,
+        64,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "1",
+            "ORT_MLX_QWEN4_SPARSE_PREFILL": "1",
+        },
+    )
+    run_case(
+        10,
+        64,
+        64,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "1",
+            "ORT_MLX_QWEN4_SPARSE_PREFILL": "1",
+        },
+    )
+    run_case(
+        18,
+        64,
+        64,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "1",
+            "ORT_MLX_QWEN4_SPARSE_PREFILL": "1",
+        },
+    )
+    # sparse_qwen4 (two-pass and fused) with capacity=2051 and GQA8 disabled.
+    run_case(
+        4,
+        64,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "0",
+        },
+    )
+    run_case(
+        4,
+        64,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "1",
+        },
+    )
+    # Multi-page lookup (past=600 spans 3 pages of 256 tokens) with non-trivial shuffled block_table.
+    shuffled_4 = [2, 0, 3, 1]
+    run_case(
+        4,
+        600,
+        256,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "1",
+            "ORT_MLX_QWEN4_SPARSE_PREFILL": "1",
+        },
+        table_perm=shuffled_4,
+    )
+    run_case(
+        4,
+        600,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "0",
+        },
+        table_perm=shuffled_4,
+    )
+    run_case(
+        4,
+        600,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "1",
+        },
+        table_perm=shuffled_4,
+    )
+
+
+def test_qwen4_fused_qsa_indexer_ordering_ties_capture_and_chunking(monkeypatch):
+    """Covers Qwen4-geometry fused Metal QSA indexer (head=128, heads=4, ratio=4,
+    rotary=64, FP16): vis==0, vis<=K, vis>K, descending-score order, ties broken
+    by ascending block index, capture + in-place state patching, and exact parity
+    against the unfused MLX path."""
+    rng = np.random.default_rng(2026)
+    head, heads, ratio, rotary = 128, 4, 4, 64
+
+    def run_qsa(old, rows, budget, capacity, capture, capture_count, tie_row=None):
+        queries = (rng.normal(size=(rows, heads, head)) * 0.4).astype(np.float16)
+        if tie_row is not None:
+            # Zero query forces identical 0.0 scores across all visible blocks -> tests ascending-block tie-break.
+            queries[tie_row] = 0
+        keys = (rng.normal(size=(rows, head)) * 0.4).astype(np.float16)
+        state = (rng.normal(size=(1, capacity, head)) * 0.4).astype(np.float16)
+        # Force exact non-zero tied scores between blocks 1 and 5 when available.
+        if capacity > 6:
+            state[0, 5] = state[0, 1]
+        buffer = (rng.normal(size=(1, 2 * ratio - 1, head)) * 0.4).astype(np.float16)
+        positions = max(old + rows + 8, 64)
+        angles = np.outer(
+            np.arange(positions, dtype=np.float32),
+            1.0 / (10000.0 ** (np.arange(0, rotary, 2, dtype=np.float32) / rotary)),
+        )
+        cos = np.concatenate([np.cos(angles), np.cos(angles)], axis=-1).astype(
+            np.float16
+        )
+        sin = np.concatenate([np.sin(angles), np.sin(angles)], axis=-1).astype(
+            np.float16
+        )
+        q_weight = rng.uniform(0.5, 1.5, size=(head,)).astype(np.float16)
+        k_weight = rng.uniform(0.5, 1.5, size=(head,)).astype(np.float16)
+        feeds = dict(
+            query=queries.reshape(rows, -1),
+            key=keys,
+            qnorm=q_weight,
+            knorm=k_weight,
+            cos=cos,
+            sin=sin,
+            cum=np.array([0, rows], np.int32),
+            past=np.array([old], np.int32),
+            state=state,
+            buffer=buffer,
+            lengths=np.array([[old // ratio, old % ratio]], np.int32),
+        )
+        in_names = [
+            "query",
+            "key",
+            "qnorm",
+            "knorm",
+            "cos",
+            "sin",
+            "cum",
+            "past",
+            "",
+            "",
+            "",
+            "",
+            "state",
+            "buffer",
+            "",
+            "lengths",
+        ]
+        if capture > 0:
+            feeds["count"] = np.array([capture_count], np.int32)
+            feeds["active"] = np.array([1], np.int32)
+            in_names += ["count", "active"]
+
+        def build_sess():
+            ins = [
+                _input(name, feeds[name]) if name else ir.Value(name="")
+                for name in in_names
+            ]
+            outs = [
+                m.tensor("indices", ir.DataType.INT32, [rows, budget + ratio - 1]),
+                m.tensor("counts", ir.DataType.INT32, [rows]),
+                _input("present", state),
+                _input("tail", buffer),
+                ir.Value(name=""),
+                _input("new_lengths", feeds["lengths"]),
+            ]
+            attrs = dict(
+                policy_mode="qsa",
+                compress_ratio=ratio,
+                state_capacity=capacity,
+                token_budget=budget,
+                epsilon=1e-6,
+            )
+            if capture > 0:
+                outs.append(
+                    m.tensor("capture", ir.DataType.FLOAT16, [1, capture, head])
+                )
+                attrs["state_update_capacity"] = capture
+            return _session("PackedSparseAttentionIndexer", ins, outs, attrs)
+
+        monkeypatch.setenv("ORT_MLX_QWEN4_FUSED_QSA", "1")
+        fused_res = build_sess().run(None, feeds)
+        monkeypatch.setenv("ORT_MLX_QWEN4_FUSED_QSA", "0")
+        ref_res = build_sess().run(None, feeds)
+
+        # Exact parity on counts, state, tail, lengths, and capture.
+        np.testing.assert_array_equal(fused_res[1], ref_res[1])
+        np.testing.assert_allclose(fused_res[2], ref_res[2], rtol=2e-3, atol=2e-3)
+        np.testing.assert_allclose(fused_res[3], ref_res[3], rtol=2e-3, atol=2e-3)
+        np.testing.assert_array_equal(fused_res[4], ref_res[4])
+        if capture > 0:
+            np.testing.assert_allclose(fused_res[5], ref_res[5], rtol=2e-3, atol=2e-3)
+
+        # Verify fused Metal indices bit-for-bit against an exact FP64 NumPy reference, and
+        # check unfused MLX indices (on M5, MLX's unfused FP32 matmul defaults to TF32 unless
+        # MLX_ENABLE_TF32=0, which can swap blocks whose true FP64 scores differ by < 5e-3).
+        width = budget + ratio - 1
+        half_rot = rotary // 2
+        for r in range(rows):
+            end = old + r + 1
+            vis = end // ratio
+            tail_cnt = end % ratio
+            sel = min(vis, budget // ratio)
+            sel_toks = sel * ratio
+            expected = np.full((width,), -1, dtype=np.int32)
+            sc64 = None
+            if sel > 0:
+                qr = queries[r].astype(np.float64)
+                rms = np.sqrt(np.mean(qr * qr, axis=-1, keepdims=True) + 1e-6)
+                qrn = (qr / rms) * q_weight.astype(np.float64)
+                c64 = cos[old + r].astype(np.float64)
+                s64 = sin[old + r].astype(np.float64)
+                qrr = qrn.copy()
+                x1, x2 = qrn[:, :half_rot], qrn[:, half_rot:rotary]
+                qrr[:, :half_rot] = x1 * c64[:half_rot] - x2 * s64[:half_rot]
+                qrr[:, half_rot:rotary] = x1 * s64[half_rot:] + x2 * c64[half_rot:]
+                st64 = fused_res[2][0, :vis].astype(np.float64)
+                sc64 = np.maximum(qrr @ st64.T, 0.0).sum(axis=0)
+                order = np.argsort(-sc64, kind="stable")[:sel].astype(np.int32)
+                expected[:sel_toks] = (
+                    order[:, None] * ratio + np.arange(ratio, dtype=np.int32)[None, :]
+                ).reshape(-1)
+            if tail_cnt > 0:
+                expected[sel_toks : sel_toks + tail_cnt] = vis * ratio + np.arange(
+                    tail_cnt, dtype=np.int32
+                )
+            np.testing.assert_array_equal(fused_res[0][r], expected)
+            np.testing.assert_array_equal(
+                fused_res[0][r, sel_toks:], ref_res[0][r, sel_toks:]
+            )
+            if r == tie_row or os.environ.get("MLX_ENABLE_TF32") == "0":
+                np.testing.assert_array_equal(fused_res[0][r], ref_res[0][r])
+            elif sel > 0 and not np.array_equal(
+                fused_res[0][r, :sel_toks], ref_res[0][r, :sel_toks]
+            ):
+                ref_blocks = ref_res[0][r, :sel_toks].reshape(sel, ratio)
+                np.testing.assert_array_equal(
+                    ref_blocks,
+                    ref_blocks[:, :1] + np.arange(ratio, dtype=np.int32)[None, :],
+                )
+                fb = fused_res[0][r, :sel_toks:ratio] // ratio
+                rb = ref_blocks[:, 0] // ratio
+                assert len(np.unique(rb)) == sel
+                diff = fb != rb
+                assert np.all(np.abs(sc64[fb[diff]] - sc64[rb[diff]]) < 5e-3)
+        return fused_res
+
+    # Case 1: vis == 0 (tail-only: old=0, rows=3 -> total=3 < 4).
+    ids0, cnt0, *_ = run_qsa(old=0, rows=3, budget=16, capacity=8, capture=0, capture_count=0)
+    np.testing.assert_array_equal(cnt0, [1, 2, 3])
+    np.testing.assert_array_equal(ids0[2, :3], [0, 1, 2])
+    np.testing.assert_array_equal(ids0[2, 3:], -1)
+
+    # Case 2: vis <= K (old=13, rows=6, budget=32 -> K=8, vis in 3..4 <= K), with capture and tie row.
+    ids_le, cnt_le, *_ = run_qsa(
+        old=13, rows=6, budget=32, capacity=16, capture=6, capture_count=5, tie_row=4
+    )
+    # Tie row (row 4: end=18 -> vis=4, tail=2): all 4 visible blocks tie -> ascending block order 0..3.
+    np.testing.assert_array_equal(ids_le[4, :18], np.arange(18, dtype=np.int32))
+    assert cnt_le[4] == 18
+
+    # Case 3: vis > K (old=49, rows=12, budget=16 -> K=4, vis in 12..15 > K), with ties & capture.
+    ids_gt, cnt_gt, *_ = run_qsa(
+        old=49, rows=12, budget=16, capacity=32, capture=8, capture_count=7, tie_row=5
+    )
+    # Tie row (row 5: end=55 -> vis=13, tail=3, K=4): smallest 4 blocks 0..3 then tail 52..54.
+    expected_tie = list(range(16)) + [52, 53, 54]
+    np.testing.assert_array_equal(ids_gt[5, : len(expected_tie)], expected_tie)
+    assert cnt_gt[5] == len(expected_tie)
+
+    # Case 4: Larger vis > K crossing K=128 blocks (512 tokens) + non-power-of-two K=20.
+    run_qsa(old=600, rows=9, budget=80, capacity=200, capture=0, capture_count=0, tie_row=0)
+
+    # Case 5: Realistic Qwen4 budget=2048 (K=512 blocks, exercising multi-iteration 256-stride
+    # sort and expand loops) with >512 visible blocks (old=2400 -> vis=600).
+    ids_512, cnt_512, *_ = run_qsa(
+        old=2400, rows=4, budget=2048, capacity=640, capture=0, capture_count=0, tie_row=2
+    )
+    assert cnt_512[2] == 2051
+    expected_tie_512 = list(range(2048)) + [2400, 2401, 2402]
+    np.testing.assert_array_equal(ids_512[2, :2051], expected_tie_512)
+
+
+def test_qwen4_sparse_attn_nan_propagation_and_huge_scale(monkeypatch):
+    """Verify NaN in selected KV propagates (is not zeroed by sum/mass checks)
+    across GQA-8 multi-partition, GQA-8 single-partition, and sparse_qwen4 fused/two-pass,
+    and huge finite scale (3e38) does not overflow scale * log2(e) into NaN."""
+    rng = np.random.default_rng(777)
+    heads, kv_heads, head, block, past = 16, 2, 256, 256, 64
+
+    def run_nan_case(nq, capacity, env_overrides, scale=None):
+        for k_env, v_env in env_overrides.items():
+            monkeypatch.setenv(k_env, v_env)
+        q = (rng.normal(size=(nq, heads * head)) * 0.25).astype(np.float16)
+        if scale is not None:
+            q[:] = 0.0
+            q[:, ::16] = np.float16(1e-3)
+        k = (rng.normal(size=(nq, kv_heads * head)) * 0.25).astype(np.float16)
+        v = (rng.normal(size=(nq, kv_heads * head)) * 0.25).astype(np.float16)
+        kc = (rng.normal(size=(2, block, kv_heads, head)) * 0.25).astype(np.float16)
+        vc = (rng.normal(size=kc.shape) * 0.25).astype(np.float16)
+        table = np.array([[1, 0]], dtype=np.int32)
+        if scale is None:
+            kc[table[0, 0], 5] = np.nan
+        else:
+            kc[:] = np.float16(1e-3)
+            vc[:] = np.float16(0.5)
+        ids = np.full((nq, capacity), -1, dtype=np.int32)
+        counts = np.zeros((nq,), dtype=np.int32)
+        # Row 0: empty -> 0.0
+        counts[0] = 0
+        # Row 1: finite tokens [0, 1, 2]
+        ids[1, :3] = [0, 1, 2]
+        counts[1] = 3
+        # Row 2: includes poisoned token 5
+        ids[2, :3] = [1, 5, 2]
+        counts[2] = 3
+        feeds = dict(
+            q=q,
+            k=k,
+            v=v,
+            kc=kc,
+            vc=vc,
+            cum=np.array([0, nq], np.int32),
+            past=np.array([past], np.int32),
+            table=table,
+            ids=ids,
+            counts=counts,
+            cos=np.ones((past + nq + 4, head // 2), dtype=np.float16),
+            sin=np.zeros((past + nq + 4, head // 2), dtype=np.float16),
+            metadata=np.array([nq, 0, capacity, 0, capacity], dtype=np.int32),
+        )
+        inputs = [
+            _input(name, feeds[name]) if name else ir.Value(name="")
+            for name in (
+                "q",
+                "k",
+                "v",
+                "kc",
+                "vc",
+                "cum",
+                "past",
+                "table",
+                "",
+                "ids",
+                "counts",
+                "",
+                "",
+                "",
+                "cos",
+                "sin",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "metadata",
+            )
+        ]
+        outputs = [_input("out", q), _input("present_k", kc), _input("present_v", vc)]
+        attrs = dict(
+            num_heads=heads,
+            kv_num_heads=kv_heads,
+            attention_mode="selected_only",
+            selected_kv_source="main",
+            is_causal=1,
+            do_rotary=0,
+        )
+        if scale is not None:
+            attrs["scale"] = float(scale)
+        out = _session("SparsePagedAttention", inputs, outputs, attrs).run(None, feeds)[0]
+        np.testing.assert_array_equal(out[0], 0.0)
+        assert np.all(np.isfinite(out[1]))
+        if scale is None:
+            assert np.all(np.isnan(out[2]))
+        else:
+            np.testing.assert_allclose(out[1], np.full(heads * head, 0.5, dtype=np.float16), atol=1e-2)
+
+    # GQA-8 multi-partition (nq=3 -> 10 partitions) and single-partition (nq=17 -> 1 partition)
+    gqa8_env = {
+        "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+        "ORT_MLX_QWEN4_SPARSE_GQA8": "1",
+        "ORT_MLX_QWEN4_SPARSE_PREFILL": "1",
+    }
+    run_nan_case(3, 64, gqa8_env)
+    run_nan_case(17, 64, gqa8_env)
+    run_nan_case(3, 64, gqa8_env, scale=3e38)
+    # sparse_qwen4 fused & two-pass
+    run_nan_case(
+        3,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "1",
+        },
+    )
+    run_nan_case(
+        3,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "0",
+        },
+    )
+
+
+def test_qwen4_qsa_overflow_nan_ordering_and_multichunk(monkeypatch):
+    """Covers: (1) fused QSA capacity overflow falls through to non-fatal contract,
+    (2) QSA NaN score ordering places finite/zero scores ahead of NaN, and
+    (3) multi-chunk QSA score crossing (> 16 MiB score scratch)."""
+    head, heads, ratio, rotary = 128, 4, 4, 64
+
+    def build_qsa(rows, budget, capacity, state, buffer, feeds):
+        in_names = [
+            "query",
+            "key",
+            "qnorm",
+            "knorm",
+            "cos",
+            "sin",
+            "cum",
+            "past",
+            "",
+            "",
+            "",
+            "",
+            "state",
+            "buffer",
+            "",
+            "lengths",
+        ]
+        ins = [_input(name, feeds[name]) if name else ir.Value(name="") for name in in_names]
+        outs = [
+            m.tensor("indices", ir.DataType.INT32, [rows, budget + ratio - 1]),
+            m.tensor("counts", ir.DataType.INT32, [rows]),
+            _input("present", state),
+            _input("tail", buffer),
+            ir.Value(name=""),
+            _input("new_lengths", feeds["lengths"]),
+        ]
+        attrs = dict(
+            policy_mode="qsa",
+            compress_ratio=ratio,
+            state_capacity=capacity,
+            token_budget=budget,
+            epsilon=1e-6,
+        )
+        return _session("PackedSparseAttentionIndexer", ins, outs, attrs)
+
+    # 1. Capacity overflow with fused QSA enabled: must NOT error; must keep state & emit -1 / 0.
+    monkeypatch.setenv("ORT_MLX_QWEN4_FUSED_QSA", "1")
+    cap = 4
+    old, rows, budget = 12, 8, 16  # (12 + 8) // 4 = 5 > capacity=4
+    state_ov = np.ones((1, cap, head), dtype=np.float16)
+    buf_ov = np.zeros((1, 2 * ratio - 1, head), dtype=np.float16)
+    feeds_ov = dict(
+        query=np.zeros((rows, heads * head), dtype=np.float16),
+        key=np.zeros((rows, head), dtype=np.float16),
+        qnorm=np.ones((head,), dtype=np.float16),
+        knorm=np.ones((head,), dtype=np.float16),
+        cos=np.ones((32, rotary), dtype=np.float16),
+        sin=np.zeros((32, rotary), dtype=np.float16),
+        cum=np.array([0, rows], np.int32),
+        past=np.array([old], np.int32),
+        state=state_ov,
+        buffer=buf_ov,
+        lengths=np.array([[old // ratio, old % ratio]], np.int32),
+    )
+    ids_ov, cnt_ov, st_ov, _, len_ov = build_qsa(rows, budget, cap, state_ov, buf_ov, feeds_ov).run(
+        None, feeds_ov
+    )
+    np.testing.assert_array_equal(ids_ov, -1)
+    np.testing.assert_array_equal(cnt_ov, 0)
+    np.testing.assert_array_equal(st_ov, state_ov)
+    np.testing.assert_array_equal(len_ov, [[3, 0]])
+
+    # 2. NaN score ordering: block 0 has NaN, block 1 has 0.0 score, block 2 has positive score.
+    # Budget K=2 blocks -> must select block 2 (positive) then block 1 (zero), NOT block 0 (NaN).
+    old_n, rows_n, budget_n, cap_n = 16, 1, 8, 8  # vis = 4 blocks (0..3), K = 2
+    state_n = np.zeros((1, cap_n, head), dtype=np.float16)
+    state_n[0, 0] = np.nan  # block 0 -> NaN score
+    state_n[0, 1] = 0.0     # block 1 -> 0.0 score
+    state_n[0, 2] = 1.0     # block 2 -> positive score
+    state_n[0, 3] = -1.0    # block 3 -> 0.0 score after ReLU
+    buf_n = np.zeros((1, 2 * ratio - 1, head), dtype=np.float16)
+    feeds_n = dict(
+        query=np.ones((rows_n, heads * head), dtype=np.float16),
+        key=np.zeros((rows_n, head), dtype=np.float16),
+        qnorm=np.ones((head,), dtype=np.float16),
+        knorm=np.ones((head,), dtype=np.float16),
+        cos=np.ones((32, rotary), dtype=np.float16),
+        sin=np.zeros((32, rotary), dtype=np.float16),
+        cum=np.array([0, rows_n], np.int32),
+        past=np.array([old_n], np.int32),
+        state=state_n,
+        buffer=buf_n,
+        lengths=np.array([[old_n // ratio, old_n % ratio]], np.int32),
+    )
+    monkeypatch.setenv("ORT_MLX_QWEN4_FUSED_QSA", "1")
+    ids_f, cnt_f, *_ = build_qsa(rows_n, budget_n, cap_n, state_n, buf_n, feeds_n).run(None, feeds_n)
+    monkeypatch.setenv("ORT_MLX_QWEN4_FUSED_QSA", "0")
+    ids_r, cnt_r, *_ = build_qsa(rows_n, budget_n, cap_n, state_n, buf_n, feeds_n).run(None, feeds_n)
+    np.testing.assert_array_equal(cnt_f, cnt_r)
+    np.testing.assert_array_equal(ids_f, ids_r)
+    # Block 2 (tokens 8..11) first, then block 1 (tokens 4..7), then tail token 16; NaN block 0 excluded.
+    np.testing.assert_array_equal(ids_f[0, :9], [8, 9, 10, 11, 4, 5, 6, 7, 16])
+
+    # 3. Multi-chunk QSA score crossing: blocks=5000 -> max_chunk_rows=838 < rows=900 (2 chunks).
+    rng = np.random.default_rng(4242)
+    old_c, rows_c, budget_c, cap_c = 19100, 900, 16, 5004  # total=20000 -> blocks=5000
+    state_c = (rng.normal(size=(1, cap_c, head)) * 0.25).astype(np.float16)
+    buf_c = np.zeros((1, 2 * ratio - 1, head), dtype=np.float16)
+    feeds_c = dict(
+        query=(rng.normal(size=(rows_c, heads * head)) * 0.25).astype(np.float16),
+        key=(rng.normal(size=(rows_c, head)) * 0.25).astype(np.float16),
+        qnorm=np.ones((head,), dtype=np.float16),
+        knorm=np.ones((head,), dtype=np.float16),
+        cos=np.ones((old_c + rows_c + 4, rotary), dtype=np.float16),
+        sin=np.zeros((old_c + rows_c + 4, rotary), dtype=np.float16),
+        cum=np.array([0, rows_c], np.int32),
+        past=np.array([old_c], np.int32),
+        state=state_c,
+        buffer=buf_c,
+        lengths=np.array([[old_c // ratio, old_c % ratio]], np.int32),
+    )
+    monkeypatch.setenv("ORT_MLX_QWEN4_FUSED_QSA", "1")
+    ids_cf, cnt_cf, *_ = build_qsa(rows_c, budget_c, cap_c, state_c, buf_c, feeds_c).run(None, feeds_c)
+    monkeypatch.setenv("ORT_MLX_QWEN4_FUSED_QSA", "0")
+    ids_cr, cnt_cr, *_ = build_qsa(rows_c, budget_c, cap_c, state_c, buf_c, feeds_c).run(None, feeds_c)
+    np.testing.assert_array_equal(cnt_cf, cnt_cr)
+    # Check rows in both chunk 0 (row 0, row 837) and chunk 1 (row 838, row 899).
+    for r in (0, 837, 838, 899):
+        np.testing.assert_array_equal(ids_cf[r], ids_cr[r])
+
+
+def test_qwen4_nax_sparse_and_qsa_dispatch_trace(tmp_path):
+    """Subprocess ONNXRUNTIME_EP_MLX_TRACE dispatch proof under default env settings
+    for GQA-8 SparsePagedAttention and fused QSA indexer on Metal 4.0 NAX hardware."""
+    import os
+    import subprocess
+    import sys
+
+    if not _ep_and_host_support_metal4_nax():
+        pytest.skip(
+            "Metal 4.0 NAX sparse/QSA trace test requires macOS 26.2+ on Apple M5+ with NAX EP build"
+        )
+
+    trace_path = tmp_path / "qwen4_sparse_trace.json"
+    env = os.environ.copy()
+    env["ONNXRUNTIME_EP_MLX_TRACE"] = str(trace_path)
+    for key in (
+        "ORT_MLX_QWEN4_SPARSE_DIRECT",
+        "ORT_MLX_QWEN4_SPARSE_GQA8",
+        "ORT_MLX_QWEN4_FUSED_QSA",
+    ):
+        env.pop(key, None)
+    test_dirs = [os.path.dirname(__file__), os.path.dirname(os.path.dirname(__file__))]
+    existing_pp = env.get("PYTHONPATH")
+    if existing_pp:
+        test_dirs.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(test_dirs)
+    code = (
+        "import os, numpy as np, onnxruntime as ort, onnx_ir as ir, test_qwen4_sparse as t, _models as m; "
+        "ort.register_execution_provider_library('MLXExecutionProvider', os.environ['ONNXRUNTIME_MLX_EP_LIB']); "
+        "rng = np.random.default_rng(7); "
+        "nq, past, cap, block, h, kv, d = 4, 64, 64, 256, 16, 2, 256; "
+        "q = (rng.normal(size=(nq, h * d)) * 0.25).astype(np.float16); "
+        "k = (rng.normal(size=(nq, kv * d)) * 0.25).astype(np.float16); "
+        "v = (rng.normal(size=(nq, kv * d)) * 0.25).astype(np.float16); "
+        "kc = (rng.normal(size=(2, block, kv, d)) * 0.25).astype(np.float16); "
+        "vc = (rng.normal(size=kc.shape) * 0.25).astype(np.float16); "
+        "ids = np.full((nq, cap), -1, dtype=np.int32); ids[:, :4] = [0, 1, 2, 3]; "
+        "feeds = dict(q=q, k=k, v=v, kc=kc, vc=vc, cum=np.array([0, nq], np.int32), "
+        "past=np.array([past], np.int32), table=np.array([[0, 1]], np.int32), ids=ids, "
+        "counts=np.full((nq,), 4, np.int32), cos=np.ones((80, d // 2), np.float16), "
+        "sin=np.zeros((80, d // 2), np.float16), metadata=np.array([nq, 0, cap, 0, cap], np.int32)); "
+        "names = ('q','k','v','kc','vc','cum','past','table','','ids','counts','','','','cos','sin','','','','','','metadata'); "
+        "ins = [t._input(n, feeds[n]) if n else ir.Value(name='') for n in names]; "
+        "outs = [t._input('out', q), t._input('pk', kc), t._input('pv', vc)]; "
+        "t._session('SparsePagedAttention', ins, outs, dict(num_heads=h, kv_num_heads=kv, "
+        "attention_mode='selected_only', selected_kv_source='main', is_causal=1, do_rotary=0)).run(None, feeds); "
+        "st = (rng.normal(size=(1, 16, 128)) * 0.25).astype(np.float16); "
+        "buf = np.zeros((1, 7, 128), np.float16); "
+        "qf = dict(query=np.ones((4, 512), np.float16), key=np.ones((4, 128), np.float16), "
+        "qnorm=np.ones((128,), np.float16), knorm=np.ones((128,), np.float16), "
+        "cos=np.ones((64, 64), np.float16), sin=np.zeros((64, 64), np.float16), "
+        "cum=np.array([0, 4], np.int32), past=np.array([16], np.int32), state=st, buffer=buf, "
+        "lengths=np.array([[4, 0]], np.int32)); "
+        "qnames = ('query','key','qnorm','knorm','cos','sin','cum','past','','','','','state','buffer','','lengths'); "
+        "qins = [t._input(n, qf[n]) if n else ir.Value(name='') for n in qnames]; "
+        "qouts = [m.tensor('i', ir.DataType.INT32, [4, 19]), m.tensor('c', ir.DataType.INT32, [4]), "
+        "t._input('p', st), t._input('t', buf), ir.Value(name=''), t._input('l', qf['lengths'])]; "
+        "t._session('PackedSparseAttentionIndexer', qins, qouts, dict(policy_mode='qsa', "
+        "compress_ratio=4, state_capacity=16, token_budget=16, epsilon=1e-6)).run(None, qf)"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"trace subprocess failed: {proc.stderr}"
+    trace_text = trace_path.read_text()
+    assert "paged_sparse_gqa8_direct_kv" in trace_text, "expected GQA-8 sparse Metal kernel dispatch"
+    assert "mlx_qwen4_qsa_indexer" in trace_text, "expected fused QSA Metal kernel dispatch"
+
+
+def _ep_and_host_support_metal4_nax() -> bool:
+    """Return True iff the host OS/GPU and built EP binary support Metal 4.0 NAX."""
+    import os
+    import platform
+    import re
+    import subprocess
+
+    ver_str = platform.mac_ver()[0]
+    try:
+        parts = tuple(int(p) for p in ver_str.split(".")[:2])
+    except ValueError:
+        return False
+    if parts < (26, 2):
+        return False
+    ep_lib = os.environ.get("ONNXRUNTIME_MLX_EP_LIB")
+    if not ep_lib or not os.path.isfile(ep_lib):
+        return False
+    with open(ep_lib, "rb") as fh:
+        if b"ort_qwen4_sparse_attn_gqa8_partials" not in fh.read():
+            return False
+    # Probe Apple GPU family/tier directly from IOKit (no dependency on optional Python mlx).
+    try:
+        ioreg = subprocess.run(
+            ["ioreg", "-r", "-c", "AGXAccelerator", "-d", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False
+    match = re.search(r'"MetalPluginClassName"\s*=\s*"AGXG(\d+)([A-Za-z])Device"', ioreg.stdout)
+    if not match:
+        return False
+    gen = int(match.group(1))
+    tier = match.group(2).lower()
+    return gen >= (18 if tier == "p" else 17)
+
+
+def test_qwen4_sparse_attn_repeated_neg_inf_and_post_dot_scale(monkeypatch):
+    """Repeated -inf logits ([-inf, -inf, 0]) and large post-dot scale (q=2, k=0, scale=3e38)
+    must not produce NaN across GQA-8 single/multi-partition and sparse_qwen4 fused/two-pass."""
+    heads, kv_heads, head, block, past = 16, 2, 256, 256, 64
+
+    def run_case(nq, capacity, env_overrides):
+        for k_env, v_env in env_overrides.items():
+            monkeypatch.setenv(k_env, v_env)
+        q = np.full((nq, heads * head), 2.0, dtype=np.float16)
+        k = np.zeros((nq, kv_heads * head), dtype=np.float16)
+        v = np.zeros((nq, kv_heads * head), dtype=np.float16)
+        kc = np.zeros((2, block, kv_heads, head), dtype=np.float16)
+        vc = np.zeros((2, block, kv_heads, head), dtype=np.float16)
+        table = np.array([[1, 0]], dtype=np.int32)
+        # Slots 0, 1: k=-1 -> (q.k)*3e38 = -inf; Slot 2: k=0 -> (q.k)*3e38 = 0.0 (would be NaN if q*scale first!).
+        kc[table[0, 0], 0] = np.float16(-1.0)
+        kc[table[0, 0], 1] = np.float16(-1.0)
+        vc[table[0, 0], 0] = np.float16(-2.0)
+        vc[table[0, 0], 1] = np.float16(-3.0)
+        kc[table[0, 0], 2] = np.float16(0.0)
+        vc[table[0, 0], 2] = np.float16(0.75)
+
+        ids = np.full((nq, capacity), -1, dtype=np.int32)
+        counts = np.zeros((nq,), dtype=np.int32)
+        # Row 0: same-partition repeated -inf followed by 0.0 -> [0, 1, 2]
+        ids[0, :3] = [0, 1, 2]
+        counts[0] = 3
+        # Row 1: multi-partition spread (8 -inf tokens in oct 0, finite token 2 in oct 1)
+        ids[1, :8] = [0, 1, 0, 1, 0, 1, 0, 1]
+        ids[1, 8] = 2
+        counts[1] = 9
+
+        feeds = dict(
+            q=q,
+            k=k,
+            v=v,
+            kc=kc,
+            vc=vc,
+            cum=np.array([0, nq], np.int32),
+            past=np.array([past], np.int32),
+            table=table,
+            ids=ids,
+            counts=counts,
+            cos=np.ones((past + nq + 4, head // 2), np.float16),
+            sin=np.zeros((past + nq + 4, head // 2), np.float16),
+            metadata=np.array([nq, 0, capacity, 0, capacity], np.int32),
+        )
+        names = (
+            "q",
+            "k",
+            "v",
+            "kc",
+            "vc",
+            "cum",
+            "past",
+            "table",
+            "",
+            "ids",
+            "counts",
+            "",
+            "",
+            "",
+            "cos",
+            "sin",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "metadata",
+        )
+        inputs = [_input(n, feeds[n]) if n else ir.Value(name="") for n in names]
+        outputs = [_input("out", q), _input("pk", kc), _input("pv", vc)]
+        attrs = dict(
+            num_heads=heads,
+            kv_num_heads=kv_heads,
+            attention_mode="selected_only",
+            selected_kv_source="main",
+            is_causal=1,
+            do_rotary=0,
+            scale=3e38,
+        )
+        out = _session("SparsePagedAttention", inputs, outputs, attrs).run(None, feeds)[0]
+        expected = np.full(heads * head, 0.75, dtype=np.float16)
+        np.testing.assert_allclose(out[0], expected, atol=1e-2)
+        np.testing.assert_allclose(out[1], expected, atol=1e-2)
+
+    gqa8_env = {
+        "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+        "ORT_MLX_QWEN4_SPARSE_GQA8": "1",
+        "ORT_MLX_QWEN4_SPARSE_PREFILL": "1",
+    }
+    run_case(3, 64, gqa8_env)
+    run_case(17, 64, gqa8_env)
+    run_case(
+        3,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "1",
+        },
+    )
+    run_case(
+        3,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "0",
+        },
+    )
+
+
+def test_qwen4_qsa_rope_bounds_error_when_past_plus_rows_exceeds_cos_cache(monkeypatch):
+    """Fused QSA must reject past + rows > cos_cache.shape[0] instead of silently clamping."""
+    heads, head, rotary, ratio, cap, budget = 4, 128, 64, 4, 8, 8
+    old, rows, positions = 4, 4, 6  # past + rows = 8 > positions = 6
+    state = np.zeros((1, cap, head), dtype=np.float16)
+    buf = np.zeros((1, 2 * ratio - 1, head), dtype=np.float16)
+    feeds = dict(
+        query=np.zeros((rows, heads * head), dtype=np.float16),
+        key=np.zeros((rows, head), dtype=np.float16),
+        qnorm=np.ones((head,), dtype=np.float16),
+        knorm=np.ones((head,), dtype=np.float16),
+        cos=np.ones((positions, rotary), dtype=np.float16),
+        sin=np.zeros((positions, rotary), dtype=np.float16),
+        cum=np.array([0, rows], np.int32),
+        past=np.array([old], np.int32),
+        state=state,
+        buffer=buf,
+        lengths=np.array([[old // ratio, old % ratio]], np.int32),
+    )
+    in_names = [
+        "query",
+        "key",
+        "qnorm",
+        "knorm",
+        "cos",
+        "sin",
+        "cum",
+        "past",
+        "",
+        "",
+        "",
+        "",
+        "state",
+        "buffer",
+        "",
+        "lengths",
+    ]
+    attrs = dict(
+        policy_mode="qsa",
+        compress_ratio=ratio,
+        state_capacity=cap,
+        token_budget=budget,
+        epsilon=1e-6,
+    )
+    for fused in ("1", "0"):
+        ins = [_input(name, feeds[name]) if name else ir.Value(name="") for name in in_names]
+        outs = [
+            m.tensor("indices", ir.DataType.INT32, [rows, budget + ratio - 1]),
+            m.tensor("counts", ir.DataType.INT32, [rows]),
+            _input("present", state),
+            _input("tail", buf),
+            ir.Value(name=""),
+            _input("new_lengths", feeds["lengths"]),
+        ]
+        monkeypatch.setenv("ORT_MLX_QWEN4_FUSED_QSA", fused)
+        with pytest.raises(Exception, match="RoPE cache positions"):
+            _session("PackedSparseAttentionIndexer", ins, outs, attrs).run(None, feeds)
+
+
+def test_qwen4_sparse_attn_nonfinite_and_empty_edge_cases(monkeypatch):
+    """Verify sparse attention edge-case semantics across GQA-8 (nq=4, nq=17) and sparse_qwen4
+    (fused and two-pass):
+    - Row 0: empty selection (count=0) -> 0.0
+    - Row 1: nonempty all -inf scores -> NaN (0/0)
+    - Row 2: +inf score via finite overflow (q=2, k=1, scale=3e38) -> NaN
+    - Row 3: zero-mass partition with -inf score and +inf value merged with finite partition -> NaN
+    """
+    heads, kv_heads, head, block, past = 16, 2, 256, 256, 64
+
+    def run_case(nq, capacity, env_overrides):
+        for k_env, v_env in env_overrides.items():
+            monkeypatch.setenv(k_env, v_env)
+        q = np.full((nq, heads * head), 2.0, dtype=np.float16)
+        k = np.zeros((nq, kv_heads * head), dtype=np.float16)
+        v = np.zeros((nq, kv_heads * head), dtype=np.float16)
+        kc = np.zeros((2, block, kv_heads, head), dtype=np.float16)
+        vc = np.zeros((2, block, kv_heads, head), dtype=np.float16)
+        table = np.array([[1, 0]], dtype=np.int32)
+        # Slot 0: k=-1 -> score = -inf, v = 1.0
+        kc[table[0, 0], 0] = np.float16(-1.0)
+        vc[table[0, 0], 0] = np.float16(1.0)
+        # Slot 1: k=+1 -> score = +inf, v = 0.5
+        kc[table[0, 0], 1] = np.float16(1.0)
+        vc[table[0, 0], 1] = np.float16(0.5)
+        # Slot 2: k=0 -> score = 0.0, v = 0.75
+        kc[table[0, 0], 2] = np.float16(0.0)
+        vc[table[0, 0], 2] = np.float16(0.75)
+        # Slot 3: k=-1 -> score = -inf, v = +inf (0 * inf = NaN)
+        kc[table[0, 0], 3] = np.float16(-1.0)
+        vc[table[0, 0], 3] = np.float16(np.inf)
+
+        ids = np.full((nq, capacity), -1, dtype=np.int32)
+        counts = np.zeros((nq,), dtype=np.int32)
+        # Row 0: empty selection
+        counts[0] = 0
+        # Row 1: nonempty all -inf scores
+        ids[1, :2] = [0, 0]
+        counts[1] = 2
+        # Row 2: +inf score via finite overflow
+        ids[2, :2] = [1, 2]
+        counts[2] = 2
+        # Row 3: finite-v -inf at j=0, +inf-v -inf at j=1..7, finite score+v at j=8.
+        # In both contiguous-8 (GQA-8) and strided-8/32 (sparse_qwen4) partitionings, the
+        # finite-mass partition has purely finite values while another zero-mass partition has 0*inf.
+        ids[3, :8] = [0] + [3] * 7
+        ids[3, 8] = 2
+        counts[3] = 9
+
+        feeds = dict(
+            q=q,
+            k=k,
+            v=v,
+            kc=kc,
+            vc=vc,
+            cum=np.array([0, nq], np.int32),
+            past=np.array([past], np.int32),
+            table=table,
+            ids=ids,
+            counts=counts,
+            cos=np.ones((past + nq + 4, head // 2), np.float16),
+            sin=np.zeros((past + nq + 4, head // 2), np.float16),
+            metadata=np.array([nq, 0, capacity, 0, capacity], np.int32),
+        )
+        names = (
+            "q",
+            "k",
+            "v",
+            "kc",
+            "vc",
+            "cum",
+            "past",
+            "table",
+            "",
+            "ids",
+            "counts",
+            "",
+            "",
+            "",
+            "cos",
+            "sin",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "metadata",
+        )
+        inputs = [_input(n, feeds[n]) if n else ir.Value(name="") for n in names]
+        outputs = [_input("out", q), _input("pk", kc), _input("pv", vc)]
+        attrs = dict(
+            num_heads=heads,
+            kv_num_heads=kv_heads,
+            attention_mode="selected_only",
+            selected_kv_source="main",
+            is_causal=1,
+            do_rotary=0,
+            scale=3e38,
+        )
+        out = _session("SparsePagedAttention", inputs, outputs, attrs).run(None, feeds)[0]
+        np.testing.assert_array_equal(out[0], np.zeros(heads * head, dtype=np.float16))
+        assert np.all(np.isnan(out[1])), "nonempty all -inf selection must return NaN"
+        assert np.all(np.isnan(out[2])), "+inf score via finite overflow must return NaN"
+        assert np.all(np.isnan(out[3])), "zero-mass partition 0*inf must propagate NaN across merge"
+
+    gqa8_env = {
+        "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+        "ORT_MLX_QWEN4_SPARSE_GQA8": "1",
+        "ORT_MLX_QWEN4_SPARSE_PREFILL": "1",
+    }
+    run_case(4, 64, gqa8_env)
+    run_case(17, 64, gqa8_env)
+    run_case(
+        4,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "1",
+        },
+    )
+    run_case(
+        4,
+        2051,
+        {
+            "ORT_MLX_QWEN4_SPARSE_DIRECT": "1",
+            "ORT_MLX_QWEN4_SPARSE_GQA8": "0",
+            "ORT_MLX_QWEN4_SPARSE_FUSED": "0",
+        },
+    )
 
 
 

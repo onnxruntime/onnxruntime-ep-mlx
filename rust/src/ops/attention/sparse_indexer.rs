@@ -239,7 +239,8 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         .unwrap_or((head as f32).sqrt().recip());
     let mut updates = None;
     let mut capture_counts = Vec::new();
-    if present(n, 16) {
+    let has_capture = present(n, 16);
+    if has_capture {
         let active = read_int_input(ctx, &n.inputs[17])?;
         capture_counts = read_int_input(ctx, &n.inputs[16])?;
         if active.len() != 1 || capture_counts.len() != past.len() {
@@ -248,6 +249,112 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         if active[0] == 0 {
             capture_counts.fill(0);
         }
+    }
+
+    // Wave 2G-2b: Fused Metal 4.0 QSA indexer + in-place rank-3 state patching.
+    let single_row_count = if batch == 1 { cum[1] - cum[0] } else { 0 };
+    let fused_total_in_capacity = batch == 1
+        && past[0] >= 0
+        && single_row_count > 0
+        && lengths.len() >= 2
+        && lengths[0] == past[0] / i64::from(ratio)
+        && lengths[1] == past[0] % i64::from(ratio)
+        && past[0].checked_add(single_row_count).is_some_and(|t| {
+            t < i64::from(i32::MAX)
+                && t <= i64::from(positions)
+                && t / i64::from(ratio) <= i64::from(state_capacity)
+        });
+    let use_fused_qsa = fused_total_in_capacity
+        && tokens > 0
+        && head == 128
+        && heads == 4
+        && ratio == 4
+        && rotary == 64
+        && scale > 0.0
+        && budget >= ratio
+        && budget % ratio == 0
+        && (budget / ratio) <= 1024
+        && ctx.dtype_of(query) == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(key) == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(q_norm) == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(k_norm) == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(cos) == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(sin) == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(state) == mlx::mlx_dtype__MLX_FLOAT16
+        && ctx.dtype_of(pending) == mlx::mlx_dtype__MLX_FLOAT16
+        && crate::ops::packed_matmul::supports_nax_matmul(ctx)
+        && std::env::var("ORT_MLX_QWEN4_FUSED_QSA")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+    if use_fused_qsa {
+        let old = past[0] as i32;
+        let rows = single_row_count as i32;
+        let total = old + rows;
+        let old_blocks = old / ratio;
+        let blocks = total / ratio;
+        let closed = blocks - old_blocks;
+        let tail = total % ratio;
+        let cap_len = if has_capture { capture.max(0) } else { 0 };
+        let cap_count = if has_capture {
+            capture_counts[0].clamp(0, i64::from(rows.min(cap_len))) as i32
+        } else {
+            0
+        };
+        ctx.mark_fast("mlx_qwen4_qsa_indexer");
+        let [indices, counts, stored_keys, new_pending, fused_updates] =
+            crate::ops::paged_attention::qwen4_qsa_indexer(
+                ctx,
+                query,
+                key,
+                q_norm,
+                k_norm,
+                cos,
+                sin,
+                state,
+                pending,
+                rows as u32,
+                old as u32,
+                positions as u32,
+                (budget / ratio) as u32,
+                (budget + ratio - 1) as u32,
+                cap_len as u32,
+                cap_count as u32,
+                epsilon,
+                scale,
+            )?;
+        let state_out = if ctx.can_skip_scattered_cache(&n.inputs[12], n.outputs.get(2))? {
+            let patch_rows: Vec<usize> = (old_blocks as usize..blocks as usize).collect();
+            ctx.write_back_input_patches(
+                &n.inputs[12],
+                state,
+                stored_keys,
+                &patch_rows,
+                n.outputs.get(2),
+            )?
+        } else if closed > 0 {
+            let stored_3d = ctx.reshape(stored_keys, &[1, closed, head])?;
+            ctx.slice_update(state, stored_3d, &[0, old_blocks, 0], &[1, blocks, head])?
+        } else {
+            state
+        };
+        let out_lengths = i32_host_array(ctx, &[blocks, tail]);
+        let out_lengths = ctx.reshape(out_lengths, &[1, 2])?;
+        for (out, value) in [
+            (0, indices),
+            (1, counts),
+            (2, state_out),
+            (3, new_pending),
+            (5, out_lengths),
+        ] {
+            ctx.bind(&n.outputs[out], value);
+        }
+        if has_capture {
+            ctx.bind(&n.outputs[6], fused_updates);
+        }
+        return Ok(());
+    }
+
+    if has_capture {
         updates = Some(ctx.zeros(&[batch, capture, head], ctx.dtype_of(key))?);
     }
     let mut out_lengths = Vec::with_capacity(lengths.len());

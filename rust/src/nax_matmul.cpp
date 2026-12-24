@@ -69,8 +69,20 @@ struct NaxQwen4QMoEParams {
   uint32_t _pad;
 };
 
+struct CopyStrided4F16Params {
+  uint32_t d1;
+  uint32_t d2;
+  uint32_t d3;
+  uint32_t _pad;
+  int64_t base_byte_offset;
+  int64_t s1;
+  int64_t s2;
+  int64_t s3;
+};
+
 struct NaxMatMulPipelines {
   MTL::ComputePipelineState* copy_bytes = nullptr;
+  MTL::ComputePipelineState* copy_strided4_f16 = nullptr;
   // Cooperative threadgroup-staged standard-INT4 NAX decode (KS=8, double-buffered):
   //   ks8p:      K_BLK=8  (9.0 KB smem, 16B coalesced loads; optimal for N < 32768)
   //   ks8_k16v2: K_BLK=16 (18 KB smem, 32B dual-uint4 loads; optimal for wide N >= 32768)
@@ -116,6 +128,16 @@ struct NaxQMoEPipelines {
   MTL::ComputePipelineState* qmoe_reduce8 = nullptr;
 };
 
+struct NaxQwen4SparsePipelines {
+  // GQA-8 SparsePagedAttention and fused QSA PackedSparseAttentionIndexer.
+  MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_partials = nullptr;
+  MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_reduce = nullptr;
+  MTL::ComputePipelineState* qwen4_qsa_prep_keys = nullptr;
+  MTL::ComputePipelineState* qwen4_qsa_prep_queries = nullptr;
+  MTL::ComputePipelineState* qwen4_qsa_score = nullptr;
+  MTL::ComputePipelineState* qwen4_qsa_topk_expand = nullptr;
+};
+
 MTL::Library* load_nax_matmul_library(mx::metal::Device& device) {
   static const auto library = [&device] {
     auto data = dispatch_data_create(
@@ -145,6 +167,7 @@ const NaxMatMulPipelines& load_nax_matmul_pipelines(mx::metal::Device& device) {
       return k;
     };
     p.copy_bytes = req("ort_mlx_nax_copy_bytes");
+    p.copy_strided4_f16 = req("ort_mlx_copy_strided4_f16");
     p.std_int4_ks8p_m8 = req("ort_mlx_nax_std_int4_coop_ks8_k8p_m8");
     p.std_int4_ks8p_m16 = req("ort_mlx_nax_std_int4_coop_ks8_k8p_m16");
     p.std_int4_ks8p_unaligned_m8 = req("ort_mlx_nax_std_int4_coop_ks8_k8p_unaligned_m8");
@@ -200,6 +223,30 @@ const NaxQMoEPipelines& load_nax_qmoe_pipelines(mx::metal::Device& device) {
     p.qmoe_fc2_bm16 = req("ort_qwen4_qmoe_nax_fc2_weighted_bm16");
     p.qmoe_fc2_bm32 = req("ort_qwen4_qmoe_nax_fc2_weighted_bm32");
     p.qmoe_reduce8 = req("ort_qwen4_qmoe_reduce8");
+    return p;
+  }();
+  return pipelines;
+}
+
+// Qwen4 sparse attention and QSA pipelines are loaded lazily on first use.
+const NaxQwen4SparsePipelines& load_nax_qwen4_sparse_pipelines(mx::metal::Device& device) {
+  static const NaxQwen4SparsePipelines pipelines = [&device] {
+    auto* lib = load_nax_matmul_library(device);
+    NaxQwen4SparsePipelines p;
+    auto req = [&](const char* name) {
+      auto* k = device.get_kernel(name, lib);
+      if (!k) {
+        throw std::runtime_error(
+            std::string("Failed to resolve NAX Qwen4 sparse kernel: ") + name);
+      }
+      return k;
+    };
+    p.qwen4_sparse_attn_gqa8_partials = req("ort_qwen4_sparse_attn_gqa8_partials");
+    p.qwen4_sparse_attn_gqa8_reduce = req("ort_qwen4_sparse_attn_gqa8_reduce");
+    p.qwen4_qsa_prep_keys = req("ort_qwen4_qsa_prep_keys");
+    p.qwen4_qsa_prep_queries = req("ort_qwen4_qsa_prep_queries");
+    p.qwen4_qsa_score = req("ort_qwen4_qsa_score");
+    p.qwen4_qsa_topk_expand = req("ort_qwen4_qsa_topk_expand");
     return p;
   }();
   return pipelines;
@@ -734,6 +781,388 @@ class NaxQwen4QMoE : public mx::Primitive {
   }
 };
 
+struct Qwen4SparseAttnParams {
+  int32_t past;
+  uint32_t nq;
+  uint32_t block_size;
+  uint32_t capacity;
+  float scale;
+  uint32_t partitions;
+  uint32_t q_head_stride4;
+  uint32_t q_row_stride4;
+  uint32_t k_head_stride4;
+  uint32_t k_row_stride4;
+  uint32_t v_head_stride4;
+  uint32_t v_row_stride4;
+};
+
+class Qwen4SparseAttnGqa8Prim : public mx::Primitive {
+ public:
+  Qwen4SparseAttnGqa8Prim(
+      mx::Stream stream,
+      int32_t past,
+      uint32_t nq,
+      uint32_t block_size,
+      uint32_t capacity,
+      float scale)
+      : Primitive(stream),
+        past_(past),
+        nq_(nq),
+        block_size_(block_size),
+        capacity_(capacity),
+        scale_(scale) {}
+
+  const char* name() const override { return "OrtMlxQwen4SparseAttnGqa8"; }
+
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* o = dynamic_cast<const Qwen4SparseAttnGqa8Prim*>(&other);
+    return o != nullptr && past_ == o->past_ && nq_ == o->nq_ &&
+        block_size_ == o->block_size_ && capacity_ == o->capacity_ && scale_ == o->scale_;
+  }
+
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>&) override {
+    return {mx::Shape{static_cast<int>(nq_), 16 * 256}};
+  }
+
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4SparseAttnGqa8 only supports Metal GPU");
+  }
+
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    if (nq_ == 0) return;
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& sparse_pipelines = load_nax_qwen4_sparse_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    auto align256 = [](size_t x) { return (x + 255u) & ~size_t(255u); };
+
+    // inputs: 0=q [1,16,nq,256], 1=k_cache, 2=v_cache, 3=table, 4=new_k, 5=new_v, 6=ids, 7=counts
+    auto prep_strided4_gpu = [&](const mx::array& a, bool& copied) -> mx::array {
+      if (a.ndim() == 4 && a.strides(3) == 1 && a.strides(1) >= 0 && a.strides(2) >= 0 &&
+          (a.strides(1) % 4) == 0 && (a.strides(2) % 4) == 0 && is_aligned(a, 8)) {
+        return a;
+      }
+      mx::array tmp(a.shape(), mx::float16, nullptr, {});
+      tmp.set_data(mx::allocator::malloc(tmp.nbytes()));
+      encoder.add_temporary(tmp);
+      const uint32_t d1 = static_cast<uint32_t>(a.shape(1));
+      const uint32_t d2 = static_cast<uint32_t>(a.shape(2));
+      const uint32_t d3 = static_cast<uint32_t>(a.shape(3));
+      const uint32_t total = d1 * d2 * d3;
+      if (total > 0) {
+        CopyStrided4F16Params cp{};
+        cp.d1 = d1;
+        cp.d2 = d2;
+        cp.d3 = d3;
+        cp.base_byte_offset = static_cast<int64_t>(a.offset());
+        cp.s1 = static_cast<int64_t>(a.strides(1));
+        cp.s2 = static_cast<int64_t>(a.strides(2));
+        cp.s3 = static_cast<int64_t>(a.strides(3));
+        encoder.set_compute_pipeline_state(pipelines.copy_strided4_f16);
+        encoder.set_input_array(a, 0, -static_cast<int64_t>(a.offset()));
+        encoder.set_output_array(tmp, 1);
+        encoder.set_bytes(cp, 2);
+        const size_t groups = (static_cast<size_t>(total) + 255u) / 256u;
+        encoder.dispatch_threadgroups({groups, 1, 1}, {256, 1, 1});
+        copied = true;
+      }
+      return tmp;
+    };
+
+    bool c0 = false, c1 = false, c2 = false, c3 = false, c4 = false, c5 = false, c6 = false,
+         c7 = false;
+    auto q_in = prep_strided4_gpu(inputs[0], c0);
+    auto kc = materialize_aligned(encoder, pipelines, inputs[1], 8, c1);
+    auto vc = materialize_aligned(encoder, pipelines, inputs[2], 8, c2);
+    auto tb = materialize_aligned(encoder, pipelines, inputs[3], 4, c3);
+    auto nk_in = prep_strided4_gpu(inputs[4], c4);
+    auto nv_in = prep_strided4_gpu(inputs[5], c5);
+    auto ids = materialize_aligned(encoder, pipelines, inputs[6], 4, c6);
+    auto cnt = materialize_aligned(encoder, pipelines, inputs[7], 4, c7);
+    if (c0 || c1 || c2 || c3 || c4 || c5 || c6 || c7) {
+      encoder.barrier();
+    }
+
+    const uint32_t partitions = (nq_ <= 8u) ? 10u : ((nq_ <= 16u) ? 4u : 1u);
+    Qwen4SparseAttnParams p{};
+    p.past = past_;
+    p.nq = nq_;
+    p.block_size = block_size_;
+    p.capacity = capacity_;
+    p.scale = scale_;
+    p.partitions = partitions;
+    p.q_head_stride4 = static_cast<uint32_t>(q_in.strides(1) / 4);
+    p.q_row_stride4 = static_cast<uint32_t>(q_in.strides(2) / 4);
+    p.k_head_stride4 = static_cast<uint32_t>(nk_in.strides(1) / 4);
+    p.k_row_stride4 = static_cast<uint32_t>(nk_in.strides(2) / 4);
+    p.v_head_stride4 = static_cast<uint32_t>(nv_in.strides(1) / 4);
+    p.v_row_stride4 = static_cast<uint32_t>(nv_in.strides(2) / 4);
+
+    if (partitions == 1u) {
+      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_sparse_attn_gqa8_partials);
+      encoder.set_input_array(q_in, 0);
+      encoder.set_input_array(kc, 1);
+      encoder.set_input_array(vc, 2);
+      encoder.set_input_array(tb, 3);
+      encoder.set_input_array(nk_in, 4);
+      encoder.set_input_array(nv_in, 5);
+      encoder.set_input_array(ids, 6);
+      encoder.set_input_array(cnt, 7);
+      encoder.set_output_array(out, 8);
+      encoder.set_output_array(out, 9);
+      encoder.set_output_array(out, 10);
+      encoder.set_output_array(out, 11);
+      encoder.set_bytes(p, 12);
+      encoder.dispatch_threadgroups({2u, nq_, 1u}, {256u, 1u, 1u});
+      return;
+    }
+
+    const size_t n_parts = static_cast<size_t>(16u) * nq_ * partitions;
+    const size_t off_partials = 0u;
+    const size_t off_sums = align256(off_partials + n_parts * 256u * sizeof(float));
+    const size_t off_max = align256(off_sums + n_parts * sizeof(float));
+    const size_t total_bytes = align256(off_max + n_parts * sizeof(float));
+    if (total_bytes > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      throw std::overflow_error("Qwen4SparseAttnGqa8 scratch size exceeds INT_MAX");
+    }
+
+    mx::array scratch(mx::Shape{static_cast<int>(total_bytes)}, mx::uint8, nullptr, {});
+    scratch.set_data(mx::allocator::malloc(total_bytes));
+    encoder.add_temporary(scratch);
+
+    encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_sparse_attn_gqa8_partials);
+    encoder.set_input_array(q_in, 0);
+    encoder.set_input_array(kc, 1);
+    encoder.set_input_array(vc, 2);
+    encoder.set_input_array(tb, 3);
+    encoder.set_input_array(nk_in, 4);
+    encoder.set_input_array(nv_in, 5);
+    encoder.set_input_array(ids, 6);
+    encoder.set_input_array(cnt, 7);
+    encoder.set_output_array(scratch, 8, off_partials);
+    encoder.set_output_array(scratch, 9, off_sums);
+    encoder.set_output_array(scratch, 10, off_max);
+    encoder.set_output_array(out, 11);
+    encoder.set_bytes(p, 12);
+    encoder.dispatch_threadgroups({2u, nq_, partitions}, {256u, 1u, 1u});
+    encoder.barrier();
+
+    encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_sparse_attn_gqa8_reduce);
+    encoder.set_input_array(scratch, 0, off_partials);
+    encoder.set_input_array(scratch, 1, off_sums);
+    encoder.set_input_array(scratch, 2, off_max);
+    encoder.set_output_array(out, 3);
+    encoder.set_bytes(p, 4);
+    encoder.dispatch_threadgroups({16u, nq_, 1u}, {64u, 1u, 1u});
+  }
+
+ private:
+  int32_t past_;
+  uint32_t nq_;
+  uint32_t block_size_;
+  uint32_t capacity_;
+  float scale_;
+};
+
+// Wave 2G-2b: Fused QSA PackedSparseAttentionIndexer primitive.
+struct Qwen4QsaIndexerParams {
+  uint32_t rows;
+  uint32_t row_offset;
+  uint32_t chunk_rows;
+  uint32_t old_len;
+  uint32_t old_blocks;
+  uint32_t old_tail;
+  uint32_t blocks;
+  uint32_t closed;
+  uint32_t new_tail;
+  uint32_t pending_cap;
+  uint32_t positions;
+  uint32_t budget_blocks;
+  uint32_t width;
+  uint32_t capture;
+  uint32_t capture_count;
+  float epsilon;
+  float scale;
+};
+
+class Qwen4QsaIndexerPrim final : public mx::Primitive {
+ public:
+  Qwen4QsaIndexerPrim(mx::Stream stream, Qwen4QsaIndexerParams params)
+      : mx::Primitive(stream), params_(params) {}
+
+  const char* name() const override { return "OrtMlxQwen4QsaIndexer"; }
+
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>&) override {
+    return {
+        mx::Shape{static_cast<int>(params_.rows), static_cast<int>(params_.width)},
+        mx::Shape{static_cast<int>(params_.rows)},
+        mx::Shape{static_cast<int>(params_.closed), 128},
+        mx::Shape{1, static_cast<int>(params_.pending_cap), 128},
+        mx::Shape{1, static_cast<int>(params_.capture), 128},
+    };
+  }
+
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* o = dynamic_cast<const Qwen4QsaIndexerPrim*>(&other);
+    return o != nullptr &&
+           params_.rows == o->params_.rows &&
+           params_.old_len == o->params_.old_len &&
+           params_.blocks == o->params_.blocks &&
+           params_.pending_cap == o->params_.pending_cap &&
+           params_.positions == o->params_.positions &&
+           params_.budget_blocks == o->params_.budget_blocks &&
+           params_.width == o->params_.width &&
+           params_.capture == o->params_.capture &&
+           params_.capture_count == o->params_.capture_count &&
+           params_.epsilon == o->params_.epsilon &&
+           params_.scale == o->params_.scale;
+  }
+
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("Qwen4QsaIndexer is Metal GPU-only");
+  }
+
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override {
+    const auto& query = inputs[0];
+    const auto& key = inputs[1];
+    const auto& q_norm = inputs[2];
+    const auto& k_norm = inputs[3];
+    const auto& cos_buf = inputs[4];
+    const auto& sin_buf = inputs[5];
+    const auto& state = inputs[6];
+    const auto& pending = inputs[7];
+
+    auto& ids = outputs[0];
+    auto& counts = outputs[1];
+    auto& stored_keys = outputs[2];
+    auto& new_pending = outputs[3];
+    auto& updates = outputs[4];
+
+    for (auto& out : outputs) {
+      out.set_data(mx::allocator::malloc(out.nbytes()));
+    }
+    if (params_.rows == 0u) {
+      return;
+    }
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    const auto& pipelines = load_nax_matmul_pipelines(device);
+    const auto& sparse_pipelines = load_nax_qwen4_sparse_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    bool c0 = false, c1 = false, c2 = false, c3 = false;
+    bool c4 = false, c5 = false, c6 = false, c7 = false;
+    auto q_al = materialize_aligned(encoder, pipelines, query, 8, c0);
+    auto k_al = materialize_aligned(encoder, pipelines, key, 8, c1);
+    auto qn_al = materialize_aligned(encoder, pipelines, q_norm, 8, c2);
+    auto kn_al = materialize_aligned(encoder, pipelines, k_norm, 8, c3);
+    auto cos_al = materialize_aligned(encoder, pipelines, cos_buf, 8, c4);
+    auto sin_al = materialize_aligned(encoder, pipelines, sin_buf, 8, c5);
+    auto st_al = materialize_aligned(encoder, pipelines, state, 8, c6);
+    auto pend_al = materialize_aligned(encoder, pipelines, pending, 8, c7);
+    if (c0 || c1 || c2 || c3 || c4 || c5 || c6 || c7) {
+      encoder.barrier();
+    }
+
+    Qwen4QsaIndexerParams p = params_;
+    auto& stored_bind = (stored_keys.nbytes() > 0) ? stored_keys : new_pending;
+    auto& updates_bind = (updates.nbytes() > 0) ? updates : new_pending;
+
+    // 1. Key pooling + RMSNorm + RoPE + pending + updates
+    encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_prep_keys);
+    encoder.set_input_array(k_al, 0);
+    encoder.set_input_array(kn_al, 1);
+    encoder.set_input_array(cos_al, 2);
+    encoder.set_input_array(sin_al, 3);
+    encoder.set_input_array(pend_al, 4);
+    encoder.set_output_array(stored_bind, 5);
+    encoder.set_output_array(new_pending, 6);
+    encoder.set_output_array(updates_bind, 7);
+    encoder.set_bytes(p, 8);
+    encoder.dispatch_threadgroups({p.closed + 1u, 1u, 1u}, {32u, 1u, 1u});
+
+    const uint32_t max_visible = (p.old_len + p.rows) >> 2u;
+    const bool need_score = (p.blocks > 0u) && (max_visible > 0u);
+    if (!need_score) {
+      p.row_offset = 0u;
+      p.chunk_rows = p.rows;
+      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_topk_expand);
+      encoder.set_input_array(new_pending, 0);
+      encoder.set_output_array(ids, 1);
+      encoder.set_output_array(counts, 2);
+      encoder.set_bytes(p, 3);
+      encoder.dispatch_threadgroups({p.rows, 1u, 1u}, {256u, 1u, 1u});
+      return;
+    }
+
+    // Cap scores scratch at <= 16 MiB across 4K-260K prefill & decode.
+    const uint32_t max_chunk_rows =
+        std::max<uint32_t>(1u, std::min<uint32_t>(p.rows, (4u * 1024u * 1024u) / std::max<uint32_t>(1u, p.blocks)));
+    const size_t q_rot_bytes = static_cast<size_t>(p.rows) * 4u * 128u * sizeof(float);
+    const size_t scores_bytes = static_cast<size_t>(max_chunk_rows) * p.blocks * sizeof(float);
+    const size_t off_scores = (q_rot_bytes + 255u) & ~size_t(255u);
+    const size_t total_scratch = off_scores + scores_bytes;
+    if (total_scratch < off_scores ||
+        total_scratch > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      throw std::overflow_error("Qwen4QsaIndexer scratch size exceeds INT_MAX");
+    }
+    mx::array scratch(
+        mx::allocator::malloc(total_scratch),
+        mx::Shape{static_cast<int>(total_scratch)},
+        mx::uint8);
+    encoder.add_temporary(scratch);
+
+    // 2. Query RMSNorm + RoPE (all rows)
+    encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_prep_queries);
+    encoder.set_input_array(q_al, 0);
+    encoder.set_input_array(qn_al, 1);
+    encoder.set_input_array(cos_al, 2);
+    encoder.set_input_array(sin_al, 3);
+    encoder.set_output_array(scratch, 4, 0);
+    encoder.set_bytes(p, 5);
+    encoder.dispatch_threadgroups({p.rows, 1u, 1u}, {128u, 1u, 1u});
+    encoder.barrier();
+
+    // 3 & 4. Score + Radix Top-K Expand in bounded row chunks
+    const uint32_t block_tgs = (p.blocks + 7u) / 8u;
+    for (uint32_t r_off = 0u; r_off < p.rows; r_off += max_chunk_rows) {
+      const uint32_t r_cnt = std::min<uint32_t>(max_chunk_rows, p.rows - r_off);
+      p.row_offset = r_off;
+      p.chunk_rows = r_cnt;
+
+      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_score);
+      encoder.set_input_array(scratch, 0, 0);
+      encoder.set_input_array(st_al, 1);
+      encoder.set_input_array(stored_bind, 2);
+      encoder.set_output_array(scratch, 3, off_scores);
+      encoder.set_bytes(p, 4);
+      encoder.dispatch_threadgroups({block_tgs, (r_cnt + 7u) / 8u, 1u}, {256u, 1u, 1u});
+      encoder.barrier();
+
+      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_topk_expand);
+      encoder.set_input_array(scratch, 0, off_scores);
+      encoder.set_output_array(ids, 1);
+      encoder.set_output_array(counts, 2);
+      encoder.set_bytes(p, 3);
+      encoder.dispatch_threadgroups({r_cnt, 1u, 1u}, {256u, 1u, 1u});
+      if (r_off + r_cnt < p.rows) {
+        encoder.barrier();
+      }
+    }
+  }
+
+ private:
+  Qwen4QsaIndexerParams params_;
+};
+
 #endif  // ORT_MLX_HAS_METAL4_NAX
 
 }  // namespace
@@ -969,6 +1398,225 @@ extern "C" int onnxrt_mlx_nax_qwen4_qmoe(
   (void)fc2_s_in;
   (void)stream;
   write_error(error, error_len, "Metal 4.0 NAX Qwen4 QMoE was not compiled into this build");
+  return 1;
+#endif
+}
+
+static void store_mlx_array(mlx_array* dst, mx::array&& src) {
+  if (dst->ctx) {
+    *static_cast<mx::array*>(dst->ctx) = std::move(src);
+  } else {
+    dst->ctx = new mx::array(std::move(src));
+  }
+}
+
+extern "C" int onnxrt_mlx_qwen4_sparse_attn_gqa8(
+    mlx_array* result,
+    mlx_array q_in,
+    mlx_array k_cache_in,
+    mlx_array v_cache_in,
+    mlx_array block_table_in,
+    mlx_array new_k_in,
+    mlx_array new_v_in,
+    mlx_array ids_in,
+    mlx_array counts_in,
+    int32_t past,
+    uint32_t nq,
+    uint32_t block_size,
+    uint32_t capacity,
+    float scale,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    // Pass q/nk/nv without inspecting strides/alignment pre-eval; Qwen4SparseAttnGqa8Prim::eval_gpu
+    // validates post-eval strides/alignment and materializes contiguous GPU copies if needed.
+    auto q = *static_cast<const mx::array*>(q_in.ctx);
+    auto kc = mx::contiguous(*static_cast<const mx::array*>(k_cache_in.ctx), false, execution);
+    auto vc = mx::contiguous(*static_cast<const mx::array*>(v_cache_in.ctx), false, execution);
+    auto tb = mx::contiguous(*static_cast<const mx::array*>(block_table_in.ctx), false, execution);
+    auto nk = *static_cast<const mx::array*>(new_k_in.ctx);
+    auto nv = *static_cast<const mx::array*>(new_v_in.ctx);
+    auto ids = mx::contiguous(*static_cast<const mx::array*>(ids_in.ctx), false, execution);
+    auto cnt = mx::contiguous(*static_cast<const mx::array*>(counts_in.ctx), false, execution);
+    const uint64_t required_pages =
+        (past > 0 && block_size > 0u)
+            ? ((static_cast<uint64_t>(past) + static_cast<uint64_t>(block_size) - 1u) /
+               static_cast<uint64_t>(block_size))
+            : 0u;
+    if (past < 0 || block_size == 0u || capacity == 0u ||
+        static_cast<uint64_t>(nq) > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+        static_cast<uint64_t>(past) + static_cast<uint64_t>(nq) >
+            static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+        q.ndim() != 4 || q.dtype() != mx::float16 || q.shape(0) != 1 || q.shape(1) != 16 ||
+        q.shape(2) != static_cast<int>(nq) || q.shape(3) != 256 || nk.ndim() != 4 ||
+        nk.dtype() != mx::float16 || nk.shape(0) != 1 || nk.shape(1) != 2 ||
+        nk.shape(2) != static_cast<int>(nq) || nk.shape(3) != 256 || nv.ndim() != 4 ||
+        nv.dtype() != mx::float16 || nv.shape(0) != 1 || nv.shape(1) != 2 ||
+        nv.shape(2) != static_cast<int>(nq) || nv.shape(3) != 256 || kc.ndim() != 4 ||
+        vc.ndim() != 4 || kc.dtype() != mx::float16 || vc.dtype() != mx::float16 ||
+        kc.shape() != vc.shape() || kc.shape(1) != static_cast<int>(block_size) ||
+        kc.shape(2) != 2 || kc.shape(3) != 256 || tb.dtype() != mx::int32 ||
+        tb.size() < required_pages || ids.dtype() != mx::int32 || cnt.dtype() != mx::int32 ||
+        ids.size() < static_cast<size_t>(nq) * capacity ||
+        cnt.size() < static_cast<size_t>(nq)) {
+      throw std::invalid_argument("OrtMlxQwen4SparseAttnGqa8 invalid input tensor contract");
+    }
+    mx::array out(
+        mx::Shape{static_cast<int>(nq), 16 * 256},
+        mx::float16,
+        std::make_shared<Qwen4SparseAttnGqa8Prim>(execution, past, nq, block_size, capacity, scale),
+        {std::move(q), std::move(kc), std::move(vc), std::move(tb),
+         std::move(nk), std::move(nv), std::move(ids), std::move(cnt)});
+    store_mlx_array(result, std::move(out));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result; (void)q_in; (void)k_cache_in; (void)v_cache_in; (void)block_table_in;
+  (void)new_k_in; (void)new_v_in; (void)ids_in; (void)counts_in;
+  (void)past; (void)nq; (void)block_size; (void)capacity; (void)scale; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_qwen4_qsa_indexer(
+    mlx_array* out_ids,
+    mlx_array* out_counts,
+    mlx_array* out_stored_keys,
+    mlx_array* out_new_pending,
+    mlx_array* out_updates,
+    mlx_array query_in,
+    mlx_array key_in,
+    mlx_array q_norm_in,
+    mlx_array k_norm_in,
+    mlx_array cos_in,
+    mlx_array sin_in,
+    mlx_array state_in,
+    mlx_array pending_in,
+    uint32_t rows,
+    uint32_t old_len,
+    uint32_t positions,
+    uint32_t budget_blocks,
+    uint32_t width,
+    uint32_t capture,
+    uint32_t capture_count,
+    float epsilon,
+    float scale,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    auto query = mx::contiguous(*static_cast<const mx::array*>(query_in.ctx), false, execution);
+    auto key = mx::contiguous(*static_cast<const mx::array*>(key_in.ctx), false, execution);
+    auto q_norm = mx::contiguous(*static_cast<const mx::array*>(q_norm_in.ctx), false, execution);
+    auto k_norm = mx::contiguous(*static_cast<const mx::array*>(k_norm_in.ctx), false, execution);
+    auto cos_b = mx::contiguous(*static_cast<const mx::array*>(cos_in.ctx), false, execution);
+    auto sin_b = mx::contiguous(*static_cast<const mx::array*>(sin_in.ctx), false, execution);
+    auto state = mx::contiguous(*static_cast<const mx::array*>(state_in.ctx), false, execution);
+    auto pending = mx::contiguous(*static_cast<const mx::array*>(pending_in.ctx), false, execution);
+
+    const uint64_t total64 = static_cast<uint64_t>(old_len) + static_cast<uint64_t>(rows);
+    if (total64 >= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+      throw std::invalid_argument("OrtMlxQwen4QsaIndexer total length overflows int32");
+    }
+    const uint32_t total = static_cast<uint32_t>(total64);
+    const uint32_t old_blocks = old_len >> 2u;
+    const uint32_t old_tail = old_len & 3u;
+    const uint32_t blocks = total >> 2u;
+    const uint32_t closed = blocks - old_blocks;
+    const uint32_t new_tail = total & 3u;
+    const bool cos_rank_ok =
+        cos_b.ndim() == 2 || (cos_b.ndim() == 3 && cos_b.shape(0) == 1);
+    const bool sin_rank_ok =
+        sin_b.ndim() == 2 || (sin_b.ndim() == 3 && sin_b.shape(0) == 1);
+    if (budget_blocks == 0u || budget_blocks > 1024u || positions == 0u ||
+        width < budget_blocks * 4u + 3u ||
+        width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+        capture > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+        capture_count > capture || capture_count > rows ||
+        query.ndim() != 2 || query.dtype() != mx::float16 ||
+        query.shape(0) != static_cast<int>(rows) || query.shape(1) != 512 || key.ndim() != 2 ||
+        key.dtype() != mx::float16 || key.shape(0) != static_cast<int>(rows) ||
+        key.shape(1) != 128 || q_norm.ndim() != 1 || q_norm.dtype() != mx::float16 ||
+        q_norm.shape(0) != 128 || k_norm.ndim() != 1 || k_norm.dtype() != mx::float16 ||
+        k_norm.shape(0) != 128 || !cos_rank_ok || !sin_rank_ok ||
+        cos_b.dtype() != mx::float16 || sin_b.dtype() != mx::float16 ||
+        cos_b.shape(-1) != 64 || sin_b.shape(-1) != 64 ||
+        cos_b.shape(-2) != static_cast<int>(positions) ||
+        sin_b.shape(-2) != static_cast<int>(positions) || state.ndim() != 3 ||
+        state.dtype() != mx::float16 || state.shape(0) != 1 ||
+        state.shape(1) < static_cast<int>(blocks) || state.shape(2) != 128 ||
+        pending.ndim() != 3 || pending.dtype() != mx::float16 || pending.shape(0) != 1 ||
+        pending.shape(1) < 3 || pending.shape(2) != 128) {
+      throw std::invalid_argument("OrtMlxQwen4QsaIndexer invalid input tensor contract");
+    }
+    const uint32_t pending_cap = static_cast<uint32_t>(pending.shape(1));
+
+    Qwen4QsaIndexerParams params{
+        rows,
+        0u,
+        rows,
+        old_len,
+        old_blocks,
+        old_tail,
+        blocks,
+        closed,
+        new_tail,
+        pending_cap,
+        positions,
+        budget_blocks,
+        width,
+        capture,
+        capture_count,
+        epsilon,
+        scale,
+    };
+
+    auto outs = mx::array::make_arrays(
+        {
+            mx::Shape{static_cast<int>(rows), static_cast<int>(width)},
+            mx::Shape{static_cast<int>(rows)},
+            mx::Shape{static_cast<int>(closed), 128},
+            mx::Shape{1, static_cast<int>(pending_cap), 128},
+            mx::Shape{1, static_cast<int>(capture), 128},
+        },
+        {mx::int32, mx::int32, mx::float16, mx::float16, mx::float16},
+        std::make_shared<Qwen4QsaIndexerPrim>(execution, params),
+        {
+            std::move(query),
+            std::move(key),
+            std::move(q_norm),
+            std::move(k_norm),
+            std::move(cos_b),
+            std::move(sin_b),
+            std::move(state),
+            std::move(pending),
+        });
+    store_mlx_array(out_ids, std::move(outs[0]));
+    store_mlx_array(out_counts, std::move(outs[1]));
+    store_mlx_array(out_stored_keys, std::move(outs[2]));
+    store_mlx_array(out_new_pending, std::move(outs[3]));
+    store_mlx_array(out_updates, std::move(outs[4]));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)out_ids; (void)out_counts; (void)out_stored_keys; (void)out_new_pending; (void)out_updates;
+  (void)query_in; (void)key_in; (void)q_norm_in; (void)k_norm_in; (void)cos_in; (void)sin_in;
+  (void)state_in; (void)pending_in; (void)rows; (void)old_len; (void)positions;
+  (void)budget_blocks; (void)width; (void)capture; (void)capture_count;
+  (void)epsilon; (void)scale; (void)stream;
+  write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
   return 1;
 #endif
 }
