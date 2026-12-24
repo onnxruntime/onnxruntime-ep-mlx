@@ -1685,6 +1685,38 @@ impl<'a> TranslationContext<'a> {
         Ok(raw)
     }
 
+    pub(crate) fn resolve_scoped_mapped_initializer(
+        &mut self,
+        input: &TensorRef,
+    ) -> Result<mlxsys::mlx_array, MlxError> {
+        let init = input
+            .init
+            .as_ref()
+            .filter(|_| input.source == Src::Initializer)
+            .ok_or("MLX: scoped initializer requires a plan-owned initializer")?;
+        let owner = init
+            .owned
+            .as_ref()
+            .filter(|bytes| bytes.window().is_some())
+            .ok_or("MLX: scoped initializer requires a file mapping")?;
+        let shape = init
+            .shape
+            .iter()
+            .map(|&d| dim_i32(d))
+            .collect::<Result<Vec<_>, _>>()?;
+        let array = self
+            .resources
+            .with_scope(crate::resources::Class::Weights, || {
+                let array =
+                    Array::from_owned_data(owner.clone(), &shape, mlx_dtype_from_onnx(init.dtype));
+                if unsafe { mlxsys::mlx_array_eval(array.as_raw()) } != 0 {
+                    return Err("MLX: scoped initializer could not be evaluated".into());
+                }
+                Ok(array)
+            })?;
+        Ok(self.keep(array))
+    }
+
     fn must_own_unregistered_inputs(&self) -> bool {
         self.shadow
             .is_some_and(crate::shadow::ShadowPipeline::is_run_active)
