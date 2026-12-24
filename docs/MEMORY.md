@@ -133,3 +133,13 @@ The measured median TTFT was 143.913 seconds and aggregate decode was
 phase-specific residency budgets. This is not a same-binary A/B speedup claim.
 It reduces one source of temporary storage, not the model's total working set
 or the need for a device-appropriate residency budget.
+
+## Streaming `QMoE` layer evaluation
+
+Large mixture-of-experts models can accumulate many live intermediate tensors
+across consecutive `QMoE` layers during full-partition eager decode. Set
+`ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY=<N>` (positive integer, default `0` /
+disabled) to asynchronously flush and prune completed intermediates every `N`
+`QMoE` nodes during full-partition eager decode. Streaming is skipped during
+compiled-closure tracing and partial regional-schedule slices so mid-translation
+flushes cannot interfere with capture or aliasing.

@@ -35,6 +35,8 @@ struct GdnDirectParams {
   int SIGMOID;
   int NORM;
   int WRITE_SENTINEL;
+  int DECAY_F16;
+  int BETA_F16;
   float scale;
 };
 
@@ -192,10 +194,19 @@ class GatedDeltaNetDirect : public mx::Primitive {
       }
     }
 
+    if (decay_ && inputs[3].dtype() != mx::float16 && inputs[3].dtype() != mx::float32) {
+      throw std::runtime_error("OrtMlxGatedDeltaNetDirect requires f16 or f32 decay");
+    }
+    if (beta_ && inputs[4].dtype() != mx::float16 && inputs[4].dtype() != mx::float32) {
+      throw std::runtime_error("OrtMlxGatedDeltaNetDirect requires f16 or f32 beta");
+    }
     const int write_sentinel = (direct_state_ || direct_upd) ? 1 : 0;
+    const int decay_f16 = (decay_ && inputs[3].dtype() == mx::float16) ? 1 : 0;
+    const int beta_f16 = (beta_ && inputs[4].dtype() == mx::float16) ? 1 : 0;
     const GdnDirectParams params{
         b, n, h, hq_, k, v, width, cap_, active_,
-        decay_, beta_, retrieve_, softplus_, sigmoid_, norm_, write_sentinel, scale_};
+        decay_, beta_, retrieve_, softplus_, sigmoid_, norm_, write_sentinel,
+        decay_f16, beta_f16, scale_};
     const auto execution = stream();
     auto& device = mx::metal::device(execution.device);
     auto* library = load_gdn_direct_library(device);

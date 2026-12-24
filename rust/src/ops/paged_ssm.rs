@@ -587,6 +587,11 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     let retrieve = rule == "delta" || rule == "gated_delta";
     let beta = present(n, 5);
     let softplus = matches!(attr("gate_activation", "none"), "softplus" | "qwen");
+    let dtype = ctx.dtype_of(qkv);
+    let direct_gate_f16 = !ctx.shapeless_compile()
+        && (1..=8).contains(&qs[0])
+        && k == 128
+        && dtype == mlx::mlx_dtype__MLX_FLOAT16;
     let mut inputs = vec![qkv, offsets, state];
     for (index, needed, shape) in [
         (4, decay, vec![qs[0], h]),
@@ -601,7 +606,14 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
                     "GatedDeltaNet: input {index} must have shape {shape:?}"
                 ));
             }
-            ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT32)?
+            if direct_gate_f16
+                && (index == 4 || index == 5)
+                && ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16
+            {
+                ctx.contiguous(a)?
+            } else {
+                ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT32)?
+            }
         } else {
             state
         };
@@ -618,7 +630,6 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         .and_then(|x| x.checked_mul(v))
         .and_then(|x| x.checked_mul(32))
         .ok_or("GatedDeltaNet: dispatch size exceeds int32")?;
-    let dtype = ctx.dtype_of(qkv);
     let capacity = n.ints.get("state_update_capacity").copied().unwrap_or(0) as i32;
     let (counts_raw, active_raw) = if capacity > 0 {
         let counts = ctx.resolve(&n.inputs[9])?;
@@ -753,6 +764,12 @@ fn delta(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
             });
             return Ok(());
         }
+    }
+    if decay && ctx.dtype_of(inputs[3]) != mlx::mlx_dtype__MLX_FLOAT32 {
+        inputs[3] = ctx.astype(inputs[3], mlx::mlx_dtype__MLX_FLOAT32)?;
+    }
+    if beta && ctx.dtype_of(inputs[4]) != mlx::mlx_dtype__MLX_FLOAT32 {
+        inputs[4] = ctx.astype(inputs[4], mlx::mlx_dtype__MLX_FLOAT32)?;
     }
     let mut names = vec![
         "qkv", "offsets", "initial", "decay", "beta", "a_log", "dt_bias",
@@ -1511,6 +1528,232 @@ mod gdn_direct_tests {
         run_gdn_direct_parity(6, 4, 2, 14, 8, 1);
         run_gdn_direct_parity(4, 2, 1, 3, 4, 1);
         run_gdn_direct_parity(1, 4, 2, 128, 0, 0);
+    }
+
+    #[test]
+    fn gdn_direct_fp16_strided_mixed_and_fallback_match_reference_on_gpu() {
+        crate::mlx::install_error_handler();
+        let stream = Stream::new_default_gpu();
+        let k = 128i32;
+        let b = 1i32;
+        let h = 4i32;
+        let hq = 2i32;
+        let n_tokens = 4i32;
+
+        // Exercise:
+        // (v, g_f16, beta_f16, strided_gates, bind_direct_dst)
+        for (v, g_f16, beta_f16, strided, bind_direct) in [
+            (16, true, true, true, true),   // TG + strided FP16 gates
+            (16, true, false, false, true), // TG + mixed FP16/FP32 gates
+            (16, false, true, false, true), // TG + mixed FP32/FP16 gates
+            (18, true, true, true, true),   // paired-v + strided FP16 gates
+            (18, true, true, false, false), // non-direct fallback (v%16 != 0, no dst_state)
+        ] {
+            let width = 2 * hq * k + h * v;
+            let qkv_u16: Vec<u16> = (0..(n_tokens * width) as usize)
+                .map(|i| f32_to_f16_bits((((i * 37 + 11) % 97) as f32 - 48.0) * 0.015))
+                .collect();
+            let g_f32: Vec<f32> = (0..(n_tokens * h) as usize)
+                .map(|i| {
+                    f16_bits_to_f32(f32_to_f16_bits((((i * 19 + 3) % 41) as f32 - 20.0) * 0.05))
+                })
+                .collect();
+            let beta_f32: Vec<f32> = (0..(n_tokens * h) as usize)
+                .map(|i| {
+                    f16_bits_to_f32(f32_to_f16_bits((((i * 23 + 7) % 31) as f32 - 15.0) * 0.08))
+                })
+                .collect();
+            let g_u16: Vec<u16> = g_f32.iter().map(|&x| f32_to_f16_bits(x)).collect();
+            let beta_u16: Vec<u16> = beta_f32.iter().map(|&x| f32_to_f16_bits(x)).collect();
+            // Transposed [h, n_tokens] backing so transposing back to [n_tokens, h] yields a
+            // genuinely non-contiguous FP16 view.
+            let mut g_u16_t = vec![0u16; (h * n_tokens) as usize];
+            let mut beta_u16_t = vec![0u16; (h * n_tokens) as usize];
+            for t in 0..n_tokens as usize {
+                for hi in 0..h as usize {
+                    g_u16_t[hi * n_tokens as usize + t] = g_u16[t * h as usize + hi];
+                    beta_u16_t[hi * n_tokens as usize + t] = beta_u16[t * h as usize + hi];
+                }
+            }
+            let state_f32: Vec<f32> = (0..(b * h * v * k) as usize)
+                .map(|i| (((i * 13 + 5) % 89) as f32 - 44.0) * 0.005)
+                .collect();
+            let a_log_f32: Vec<f32> = (0..h as usize).map(|i| -0.5 - 0.1 * i as f32).collect();
+            let dt_bias_f32: Vec<f32> = (0..h as usize).map(|i| 0.2 * i as f32 - 0.3).collect();
+            let cu_seqlens = [0i32, n_tokens];
+            let node = make_gdn_node(0);
+
+            let seed = |ctx: &mut TranslationContext, use_strided: bool| {
+                let qkv = ctx.keep(Array::from_data(
+                    qkv_u16.as_ptr().cast(),
+                    &[n_tokens, width],
+                    mlx::mlx_dtype__MLX_FLOAT16,
+                ));
+                let cu = ctx.keep(Array::from_data(
+                    cu_seqlens.as_ptr().cast(),
+                    &[2],
+                    mlx::mlx_dtype__MLX_INT32,
+                ));
+                let g = if g_f16 {
+                    if use_strided {
+                        let gt = ctx.keep(Array::from_data(
+                            g_u16_t.as_ptr().cast(),
+                            &[h, n_tokens],
+                            mlx::mlx_dtype__MLX_FLOAT16,
+                        ));
+                        ctx.transpose(gt, &[1, 0]).unwrap()
+                    } else {
+                        ctx.keep(Array::from_data(
+                            g_u16.as_ptr().cast(),
+                            &[n_tokens, h],
+                            mlx::mlx_dtype__MLX_FLOAT16,
+                        ))
+                    }
+                } else {
+                    ctx.keep(Array::from_data(
+                        g_f32.as_ptr().cast(),
+                        &[n_tokens, h],
+                        mlx::mlx_dtype__MLX_FLOAT32,
+                    ))
+                };
+                let beta = if beta_f16 {
+                    if use_strided {
+                        let bt = ctx.keep(Array::from_data(
+                            beta_u16_t.as_ptr().cast(),
+                            &[h, n_tokens],
+                            mlx::mlx_dtype__MLX_FLOAT16,
+                        ));
+                        ctx.transpose(bt, &[1, 0]).unwrap()
+                    } else {
+                        ctx.keep(Array::from_data(
+                            beta_u16.as_ptr().cast(),
+                            &[n_tokens, h],
+                            mlx::mlx_dtype__MLX_FLOAT16,
+                        ))
+                    }
+                } else {
+                    ctx.keep(Array::from_data(
+                        beta_f32.as_ptr().cast(),
+                        &[n_tokens, h],
+                        mlx::mlx_dtype__MLX_FLOAT32,
+                    ))
+                };
+                let state = ctx.keep(Array::from_data(
+                    state_f32.as_ptr().cast(),
+                    &[b, h, v, k],
+                    mlx::mlx_dtype__MLX_FLOAT32,
+                ));
+                let a_log = ctx.keep(Array::from_data(
+                    a_log_f32.as_ptr().cast(),
+                    &[h],
+                    mlx::mlx_dtype__MLX_FLOAT32,
+                ));
+                let dt_bias = ctx.keep(Array::from_data(
+                    dt_bias_f32.as_ptr().cast(),
+                    &[h],
+                    mlx::mlx_dtype__MLX_FLOAT32,
+                ));
+                ctx.seed("qkv".into(), qkv);
+                ctx.seed("cu_seqlens".into(), cu);
+                ctx.seed("g".into(), g);
+                ctx.seed("beta".into(), beta);
+                ctx.seed("state".into(), state);
+                ctx.seed("a_log".into(), a_log);
+                ctx.seed("dt_bias".into(), dt_bias);
+            };
+
+            let mut plan_ref = Plan::new(Vec::new());
+            let mut ctx_ref = TranslationContext::new(
+                &mut plan_ref,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            ctx_ref.set_shape_keyed_compile(false);
+            seed(&mut ctx_ref, false);
+            delta(&mut ctx_ref, &node).expect("reference delta");
+            let ref_out = ctx_ref.env_get("out").unwrap();
+            let ref_state = ctx_ref.env_get("present_state").unwrap();
+            let mut outs_ref = VectorArray::new();
+            outs_ref.append(ref_out);
+            outs_ref.append(ref_state);
+            crate::mlx::eval(&outs_ref).unwrap();
+
+            let dst_buf = bind_direct.then(|| AlignedF32Buf::new_zeroed((b * h * v * k) as usize));
+            let mut plan_cand = Plan::new(vec![node.clone()]);
+            let mut ctx_cand = TranslationContext::new(
+                &mut plan_cand,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            ctx_cand.set_general_trace();
+            seed(&mut ctx_cand, strided);
+            if let Some(ref db) = dst_buf {
+                let dst_arr = ctx_cand.keep(Array::from_data_managed(
+                    db.ptr.cast(),
+                    &[b, h, v, k],
+                    mlx::mlx_dtype__MLX_FLOAT32,
+                ));
+                ctx_cand.seed(crate::engine::direct_gdn_dst_key("present_state"), dst_arr);
+            }
+            delta(&mut ctx_cand, &node).expect("candidate delta");
+            let cand_out = ctx_cand.env_get("out").unwrap();
+            let cand_state = ctx_cand.env_get("present_state").unwrap();
+            if bind_direct {
+                assert_eq!(ctx_cand.dtype_of(cand_state), mlx::mlx_dtype__MLX_UINT8);
+            } else {
+                assert_eq!(ctx_cand.dtype_of(cand_state), mlx::mlx_dtype__MLX_FLOAT32);
+            }
+            let mut outs_cand = VectorArray::new();
+            outs_cand.append(cand_out);
+            outs_cand.append(cand_state);
+            crate::mlx::eval(&outs_cand).unwrap();
+            unsafe { mlx::mlx_synchronize(stream.as_raw()) };
+
+            let n_out = (n_tokens * h * v) as usize;
+            let ref_out_s = unsafe {
+                std::slice::from_raw_parts(
+                    mlx::mlx_array_data_float16(ref_out) as *const u16,
+                    n_out,
+                )
+            };
+            let cand_out_s = unsafe {
+                std::slice::from_raw_parts(
+                    mlx::mlx_array_data_float16(cand_out) as *const u16,
+                    n_out,
+                )
+            };
+            for i in 0..n_out {
+                let err = (f16_bits_to_f32(ref_out_s[i]) - f16_bits_to_f32(cand_out_s[i])).abs();
+                assert!(
+                    err <= 1e-3,
+                    "output mismatch (v={v}, g_f16={g_f16}, beta_f16={beta_f16}, strided={strided}, bind_direct={bind_direct}): err={err}"
+                );
+            }
+            let n_state = (b * h * v * k) as usize;
+            let ref_state_s = unsafe {
+                std::slice::from_raw_parts(mlx::mlx_array_data_float32(ref_state), n_state)
+            };
+            let cand_state_s = if let Some(ref db) = dst_buf {
+                db.as_slice()
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(mlx::mlx_array_data_float32(cand_state), n_state)
+                }
+            };
+            for i in 0..n_state {
+                let err = (ref_state_s[i] - cand_state_s[i]).abs();
+                assert!(
+                    err <= 1e-5,
+                    "state mismatch (v={v}, g_f16={g_f16}, beta_f16={beta_f16}, strided={strided}, bind_direct={bind_direct}): err={err}"
+                );
+            }
+            drop(ctx_cand);
+            drop(dst_buf);
+        }
     }
 
     struct AlignedU16Buf {

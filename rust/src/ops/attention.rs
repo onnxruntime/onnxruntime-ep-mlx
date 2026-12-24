@@ -4159,6 +4159,221 @@ fn paged_sdpa(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn sparse_safe_paged_sdpa_chunk(
+    ctx: &mut TranslationContext,
+    q: mlx::mlx_array,
+    k: mlx::mlx_array,
+    v_clean: mlx::mlx_array,
+    v_nonfin_f: mlx::mlx_array,
+    v_signed_inf_f: mlx::mlx_array,
+    scale: f32,
+    mask: mlx::mlx_array,
+    allowed: mlx::mlx_array,
+    head_sink: Option<mlx::mlx_array>,
+    softcap: f32,
+    num_heads: i32,
+    kh_heads: i32,
+    k_head: i32,
+    v_head: i32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let score_dt = mlx::mlx_dtype__MLX_FLOAT32;
+    let q_len = ctx.shape_of(q)[2];
+    let s_len = ctx.shape_of(k)[2];
+    let g = num_heads / kh_heads;
+    let q_f = ctx.astype(q, score_dt)?;
+    let q_g = if g > 1 {
+        ctx.reshape(q_f, &[1, kh_heads, g * q_len, k_head])?
+    } else {
+        q_f
+    };
+    let scores_g = capped_attention_logits(ctx, q_g, k, scale, softcap)?;
+    let scores = if g > 1 {
+        ctx.reshape(scores_g, &[1, num_heads, q_len, s_len])?
+    } else {
+        scores_g
+    };
+    let mask_f = ctx.astype(mask, score_dt)?;
+    let neg_inf_f = ctx.scalar_f32(f32::NEG_INFINITY);
+    let masked = add(ctx, scores, mask_f)?;
+    let scores = ctx.where_(allowed, masked, neg_inf_f)?;
+    let probs = attention_probs_with_sink(ctx, scores, head_sink)?;
+    let probs_g = if g > 1 {
+        ctx.reshape(probs, &[1, kh_heads, g * q_len, s_len])?
+    } else {
+        probs
+    };
+    let o_g = ctx.matmul(probs_g, v_clean)?;
+    let mut o = if g > 1 {
+        ctx.reshape(o_g, &[1, num_heads, q_len, v_head])?
+    } else {
+        o_g
+    };
+
+    // Exact non-finite propagation using only 2 KV-head-granularity indicator buffers:
+    //   v_nonfin_f[s, d]     = 1 if !isfinite(v[s, d]) else 0
+    //   v_signed_inf_f[s, d] = +1 if v == +Inf, -1 if v == -Inf, else 0
+    // Let total_nonfin = sum_{s in allowed} v_nonfin_f[s, d]
+    // and signed_inf   = sum_{s in allowed, probs[s] > 0} v_signed_inf_f[s, d].
+    // Always |signed_inf| <= total_nonfin, with strict inequality iff:
+    //   (a) any allowed s has v = NaN, OR
+    //   (b) any allowed s has probs[s] == 0 and v = +/-Inf (0 * Inf = NaN), OR
+    //   (c) both +Inf and -Inf appear with probs > 0 (+Inf + -Inf = NaN).
+    let zero_f = ctx.scalar_f32(0.0);
+    let pos_inf_f = ctx.scalar_f32(f32::INFINITY);
+    let nan_f = ctx.scalar_f32(f32::NAN);
+    let prob_gt_zero = ctx.binary(mlx::mlx_greater, probs, zero_f)?;
+    let prob_pos = ctx.binary(mlx::mlx_logical_and, allowed, prob_gt_zero)?;
+    let prob_pos_f = ctx.astype(prob_pos, score_dt)?;
+    let prob_pos_g = if g > 1 {
+        ctx.reshape(prob_pos_f, &[1, kh_heads, g * q_len, s_len])?
+    } else {
+        prob_pos_f
+    };
+    let signed_inf_g = ctx.matmul(prob_pos_g, v_signed_inf_f)?;
+    let signed_inf = if g > 1 {
+        ctx.reshape(signed_inf_g, &[1, num_heads, q_len, v_head])?
+    } else {
+        signed_inf_g
+    };
+
+    let allowed_f = ctx.astype(allowed, score_dt)?;
+    debug_assert_eq!(ctx.shape_of(allowed)[1], 1);
+    let tn_kv = ctx.matmul(allowed_f, v_nonfin_f)?;
+    let total_nonfin = if g > 1 {
+        let tn_exp = ctx.expand_dims(tn_kv, 2)?;
+        let bshape = [1, kh_heads, g, q_len, v_head];
+        let tn_bc = ctx.emit(|res, st| unsafe {
+            mlx::mlx_broadcast_to(res, tn_exp, bshape.as_ptr(), bshape.len(), st)
+        })?;
+        ctx.reshape(tn_bc, &[1, num_heads, q_len, v_head])?
+    } else {
+        tn_kv
+    };
+
+    let abs_signed_inf = ctx.unary(mlx::mlx_abs, signed_inf)?;
+    let sees_nan = ctx.binary(mlx::mlx_less, abs_signed_inf, total_nonfin)?;
+    let not_sees_nan = ctx.unary(mlx::mlx_logical_not, sees_nan)?;
+    let signed_gt_zero = ctx.binary(mlx::mlx_greater, signed_inf, zero_f)?;
+    let signed_lt_zero = ctx.binary(mlx::mlx_less, signed_inf, zero_f)?;
+    let sees_pos_inf = ctx.binary(mlx::mlx_logical_and, signed_gt_zero, not_sees_nan)?;
+    let sees_neg_inf = ctx.binary(mlx::mlx_logical_and, signed_lt_zero, not_sees_nan)?;
+    let o_plus_pos_inf = add(ctx, o, pos_inf_f)?;
+    let o_plus_neg_inf = add(ctx, o, neg_inf_f)?;
+    o = ctx.where_(sees_pos_inf, o_plus_pos_inf, o)?;
+    o = ctx.where_(sees_neg_inf, o_plus_neg_inf, o)?;
+    ctx.where_(sees_nan, nan_f, o)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_safe_paged_sdpa(
+    ctx: &mut TranslationContext,
+    q: mlx::mlx_array,
+    k: mlx::mlx_array,
+    v: mlx::mlx_array,
+    scale: f32,
+    mask: mlx::mlx_array,
+    head_sink: Option<mlx::mlx_array>,
+    softcap: f32,
+    num_heads: i32,
+    nq: i32,
+    v_head: i32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let neg_inf_s = ctx.scalar_f32(f32::NEG_INFINITY);
+    let neg_inf = ctx.astype(neg_inf_s, ctx.dtype_of(mask))?;
+    let allowed = ctx.binary(mlx::mlx_greater, mask, neg_inf)?;
+    let any_allowed =
+        ctx.emit(|res, st| unsafe { mlx::mlx_any_axis(res, allowed, 2, true, st) })?;
+    let any_allowed_kv = ctx.transpose(any_allowed, &[0, 1, 3, 2])?;
+    let zero_s = ctx.scalar_f32(0.0);
+    let zero_k = ctx.astype(zero_s, ctx.dtype_of(k))?;
+    let zero_v = ctx.astype(zero_s, ctx.dtype_of(v))?;
+    let k = ctx.where_(any_allowed_kv, k, zero_k)?;
+    let v = ctx.where_(any_allowed_kv, v, zero_v)?;
+    if nq == 1 && head_sink.is_none() && softcap == 0.0 {
+        return paged_sdpa(ctx, q, k, v, scale, Some(mask), head_sink, softcap);
+    }
+    let out_dt = ctx.dtype_of(q);
+    let score_dt = mlx::mlx_dtype__MLX_FLOAT32;
+    let ks = ctx.shape_of(k);
+    let kh_heads = ks[1];
+    let s_len = ks[2];
+    let k_head = ks[3];
+    // Keep K, V, and non-finite indicators at KV-head granularity (`kh_heads`) instead of
+    // repeating across GQA query groups, and fold the GQA group axis into the query rows.
+    let k_f = ctx.astype(k, score_dt)?;
+    let v_f = ctx.astype(v, score_dt)?;
+    let zero_f = ctx.scalar_f32(0.0);
+    let one_f = ctx.scalar_f32(1.0);
+    let neg_one_f = ctx.scalar_f32(-1.0);
+    let pos_inf_f = ctx.scalar_f32(f32::INFINITY);
+    let neg_inf_f = ctx.scalar_f32(f32::NEG_INFINITY);
+    let v_finite = ctx.unary(mlx::mlx_isfinite, v_f)?;
+    let v_clean = ctx.where_(v_finite, v_f, zero_f)?;
+    let v_not_finite = ctx.unary(mlx::mlx_logical_not, v_finite)?;
+    let v_nonfin_f = ctx.astype(v_not_finite, score_dt)?;
+    let v_is_pos_inf = ctx.binary(mlx::mlx_equal, v_f, pos_inf_f)?;
+    let v_is_neg_inf = ctx.binary(mlx::mlx_equal, v_f, neg_inf_f)?;
+    let v_signed_inf_f = ctx.where_(v_is_pos_inf, one_f, zero_f)?;
+    let v_signed_inf_f = ctx.where_(v_is_neg_inf, neg_one_f, v_signed_inf_f)?;
+
+    const QUERY_CHUNK: i32 = 64;
+    let o = if nq <= QUERY_CHUNK {
+        sparse_safe_paged_sdpa_chunk(
+            ctx,
+            q,
+            k_f,
+            v_clean,
+            v_nonfin_f,
+            v_signed_inf_f,
+            scale,
+            mask,
+            allowed,
+            head_sink,
+            softcap,
+            num_heads,
+            kh_heads,
+            k_head,
+            v_head,
+        )?
+    } else {
+        let mask_heads = ctx.shape_of(mask)[1];
+        let mut chunks = VectorArray::new();
+        let mut q0 = 0;
+        while q0 < nq {
+            let q1 = (q0 + QUERY_CHUNK).min(nq);
+            let q_chunk = slice(ctx, q, &[0, 0, q0, 0], &[1, num_heads, q1, k_head])?;
+            let mask_chunk = slice(ctx, mask, &[0, 0, q0, 0], &[1, mask_heads, q1, s_len])?;
+            let allowed_chunk = slice(ctx, allowed, &[0, 0, q0, 0], &[1, mask_heads, q1, s_len])?;
+            let o_chunk = sparse_safe_paged_sdpa_chunk(
+                ctx,
+                q_chunk,
+                k_f,
+                v_clean,
+                v_nonfin_f,
+                v_signed_inf_f,
+                scale,
+                mask_chunk,
+                allowed_chunk,
+                head_sink,
+                softcap,
+                num_heads,
+                kh_heads,
+                k_head,
+                v_head,
+            )?;
+            chunks.append(o_chunk);
+            q0 = q1;
+        }
+        ctx.emit(|res, st| unsafe { mlx::mlx_concatenate_axis(res, chunks.as_raw(), 2, st) })?
+    };
+    if out_dt != score_dt {
+        ctx.astype(o, out_dt)
+    } else {
+        Ok(o)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rope_with_offset(
     ctx: &mut TranslationContext,
     x: mlx::mlx_array,
@@ -4205,6 +4420,16 @@ fn rope_with_offset(
 }
 
 fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
+    let sparse = n.op_type == "SparsePagedAttention";
+    let [
+        cos_slot,
+        sin_slot,
+        mapping_slot,
+        sink_slot,
+        q_norm_slot,
+        k_norm_slot,
+        _,
+    ] = paged_input_slots(sparse);
     let num_heads = attr_int(n, "num_heads", 0) as i32;
     let kv_heads = attr_int(n, "kv_num_heads", 0) as i32;
     let do_rotary = attr_int(n, "do_rotary", 0) != 0;
@@ -4307,8 +4532,8 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
         );
     }
     let max_blocks = bt.len() / batch;
-    let slot_mapping = if present(n, 10) {
-        Some(read_int_input(ctx, &n.inputs[10])?)
+    let slot_mapping = if present(n, mapping_slot) {
+        Some(read_int_input(ctx, &n.inputs[mapping_slot])?)
     } else {
         None
     };
@@ -4338,15 +4563,15 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             );
         }
     }
-    let head_sink = if present(n, 11) {
-        Some(ctx.resolve(&n.inputs[11])?)
+    let head_sink = if present(n, sink_slot) {
+        Some(ctx.resolve(&n.inputs[sink_slot])?)
     } else {
         None
     };
-    let q_norm = if present(n, 12) {
+    let q_norm = if present(n, q_norm_slot) {
         Some((
-            ctx.resolve(&n.inputs[12])?,
-            ctx.resolve(&n.inputs[13])?,
+            ctx.resolve(&n.inputs[q_norm_slot])?,
+            ctx.resolve(&n.inputs[k_norm_slot])?,
             n.floats.get("qk_norm_epsilon").copied().unwrap_or(1e-6),
         ))
     } else {
@@ -4359,8 +4584,8 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
 
     // The cache is [max_seq, rotary_dim/2]; consume its exact values, including reduced precision.
     let rope = if do_rotary {
-        let cos = ctx.resolve(&n.inputs[8])?;
-        let sin = ctx.resolve(&n.inputs[9])?;
+        let cos = ctx.resolve(&n.inputs[cos_slot])?;
+        let sin = ctx.resolve(&n.inputs[sin_slot])?;
         let half = ctx.shape_of(cos)[1];
         Some((cos, sin, 2 * half))
     } else {
@@ -4513,7 +4738,11 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             Ok(())
         };
 
-    let window = attr_int(n, "local_window_size", -1) as i32;
+    let window = if sparse {
+        -1
+    } else {
+        attr_int(n, "local_window_size", -1) as i32
+    };
     let causal = attr_int(n, "is_causal", 1) != 0;
     let softcap = n.floats.get("softcap").copied().unwrap_or(0.0);
     let distinct_pages = |b: usize, total: i32| -> bool {
@@ -4558,7 +4787,8 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
     let no_gpu_kv_scatter = env_flag_set("ONNXRUNTIME_EP_MLX_NO_GPU_KV_SCATTER");
     let has_sdpa_blocks = std::env::var_os("MLX_SDPA_BLOCKS").is_some();
 
-    let direct_int8 = batch == 1
+    let direct_int8 = !sparse
+        && batch == 1
         && int8_scales.is_some()
         && !latent
         && n.inputs[3].source == crate::engine::Src::CtxInput
@@ -4657,7 +4887,8 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             outs.push(ctx.astype(o, out_dt)?);
             continue;
         }
-        if (1..=8).contains(&nq)
+        if !sparse
+            && (1..=8).contains(&nq)
             && !has_sdpa_blocks
             && head == v_head
             && matches!(head, 64 | 96 | 128 | 256)
@@ -4746,6 +4977,167 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
         } else {
             read_len + nq
         };
+        let softcap = n.floats.get("softcap").copied().unwrap_or(0.0);
+        if sparse
+            && kquant.is_none()
+            && vquant.is_none()
+            && !latent
+            && head_sink.is_none()
+            && softcap == 0.0
+            && nq <= 16
+            && read_len > 0
+        {
+            let selected = ctx.resolve(&n.inputs[9])?;
+            let counts = ctx.resolve(&n.inputs[10])?;
+            let sel_shape = ctx.shape_of(selected);
+            if sel_shape.len() != 2
+                || ctx.shape_of(counts) != [sel_shape[0]]
+                || (cum[b] as i32) + nq > sel_shape[0]
+            {
+                return Err("SparsePagedAttention: invalid selection geometry".into());
+            }
+            let capacity = sel_shape[1];
+            if capacity > 0 && visible_total > 4 * capacity {
+                let past_blocks = ((pastb + block_size - 1) / block_size) as usize;
+                let past_bt: Vec<i32> = (0..past_blocks)
+                    .map(|j| bt[b * max_blocks + j] as i32)
+                    .collect();
+                let past_ring_safe = cache_patches
+                    && !written_slots.iter().any(|&slot| {
+                        let wb = (slot / block_size as usize) as i32;
+                        let wo = (slot % block_size as usize) as i32;
+                        past_bt.iter().enumerate().any(|(j, &blk)| {
+                            if blk != wb {
+                                return false;
+                            }
+                            let hi = if j + 1 == past_blocks {
+                                pastb - (j as i32) * block_size
+                            } else {
+                                block_size
+                            };
+                            wo < hi
+                        })
+                    });
+                if !past_ring_safe {
+                    materialize_scatter(ctx, &mut deferred_scatter, &mut kcache, &mut vcache)?;
+                }
+                let (gather_k, gather_v) = if past_ring_safe {
+                    (original_kcache, original_vcache.unwrap())
+                } else {
+                    (kcache, vcache.unwrap())
+                };
+                let start_row = cum[b] as i32;
+                let ids = slice(ctx, selected, &[start_row, 0], &[start_row + nq, capacity])?;
+                let cnt = slice(ctx, counts, &[start_row], &[start_row + nq])?;
+                let cnt = ctx.reshape(cnt, &[nq, 1])?;
+                let rank = ctx.arange(0.0, capacity as f64, 1.0, mlx::mlx_dtype__MLX_INT32)?;
+                let rank = ctx.reshape(rank, &[1, capacity])?;
+                let in_count = ctx.binary(mlx::mlx_less, rank, cnt)?;
+                let zero_i = ctx.scalar_i32(0);
+                let nonneg = ctx.less_equal(zero_i, ids)?;
+                let upper = if causal {
+                    let q_max = ctx.arange(
+                        pastb as f64,
+                        (pastb + nq) as f64,
+                        1.0,
+                        mlx::mlx_dtype__MLX_INT32,
+                    )?;
+                    let q_max = ctx.reshape(q_max, &[nq, 1])?;
+                    ctx.less_equal(ids, q_max)?
+                } else {
+                    let total_s = ctx.scalar_i32(total);
+                    ctx.binary(mlx::mlx_less, ids, total_s)?
+                };
+                let valid = ctx.binary(mlx::mlx_logical_and, in_count, nonneg)?;
+                let valid = ctx.binary(mlx::mlx_logical_and, valid, upper)?;
+                let pastb_s = ctx.scalar_i32(pastb);
+                let ge_past = ctx.less_equal(pastb_s, ids)?;
+                let is_new = ctx.binary(mlx::mlx_logical_and, valid, ge_past)?;
+                let not_ge_past = ctx.unary(mlx::mlx_logical_not, ge_past)?;
+                let is_past = ctx.binary(mlx::mlx_logical_and, valid, not_ge_past)?;
+
+                let past_pos = ctx.where_(is_past, ids, zero_i)?;
+                let bs_s = ctx.scalar_i32(block_size);
+                let log_blk = ctx.binary(mlx::mlx_floor_divide, past_pos, bs_s)?;
+                let in_blk = ctx.binary(mlx::mlx_remainder, past_pos, bs_s)?;
+                let bt_arr = i32_host_array(ctx, &past_bt);
+                let phys_blk =
+                    ctx.emit(|res, st| unsafe { mlx::mlx_take_axis(res, bt_arr, log_blk, 0, st) })?;
+                let phys_base = mul(ctx, phys_blk, bs_s)?;
+                let phys_slot = add(ctx, phys_base, in_blk)?;
+                let flat_sel = nq * capacity;
+                let phys_slot_flat = ctx.reshape(phys_slot, &[flat_sel])?;
+                let flat_slots = cshape[0] * block_size;
+                let flat_k = ctx.reshape(gather_k, &[flat_slots, kv_heads, head])?;
+                let flat_v = ctx.reshape(gather_v, &[flat_slots, kv_heads, v_head])?;
+                let k_past = ctx.emit(|res, st| unsafe {
+                    mlx::mlx_take_axis(res, flat_k, phys_slot_flat, 0, st)
+                })?;
+                let v_past = ctx.emit(|res, st| unsafe {
+                    mlx::mlx_take_axis(res, flat_v, phys_slot_flat, 0, st)
+                })?;
+                let k_past = ctx.reshape(k_past, &[nq, capacity, kv_heads, head])?;
+                let v_past = ctx.reshape(v_past, &[nq, capacity, kv_heads, v_head])?;
+
+                let kn_t = ctx.reshape(kh_new, &[kv_heads, nq, head])?;
+                let kn_t = ctx.transpose(kn_t, &[1, 0, 2])?;
+                let vn_t = ctx.reshape(vh_new, &[kv_heads, nq, v_head])?;
+                let vn_t = ctx.transpose(vn_t, &[1, 0, 2])?;
+                let new_rel = sub(ctx, ids, pastb_s)?;
+                let new_idx = ctx.where_(is_new, new_rel, zero_i)?;
+                let new_idx_flat = ctx.reshape(new_idx, &[flat_sel])?;
+                let k_new = ctx.emit(|res, st| unsafe {
+                    mlx::mlx_take_axis(res, kn_t, new_idx_flat, 0, st)
+                })?;
+                let v_new = ctx.emit(|res, st| unsafe {
+                    mlx::mlx_take_axis(res, vn_t, new_idx_flat, 0, st)
+                })?;
+                let k_new = ctx.reshape(k_new, &[nq, capacity, kv_heads, head])?;
+                let v_new = ctx.reshape(v_new, &[nq, capacity, kv_heads, v_head])?;
+
+                let is_new_4d = ctx.reshape(is_new, &[nq, capacity, 1, 1])?;
+                let k_sel = ctx.where_(is_new_4d, k_new, k_past)?;
+                let v_sel = ctx.where_(is_new_4d, v_new, v_past)?;
+                let valid_4d = ctx.reshape(valid, &[nq, capacity, 1, 1])?;
+                let zero_s = ctx.scalar_f32(0.0);
+                let zero_k = ctx.astype(zero_s, ctx.dtype_of(k_sel))?;
+                let zero_v = ctx.astype(zero_s, ctx.dtype_of(v_sel))?;
+                let k_sel = ctx.where_(valid_4d, k_sel, zero_k)?;
+                let v_sel = ctx.where_(valid_4d, v_sel, zero_v)?;
+                let k_sel = ctx.transpose(k_sel, &[0, 2, 1, 3])?; // [nq, kv_heads, capacity, head]
+                let v_sel = ctx.transpose(v_sel, &[0, 2, 1, 3])?; // [nq, kv_heads, capacity, v_head]
+                let (k_sel, v_sel) = if g > 1 && !super::paged_attention::gpu_stream(ctx)? {
+                    let kr = ctx.reshape(k_sel, &[nq, kv_heads, 1, capacity, head])?;
+                    let kbshape = [nq, kv_heads, g, capacity, head];
+                    let kr = ctx.emit(|res, st| unsafe {
+                        mlx::mlx_broadcast_to(res, kr, kbshape.as_ptr(), kbshape.len(), st)
+                    })?;
+                    let kr = ctx.reshape(kr, &[nq, num_heads, capacity, head])?;
+                    let vr = ctx.reshape(v_sel, &[nq, kv_heads, 1, capacity, v_head])?;
+                    let vbshape = [nq, kv_heads, g, capacity, v_head];
+                    let vr = ctx.emit(|res, st| unsafe {
+                        mlx::mlx_broadcast_to(res, vr, vbshape.as_ptr(), vbshape.len(), st)
+                    })?;
+                    let vr = ctx.reshape(vr, &[nq, num_heads, capacity, v_head])?;
+                    (kr, vr)
+                } else {
+                    (k_sel, v_sel)
+                };
+                let q_sel = ctx.transpose(qh, &[2, 1, 0, 3])?; // [nq, num_heads, 1, head]
+                let q_sel = ctx.astype(q_sel, f32t)?;
+                let k_sel = ctx.astype(k_sel, f32t)?;
+                let v_sel = ctx.astype(v_sel, f32t)?;
+                let zero_f = ctx.scalar_f32(0.0);
+                let neg_inf = ctx.scalar_f32(f32::NEG_INFINITY);
+                let mask_sel = ctx.where_(valid, zero_f, neg_inf)?;
+                let mask_sel = ctx.reshape(mask_sel, &[nq, 1, 1, capacity])?;
+                let o = paged_sdpa(ctx, q_sel, k_sel, v_sel, scale, Some(mask_sel), None, 0.0)?;
+                let o = attention_zero_fully_masked_rows(ctx, o, mask_sel)?;
+                let o = ctx.reshape(o, &[nq, out_hidden])?;
+                outs.push(ctx.astype(o, out_dt)?);
+                continue;
+            }
+        }
         let (kh, vh) = if read_len > 0 {
             let first_block = (read_start / block_size) as usize;
             let end_block = ((read_start + read_len + block_size - 1) / block_size) as usize;
@@ -4827,7 +5219,6 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             (kh_new, vh_new)
         };
 
-        let softcap = n.floats.get("softcap").copied().unwrap_or(0.0);
         let native_prefill_gqa = nq > 8
             && g > 1
             && !latent
@@ -4867,12 +5258,13 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
         let qh = ctx.astype(qh, compute_dt)?;
         let kh = ctx.astype(kh, compute_dt)?;
         let vh = ctx.astype(vh, compute_dt)?;
-        let mask = if elide_paged_sdpa_mask(
-            nq,
-            causal,
-            window,
-            compute_dt == mlx::mlx_dtype__MLX_FLOAT16,
-        ) {
+        let mask = if !sparse
+            && elide_paged_sdpa_mask(
+                nq,
+                causal,
+                window,
+                compute_dt == mlx::mlx_dtype__MLX_FLOAT16,
+            ) {
             None
         } else {
             let mut mask = if causal {
@@ -4899,11 +5291,22 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 let neg = ctx.scalar_f32(f32::NEG_INFINITY);
                 mask = ctx.where_(allowed, mask, neg)?;
             }
+            if sparse {
+                mask = sparse_selection_mask(ctx, n, mask, cum[b] as i32, nq, read_start)?;
+            }
             let mask = ctx.astype(mask, compute_dt)?;
             let mask = ctx.reshape(mask, &[1, 1, nq, visible_total])?;
             Some(mask)
         };
-        let o = paged_sdpa(ctx, qh, kh, vh, scale, mask, head_sink, softcap)?; // [1,H,nq,head]
+        let o = if sparse {
+            let mask_arr = mask.unwrap();
+            let o = sparse_safe_paged_sdpa(
+                ctx, qh, kh, vh, scale, mask_arr, head_sink, softcap, num_heads, nq, v_head,
+            )?;
+            attention_zero_fully_masked_rows(ctx, o, mask_arr)?
+        } else {
+            paged_sdpa(ctx, qh, kh, vh, scale, mask, head_sink, softcap)? // [1,H,nq,head]
+        };
         let o = ctx.transpose(o, &[0, 2, 1, 3])?; // [1,nq,H,head]
         let o = ctx.reshape(o, &[nq, out_hidden])?;
         outs.push(ctx.astype(o, out_dt)?);
@@ -4979,7 +5382,69 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
     Ok(())
 }
 
+fn paged_input_slots(sparse: bool) -> [usize; 7] {
+    if sparse {
+        [14, 15, 8, 16, 17, 18, 21]
+    } else {
+        [8, 9, 10, 11, 12, 13, 16]
+    }
+}
+
+fn sparse_selection_mask(
+    ctx: &mut TranslationContext,
+    n: &NodeDesc,
+    base: mlx::mlx_array,
+    start: i32,
+    rows: i32,
+    read_start: i32,
+) -> Result<mlx::mlx_array, MlxError> {
+    let selected = ctx.resolve(&n.inputs[9])?;
+    let counts = ctx.resolve(&n.inputs[10])?;
+    let shape = ctx.shape_of(selected);
+    if shape.len() != 2 || ctx.shape_of(counts) != [shape[0]] || start + rows > shape[0] {
+        return Err("SparsePagedAttention: invalid selection geometry".into());
+    }
+    let capacity = shape[1];
+    let keys = ctx.shape_of(base)[1];
+    let ids = slice(ctx, selected, &[start, 0], &[start + rows, capacity])?;
+    let counts = slice(ctx, counts, &[start], &[start + rows])?;
+    let counts = ctx.reshape(counts, &[rows, 1])?;
+    let rank = ctx.arange(0.0, capacity as f64, 1.0, mlx::mlx_dtype__MLX_INT32)?;
+    let start_idx = ctx.scalar_i32(read_start);
+    let ids = sub(ctx, ids, start_idx)?;
+    let zero = ctx.scalar_i32(0);
+    let sentinel = ctx.scalar_i32(keys);
+    let in_count = ctx.binary(mlx::mlx_less, rank, counts)?;
+    let in_range = ctx.binary(mlx::mlx_less, ids, sentinel)?;
+    let nonnegative = ctx.less_equal(zero, ids)?;
+    let valid = ctx.binary(mlx::mlx_logical_and, in_count, in_range)?;
+    let valid = ctx.binary(mlx::mlx_logical_and, valid, nonnegative)?;
+    let indices = ctx.where_(valid, ids, sentinel)?;
+    let dt = mlx::mlx_dtype__MLX_INT32;
+    let empty = ctx.zeros(&[rows, keys + 1], dt)?;
+    let updates = ctx.astype(valid, dt)?;
+    let hits = ctx.emit(|res, st| unsafe {
+        mlx::mlx_scatter_add_axis(res, empty, indices, updates, 1, st)
+    })?;
+    let hits = slice(ctx, hits, &[0, 0], &[rows, keys])?;
+    // Repeated selection entries contribute separately in the reference softmax.
+    let hits = ctx.astype(hits, mlx::mlx_dtype__MLX_FLOAT32)?;
+    let mask = ctx.unary(mlx::mlx_log, hits)?;
+    let mask = ctx.astype(mask, ctx.dtype_of(base))?;
+    add(ctx, base, mask)
+}
+
 fn paged_attention_claim(node: &NodeView) -> ClaimResult {
+    let sparse = node.op_type() == "SparsePagedAttention";
+    let [
+        cos_slot,
+        sin_slot,
+        mapping_slot,
+        sink_slot,
+        q_norm_slot,
+        k_norm_slot,
+        metadata_slot,
+    ] = paged_input_slots(sparse);
     require!(
         matches!(node.int_attr("is_causal", 1), 0 | 1),
         "is_causal must be 0 or 1"
@@ -5011,11 +5476,30 @@ fn paged_attention_claim(node: &NodeView) -> ClaimResult {
         "PagedAttention is only supported for fp16/bf16 (T)"
     );
     let ninputs = node.num_inputs();
-    require!(
-        (8..=17).contains(&ninputs),
-        "expects 8 required inputs plus optional rotary, scheduling, normalization, and scale inputs, got {}",
-        ninputs
-    );
+    if sparse {
+        require!(
+            (11..=22).contains(&ninputs)
+                && node.string_attr("attention_mode", "selected_only") == "selected_only"
+                && node.string_attr("selected_kv_source", "main") == "main"
+                && [8, 11, 12, 13, 19, 20]
+                    .iter()
+                    .all(|&i| !node.input_present(i)),
+            "only selected-only attention over the main floating KV cache without slot mapping is supported"
+        );
+        require!(
+            node.input_info(9)
+                .is_some_and(|v| is_int32(v.dtype) && v.shape.len() == 2)
+                && node
+                    .input_info(10)
+                    .is_some_and(|v| is_int32(v.dtype) && v.shape.len() == 1),
+            "requires int32 selected_indices [num_tokens,capacity] and selected_counts [num_tokens]"
+        );
+    } else {
+        require!(
+            (8..=17).contains(&ninputs),
+            "expected 8 to 17 inputs, got {ninputs}"
+        );
+    }
     let layout = node.string_attr("kv_cache_layout", "SEPARATE");
     require!(
         matches!(layout.as_str(), "SEPARATE" | "LATENT"),
@@ -5026,8 +5510,8 @@ fn paged_attention_claim(node: &NodeView) -> ClaimResult {
         .input_info(3)
         .is_some_and(|v| kv_cache::integer_cache(v.dtype));
     require!(
-        !latent || !quantized,
-        "quantized LATENT cache contract is not supported"
+        !quantized || (!latent && !sparse),
+        "this cache layout requires floating KV"
     );
     let packed = !latent && !node.input_present(1) && !node.input_present(2);
     for idx in if packed {
@@ -5163,18 +5647,18 @@ fn paged_attention_claim(node: &NodeView) -> ClaimResult {
     // do_rotary=1 needs the cos/sin caches present (inputs 8, 9).
     if node.int_attr("do_rotary", 0) != 0 {
         require!(
-            node.input_present(8) && node.input_present(9),
+            node.input_present(cos_slot) && node.input_present(sin_slot),
             "do_rotary=1 requires cos_cache and sin_cache inputs"
         );
-        match (dtype_of(node, 8), dtype_of(node, 9)) {
+        match (dtype_of(node, cos_slot), dtype_of(node, sin_slot)) {
             (Some(c), Some(s)) => require!(
                 c == out_dt && s == out_dt,
                 "cos_cache/sin_cache must share the output float dtype"
             ),
             _ => deny!("do_rotary=1 requires typed cos_cache/sin_cache"),
         }
-        let cos = node.input_info(8).unwrap();
-        let sin = node.input_info(9).unwrap();
+        let cos = node.input_info(cos_slot).unwrap();
+        let sin = node.input_info(sin_slot).unwrap();
         require!(
             cos.shape.len() == 2 && cos.shape == sin.shape && cos.shape[1] > 0,
             "cos/sin caches must have matching [positions,rotary_dim/2] shapes"
@@ -5189,27 +5673,28 @@ fn paged_attention_claim(node: &NodeView) -> ClaimResult {
             "rotary_offset must be a multiple of 8"
         );
     }
-    if node.input_present(10) {
+    if node.input_present(mapping_slot) {
         require!(
-            node.input_info(10).is_some_and(|v| is_int32(v.dtype)
-                && v.shape.len() == 1
-                && (v.shape[0] < 0 || query.shape[0] < 0 || v.shape[0] == query.shape[0])),
+            node.input_info(mapping_slot)
+                .is_some_and(|v| is_int32(v.dtype)
+                    && v.shape.len() == 1
+                    && (v.shape[0] < 0 || query.shape[0] < 0 || v.shape[0] == query.shape[0])),
             "slot_mapping must be int32 [num_tokens]"
         );
     }
-    if node.input_present(11) {
+    if node.input_present(sink_slot) {
         require!(
-            node.input_info(11)
+            node.input_info(sink_slot)
                 .is_some_and(|v| v.dtype == out_dt && v.shape == [num_heads]),
             "head_sink must be [num_heads] in activation dtype"
         );
     }
     require!(
-        node.input_present(12) == node.input_present(13),
+        node.input_present(q_norm_slot) == node.input_present(k_norm_slot),
         "q_norm_weight and k_norm_weight must be provided together"
     );
-    if node.input_present(12) {
-        for idx in [12usize, 13] {
+    if node.input_present(q_norm_slot) {
+        for idx in [q_norm_slot, k_norm_slot] {
             require!(
                 node.input_info(idx)
                     .is_some_and(|v| v.dtype == out_dt && v.shape == [head]),
@@ -5217,11 +5702,18 @@ fn paged_attention_claim(node: &NodeView) -> ClaimResult {
             );
         }
     }
-    if node.input_present(16) {
+    if node.input_present(metadata_slot) {
         require!(
-            node.input_info(16)
-                .is_some_and(|v| is_int32(v.dtype) && (v.shape == [2] || v.shape == [3])),
-            "attention_metadata must be int32 [2] or [3]"
+            node.input_info(metadata_slot).is_some_and(|v| {
+                is_int32(v.dtype)
+                    && if sparse {
+                        v.shape == [5]
+                    } else {
+                        v.shape == [2] || v.shape == [3]
+                    }
+            }),
+            "attention_metadata must be int32 {}",
+            if sparse { "[5]" } else { "[2] or [3]" }
         );
     }
     if latent {
@@ -5242,7 +5734,10 @@ fn paged_attention_claim(node: &NodeView) -> ClaimResult {
     Ok(())
 }
 
+mod sparse_indexer;
+
 pub fn register_attention(registry: &mut OpRegistry) {
+    sparse_indexer::register(registry);
     shape_keyed(
         registry,
         "com.microsoft",
@@ -5252,6 +5747,18 @@ pub fn register_attention(registry: &mut OpRegistry) {
         paged_attention_op,
         paged_attention_claim,
         "emits MLX Slice and Scatter, which lack Primitive::output_shapes in MLX 0.32.2",
+    );
+    registry.register_eager(
+        OpRegistration {
+            semantic_state: crate::registry::SemanticState::Unknown,
+            domain: "com.microsoft",
+            op_type: "SparsePagedAttention",
+            min_opset: 1,
+            max_opset: 1,
+            handler: paged_attention_op,
+            claim: paged_attention_claim,
+        },
+        "reads packed sequence metadata and builds a selected-key mask",
     );
     // Non-sliding, no-bias GQA uses the slice-free compiled decode route. Sliding-window and
     // attention-bias forms emit Slice and remain eager; unsupported forms are conservative too.

@@ -20,7 +20,11 @@ pub(super) fn claim(
     heads: i64,
     head: i64,
 ) -> ClaimResult {
-    let first_scale = if paged { 14 } else { 12 };
+    let first_scale = match node.op_type().as_str() {
+        "SparsePagedAttention" => 19,
+        _ if paged => 14,
+        _ => 12,
+    };
     let cache_type = node.input_info(3).map(|v| v.dtype).unwrap_or(activation);
     let quantized = integer_cache(cache_type);
     for (cache, scale, side) in [(3, first_scale, "k"), (4, first_scale + 1, "v")] {

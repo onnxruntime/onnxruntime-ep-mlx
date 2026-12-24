@@ -545,6 +545,58 @@ fn cluster_edges(
 
     clusters.sort_by_key(|cluster| cluster[0]);
 
+    // When every node in a large eager graph is supported under one float64
+    // colour (e.g. Qwen4 target with an isolated 24-node ple_tokens state
+    // component), merge small truly disconnected clusters into the main eager
+    // cluster so they don't pay an extra ORT subgraph + mlx_eval round-trip.
+    if clusters.len() > 1
+        && supported.iter().all(|&s| s)
+        && float64.iter().all(|&f| f == float64[0])
+    {
+        let mut main_idx = 0usize;
+        for (ci, cluster) in clusters.iter().enumerate() {
+            if cluster.len() > clusters[main_idx].len() {
+                main_idx = ci;
+            }
+        }
+        let main_is_large_eager = clusters[main_idx].len() > 64
+            && clusters[main_idx]
+                .iter()
+                .any(|&node| compile_class[node] == CompilePartitionClass::Eager);
+        let mut isolated_small = Vec::new();
+        if main_is_large_eager {
+            for (ci, cluster) in clusters.iter().enumerate() {
+                if ci != main_idx && cluster.len() <= 64 {
+                    let members: HashSet<usize> = cluster.iter().copied().collect();
+                    let disconnected = cluster.iter().all(|&node| {
+                        succ[node].iter().all(|s| members.contains(s))
+                            && pred[node].iter().all(|p| members.contains(p))
+                    });
+                    if disconnected {
+                        isolated_small.push(ci);
+                    }
+                }
+            }
+        }
+        if !isolated_small.is_empty() {
+            let mut merged_into_target = Vec::new();
+            for &ci in &isolated_small {
+                merged_into_target.extend_from_slice(&clusters[ci]);
+            }
+            clusters[main_idx].extend_from_slice(&merged_into_target);
+            clusters[main_idx].sort_unstable();
+            let drop_set: HashSet<usize> = isolated_small.into_iter().collect();
+            let mut kept = Vec::with_capacity(clusters.len() - drop_set.len());
+            for (ci, c) in clusters.into_iter().enumerate() {
+                if !drop_set.contains(&ci) {
+                    kept.push(c);
+                }
+            }
+            clusters = kept;
+            clusters.sort_by_key(|cluster| cluster[0]);
+        }
+    }
+
     let mut qid = vec![usize::MAX; n];
     for (cluster_id, cluster) in clusters.iter().enumerate() {
         for &node in cluster {
@@ -1449,5 +1501,134 @@ mod atomic_region_tests {
             broken_atomic_region_nodes(&graph, std::slice::from_ref(&nodes), &[region], true),
             nodes.into_iter().collect::<HashSet<_>>()
         );
+    }
+
+    #[test]
+    fn disconnected_component_merge_positive_and_guard_cases() {
+        // Build a graph with a large main chain (66 nodes) + a small disconnected chain (4 nodes).
+        let make_disconnected_graph = |main_len: usize, small_len: usize, connect: bool| {
+            let mut graph = Graph::new();
+            let input_a = graph.create_named_value("input_a", DataType::Float32, static_shape([1]));
+            let input_b = graph.create_named_value("input_b", DataType::Float32, static_shape([1]));
+            graph.add_input(input_a);
+            graph.add_input(input_b);
+            let mut main_vals = Vec::with_capacity(main_len);
+            let mut main_nodes = Vec::with_capacity(main_len);
+            for i in 0..main_len {
+                let v =
+                    graph.create_named_value(format!("m{i}"), DataType::Float32, static_shape([1]));
+                let src = if i == 0 { input_a } else { main_vals[i - 1] };
+                let n =
+                    graph.insert_node(Node::new(NodeId(0), "Compute", vec![Some(src)], vec![v]));
+                main_vals.push(v);
+                main_nodes.push(n);
+            }
+            let mut small_vals = Vec::with_capacity(small_len);
+            let mut small_nodes = Vec::with_capacity(small_len);
+            for i in 0..small_len {
+                let v =
+                    graph.create_named_value(format!("s{i}"), DataType::Float32, static_shape([1]));
+                let src = if i == 0 {
+                    if connect { main_vals[0] } else { input_b }
+                } else {
+                    small_vals[i - 1]
+                };
+                let n =
+                    graph.insert_node(Node::new(NodeId(0), "Compute", vec![Some(src)], vec![v]));
+                small_vals.push(v);
+                small_nodes.push(n);
+            }
+            (graph, main_nodes, small_nodes)
+        };
+
+        // Positive case: large cluster (>64) with an Eager node + small isolated component (<=64)
+        // merges into one partition in topological order.
+        let (graph, main_nodes, small_nodes) = make_disconnected_graph(66, 4, false);
+        let order: Vec<NodeId> = main_nodes.iter().chain(&small_nodes).copied().collect();
+        let total = order.len();
+        let mut modes = vec![CompilePartitionClass::Shapeless; total];
+        modes[0] = CompilePartitionClass::Eager;
+        let clusters = build_convex_clusters(
+            &graph,
+            &order,
+            &vec![true; total],
+            &vec![false; total],
+            &modes,
+        );
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0], order);
+
+        // Positive via build_convex_clusters_with_regions too.
+        let clusters_r = build_convex_clusters_with_regions(
+            &graph,
+            &order,
+            &vec![true; total],
+            &vec![false; total],
+            &modes,
+            &[],
+        );
+        assert_eq!(clusters_r.len(), 1);
+        assert_eq!(clusters_r[0], order);
+
+        // Guard 1: main cluster >64 without any Eager node stays separate from the small component
+        // (use ShapeKeyed, since all-Shapeless branches intentionally coalesce later in cluster_edges).
+        let shape_keyed_only = vec![CompilePartitionClass::ShapeKeyed; total];
+        let clusters = build_convex_clusters(
+            &graph,
+            &order,
+            &vec![true; total],
+            &vec![false; total],
+            &shape_keyed_only,
+        );
+        assert_eq!(clusters.len(), 2);
+
+        // Guard 2: unsupported node present -> do not merge disconnected components.
+        let mut supported = vec![true; total];
+        supported[total - 1] = false;
+        let clusters =
+            build_convex_clusters(&graph, &order, &supported, &vec![false; total], &modes);
+        assert_eq!(clusters.len(), 2);
+
+        // Guard 3: mixed float64 cluster -> do not merge into float32 main cluster.
+        let mut f64_flags = vec![false; total];
+        for flag in f64_flags.iter_mut().skip(66) {
+            *flag = true;
+        }
+        let clusters =
+            build_convex_clusters(&graph, &order, &vec![true; total], &f64_flags, &modes);
+        assert_eq!(clusters.len(), 2);
+
+        // Guard 4: second disconnected component >64 nodes -> stays separate.
+        let (big2_graph, m_nodes, s_nodes) = make_disconnected_graph(66, 65, false);
+        let big2_order: Vec<NodeId> = m_nodes.iter().chain(&s_nodes).copied().collect();
+        let big2_total = big2_order.len();
+        let mut big2_modes = vec![CompilePartitionClass::Shapeless; big2_total];
+        big2_modes[0] = CompilePartitionClass::Eager;
+        let clusters = build_convex_clusters(
+            &big2_graph,
+            &big2_order,
+            &vec![true; big2_total],
+            &vec![false; big2_total],
+            &big2_modes,
+        );
+        assert_eq!(clusters.len(), 2);
+
+        // Guard 5: connected small component split by an unsupported barrier must NOT merge across
+        // the unsupported node.
+        let (conn_graph, m_nodes, s_nodes) = make_disconnected_graph(66, 4, true);
+        let conn_order: Vec<NodeId> = m_nodes.iter().chain(&s_nodes).copied().collect();
+        let conn_total = conn_order.len();
+        let mut conn_modes = vec![CompilePartitionClass::Shapeless; conn_total];
+        conn_modes[0] = CompilePartitionClass::Eager;
+        let mut conn_supported = vec![true; conn_total];
+        conn_supported[66] = false; // barrier between main[0] and small[1..4]
+        let clusters = build_convex_clusters(
+            &conn_graph,
+            &conn_order,
+            &conn_supported,
+            &vec![false; conn_total],
+            &conn_modes,
+        );
+        assert_eq!(clusters.len(), 2);
     }
 }

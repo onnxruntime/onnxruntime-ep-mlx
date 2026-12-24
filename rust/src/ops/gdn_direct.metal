@@ -18,6 +18,8 @@ struct GdnDirectParams {
   int SIGMOID;
   int NORM;
   int WRITE_SENTINEL;
+  int DECAY_F16;
+  int BETA_F16;
   float scale;
 };
 
@@ -26,8 +28,8 @@ inline void gdn_direct_f16_impl(
     const device half* qkv,
     const device int* offsets,
     const device float* initial,
-    const device float* decay,
-    const device float* beta,
+    const device half* decay,
+    const device half* beta,
     const device float* a_log,
     const device float* dt_bias,
     const device int* counts,
@@ -116,7 +118,9 @@ inline void gdn_direct_f16_impl(
     float rk = p.NORM ? fast::rsqrt(simd_sum(nk) + 1e-12f) : 1.0f;
     float g = 1.0f;
     if (p.DECAY) {
-      float x = decay[t * p.H + h];
+      float x = p.DECAY_F16
+                    ? float(decay[t * p.H + h])
+                    : reinterpret_cast<const device float*>(decay)[t * p.H + h];
       if (p.SOFTPLUS) {
         x += dt_bias[h];
         x = -precise::exp(a_log[h]) *
@@ -146,7 +150,9 @@ inline void gdn_direct_f16_impl(
       }
     }
     if (p.BETA) {
-      float rate = beta[t * p.H + h];
+      float rate = p.BETA_F16
+                       ? float(beta[t * p.H + h])
+                       : reinterpret_cast<const device float*>(beta)[t * p.H + h];
       if (p.SIGMOID) {
         rate = 1.0f / (1.0f + precise::exp(-rate));
       }
@@ -220,8 +226,8 @@ kernel void ort_mlx_gdn_direct_f16_k128_cap(
     const device half* qkv [[buffer(0)]],
     const device int* offsets [[buffer(1)]],
     const device float* initial [[buffer(2)]],
-    const device float* decay [[buffer(3)]],
-    const device float* beta [[buffer(4)]],
+    const device half* decay [[buffer(3)]],
+    const device half* beta [[buffer(4)]],
     const device float* a_log [[buffer(5)]],
     const device float* dt_bias [[buffer(6)]],
     const device int* counts [[buffer(7)]],
@@ -241,8 +247,8 @@ kernel void ort_mlx_gdn_direct_f16_k128_cap_paired(
     const device half* qkv [[buffer(0)]],
     const device int* offsets [[buffer(1)]],
     const device float* initial [[buffer(2)]],
-    const device float* decay [[buffer(3)]],
-    const device float* beta [[buffer(4)]],
+    const device half* decay [[buffer(3)]],
+    const device half* beta [[buffer(4)]],
     const device float* a_log [[buffer(5)]],
     const device float* dt_bias [[buffer(6)]],
     const device int* counts [[buffer(7)]],
@@ -262,8 +268,8 @@ kernel void ort_mlx_gdn_direct_f16_k128_nocap(
     const device half* qkv [[buffer(0)]],
     const device int* offsets [[buffer(1)]],
     const device float* initial [[buffer(2)]],
-    const device float* decay [[buffer(3)]],
-    const device float* beta [[buffer(4)]],
+    const device half* decay [[buffer(3)]],
+    const device half* beta [[buffer(4)]],
     const device float* a_log [[buffer(5)]],
     const device float* dt_bias [[buffer(6)]],
     const device int* counts [[buffer(7)]],
@@ -283,8 +289,8 @@ kernel void ort_mlx_gdn_direct_f16_k128_nocap_paired(
     const device half* qkv [[buffer(0)]],
     const device int* offsets [[buffer(1)]],
     const device float* initial [[buffer(2)]],
-    const device float* decay [[buffer(3)]],
-    const device float* beta [[buffer(4)]],
+    const device half* decay [[buffer(3)]],
+    const device half* beta [[buffer(4)]],
     const device float* a_log [[buffer(5)]],
     const device float* dt_bias [[buffer(6)]],
     const device int* counts [[buffer(7)]],
@@ -309,8 +315,8 @@ inline void gdn_direct_f16_k128_tg_impl(
     const device half* qkv,
     const device int* offsets,
     const device float* initial,
-    const device float* decay,
-    const device float* beta,
+    const device half* decay,
+    const device half* beta,
     const device float* a_log,
     const device float* dt_bias,
     const device int* counts,
@@ -370,7 +376,9 @@ inline void gdn_direct_f16_k128_tg_impl(
     if (lane == 0) {
       float g = 1.0f;
       if (p.DECAY) {
-        float x = decay[t * p.H + h];
+        float x = p.DECAY_F16
+                      ? float(decay[t * p.H + h])
+                      : reinterpret_cast<const device float*>(decay)[t * p.H + h];
         if (p.SOFTPLUS) {
           x += dt_bias[h];
           x = -precise::exp(a_log[h]) *
@@ -381,7 +389,9 @@ inline void gdn_direct_f16_k128_tg_impl(
       sm_g[simd] = g;
       float rate = 1.0f;
       if (p.BETA) {
-        rate = beta[t * p.H + h];
+        rate = p.BETA_F16
+                   ? float(beta[t * p.H + h])
+                   : reinterpret_cast<const device float*>(beta)[t * p.H + h];
         if (p.SIGMOID) {
           rate = 1.0f / (1.0f + precise::exp(-rate));
         }
@@ -493,8 +503,8 @@ kernel void ort_mlx_gdn_direct_f16_k128_tg_cap(
     const device half* qkv [[buffer(0)]],
     const device int* offsets [[buffer(1)]],
     const device float* initial [[buffer(2)]],
-    const device float* decay [[buffer(3)]],
-    const device float* beta [[buffer(4)]],
+    const device half* decay [[buffer(3)]],
+    const device half* beta [[buffer(4)]],
     const device float* a_log [[buffer(5)]],
     const device float* dt_bias [[buffer(6)]],
     const device int* counts [[buffer(7)]],
@@ -520,8 +530,8 @@ kernel void ort_mlx_gdn_direct_f16_k128_tg_nocap(
     const device half* qkv [[buffer(0)]],
     const device int* offsets [[buffer(1)]],
     const device float* initial [[buffer(2)]],
-    const device float* decay [[buffer(3)]],
-    const device float* beta [[buffer(4)]],
+    const device half* decay [[buffer(3)]],
+    const device half* beta [[buffer(4)]],
     const device float* a_log [[buffer(5)]],
     const device float* dt_bias [[buffer(6)]],
     const device int* counts [[buffer(7)]],

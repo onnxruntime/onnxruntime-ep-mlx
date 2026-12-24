@@ -31,6 +31,12 @@ control. Compilation hashes large initializers using ARM SHA-256 dispatch;
 subsequent runs use each plan's cached handles. Small constants, live inputs and
 derived layout/quantization caches keep their existing paths.
 
+For large external-data initializers, set
+`ONNXRUNTIME_EP_MLX_SHARED_MMAP_MIN_BYTES=<bytes>` (positive integer, disabled
+when unset or `0`) to map read-only ranges of at least that byte size with
+`MAP_SHARED` instead of `MAP_PRIVATE`. This allows the OS to share clean
+file-backed pages across processes and reclaim them under memory pressure.
+
 ## Full-task timing and memory
 
 The pinned model is `Qwen/Qwen3.5-0.8B`, revision

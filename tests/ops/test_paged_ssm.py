@@ -7,6 +7,7 @@ import ml_dtypes
 import numpy as np
 import onnx
 import onnx_ir as ir
+import onnxruntime as ort
 import pytest
 from test_ssm_contracts import strict_session
 from test_ssm_quant import build
@@ -877,3 +878,133 @@ def test_packed_delta(dtype, rule, geometry, fused, norm, with_gates, capacity, 
         session.run_with_iobinding(binding)
         for result, reference in zip(binding.copy_outputs_to_cpu(), expected):
             np.testing.assert_allclose(result, reference, rtol=3e-3, atol=3e-5)
+
+
+@pytest.mark.parametrize(
+    "v,capacity,decay_dtype,beta_dtype,force_fallback",
+    [
+        # Direct TG path (v % 16 == 0, k == 128, fp16 qkv), with and without state capture.
+        (16, 0, np.float16, np.float16, False),
+        (16, 4, np.float16, np.float16, False),
+        # Direct paired-v path (v even, v % 16 != 0).
+        (18, 0, np.float16, np.float16, False),
+        # Direct unpaired-v path (v odd).
+        (17, 0, np.float16, np.float16, False),
+        # FP32 decay/beta control with FP16 qkv.
+        (16, 0, np.float32, np.float32, False),
+        # Fallback path: feeding state output to Identity with graph optimizations disabled
+        # preserves the Identity consumer, disabling direct state output while v % 16 != 0
+        # disables TG so the non-direct FP32-cast fallback executes.
+        (18, 0, np.float16, np.float16, True),
+    ],
+)
+@pytest.mark.parametrize("tokens", [1, 4, 8])
+def test_gated_delta_fp16_decay_beta_routes(
+    v, capacity, decay_dtype, beta_dtype, force_fallback, tokens
+):
+    hq, h, k = 2, 4, 128
+    rng = np.random.default_rng(907 + v * 17 + tokens + int(force_fallback) * 100)
+    feeds = {
+        "qkv": (rng.normal(size=(tokens, 2 * hq * k + h * v)) * 0.1).astype(np.float16),
+        "offsets": np.array([0, tokens // 2, tokens], np.int32),
+        "decay": rng.normal(size=(tokens, h)).astype(decay_dtype),
+        "beta": rng.normal(size=(tokens, h)).astype(beta_dtype),
+        "state": (rng.normal(size=(2, h, v, k)) * 0.1).astype(np.float32),
+        "a_log": rng.normal(size=h).astype(np.float32),
+        "dt_bias": rng.normal(size=h).astype(np.float32),
+    }
+    inputs = [
+        m.tensor("qkv", ir.DataType.FLOAT16, ["tokens", 2 * hq * k + h * v]),
+        ir.Value(name=""),
+        ir.Value(name=""),
+        m.tensor("offsets", ir.DataType.INT32, [3]),
+        m.tensor("decay", storage_type(decay_dtype), ["tokens", h]),
+        m.tensor("beta", storage_type(beta_dtype), ["tokens", h]),
+        m.tensor("state", ir.DataType.FLOAT, [2, h, v, k]),
+        m.tensor("a_log", ir.DataType.FLOAT, [h]),
+        m.tensor("dt_bias", ir.DataType.FLOAT, [h]),
+    ]
+    attrs = [
+        ir.Attr("update_rule", ir.AttributeType.STRING, "gated_delta"),
+        ir.Attr("gate_activation", ir.AttributeType.STRING, "softplus"),
+        ir.Attr("beta_activation", ir.AttributeType.STRING, "sigmoid"),
+        ir.Attr("qk_l2_norm", ir.AttributeType.INT, 1),
+        ir.Attr("scale", ir.AttributeType.FLOAT, 0.0),
+    ]
+    outputs = [
+        m.tensor("output", ir.DataType.FLOAT16, ["tokens", h, v]),
+        m.tensor("final", ir.DataType.FLOAT, [2, h, v, k]),
+    ]
+    if capacity:
+        feeds["counts"] = np.array([2, 99], np.int32)
+        inputs.append(m.tensor("counts", ir.DataType.INT32, [2]))
+        attrs.append(ir.Attr("state_update_capacity", ir.AttributeType.INT, capacity))
+        outputs.append(
+            m.tensor("updates", ir.DataType.FLOAT, [2, capacity * (h + hq * k + h * v)])
+        )
+    if force_fallback:
+        gdn_state = m.tensor("gdn_state", ir.DataType.FLOAT, [2, h, v, k])
+        gdn_node = ir.Node(
+            "com.microsoft",
+            "GatedDeltaNet",
+            inputs,
+            attrs,
+            outputs=[outputs[0], gdn_state, *outputs[2:]],
+        )
+        id_node = ir.Node("", "Identity", [gdn_state], outputs=[outputs[1]])
+        graph = ir.Graph(
+            [v for v in inputs if v.name],
+            outputs,
+            nodes=[gdn_node, id_node],
+            opset_imports={"": 21, "com.microsoft": 1},
+        )
+        serialized = ir.to_proto(ir.Model(graph, ir_version=10)).SerializeToString()
+    else:
+        serialized = build("GatedDeltaNet", inputs, outputs, attrs=attrs, domain="com.microsoft")
+    options = ort.SessionOptions()
+    options.log_severity_level = 3
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    if force_fallback:
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    try:
+        session = ort.InferenceSession(serialized, options, providers=["MLXExecutionProvider"])
+        session.disable_fallback()
+    except ort.capi.onnxruntime_pybind11_state.InvalidGraph as exc:
+        msg = str(exc)
+        is_fp16_gate_schema_error = (
+            decay_dtype == np.float16 or beta_dtype == np.float16
+        ) and (
+            "does not match expected type (tensor(float))" in msg
+            or (
+                "Type 'tensor(float16)'" in msg
+                and "GatedDeltaNet" in msg
+                and ("(decay)" in msg or "(beta)" in msg)
+            )
+        )
+        if is_fp16_gate_schema_error:
+            pytest.skip(
+                "Installed ONNX Runtime GatedDeltaNet schema requires FP32 decay/beta; "
+                "FP16 gate paths are covered by Rust unit tests in paged_ssm::gdn_direct_tests."
+            )
+        raise
+    actual = session.run(None, runtime_feeds(feeds))
+    expected = delta_reference(
+        feeds, hq, h, k, v, "gated_delta", True, True, 0.0, capacity
+    )
+    np.testing.assert_allclose(actual[0], expected[0], rtol=5e-3, atol=5e-4)
+    np.testing.assert_allclose(actual[1], expected[1], rtol=3e-3, atol=2e-4)
+    if capacity:
+        for b, (start, end) in enumerate(pairwise(feeds["offsets"])):
+            count = max(0, min(int(feeds["counts"][b]), capacity, end - start))
+            for lo, width in [
+                (0, h),
+                (capacity * h, hq * k),
+                (capacity * (h + hq * k), h * v),
+            ]:
+                np.testing.assert_allclose(
+                    actual[2][b, lo : lo + count * width],
+                    expected[2][b, lo : lo + count * width],
+                    rtol=3e-3,
+                    atol=2e-4,
+                )
+

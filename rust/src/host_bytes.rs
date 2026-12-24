@@ -79,6 +79,7 @@ struct WindowKey {
     mtime: (i64, i64),
     offset: u64,
     len: usize,
+    shared: bool,
 }
 
 static WINDOWS: OnceLock<Mutex<HashMap<WindowKey, Weak<HostBytes>>>> = OnceLock::new();
@@ -92,6 +93,7 @@ pub(crate) fn map_file_range(
     path: &Path,
     offset: u64,
     len: usize,
+    shared: bool,
 ) -> Result<Option<Arc<HostBytes>>, String> {
     if !mapping_enabled() || len == 0 {
         return Ok(None);
@@ -128,6 +130,7 @@ pub(crate) fn map_file_range(
         mtime: (meta.mtime(), meta.mtime_nsec()),
         offset,
         len,
+        shared,
     };
     let mut index = WINDOWS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -148,7 +151,11 @@ pub(crate) fn map_file_range(
             std::ptr::null_mut(),
             map_len,
             libc::PROT_READ,
-            libc::MAP_PRIVATE,
+            if shared {
+                libc::MAP_SHARED
+            } else {
+                libc::MAP_PRIVATE
+            },
             std::os::fd::AsRawFd::as_raw_fd(&file),
             start as libc::off_t,
         )
@@ -189,26 +196,43 @@ mod tests {
     fn windows_are_page_aligned_shared_and_bounded() {
         let data: Vec<u8> = (0..70_000u32).map(|i| i as u8).collect();
         let path = temp_file("window", &data);
-        let first = map_file_range(&path, 20_032, 30_000).unwrap().unwrap();
+        let first = map_file_range(&path, 20_032, 30_000, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(&first[..], &data[20_032..50_032]);
         let (base, map_len, delta) = first.window().unwrap();
         assert!((base as usize).is_multiple_of(METAL_PAGE) && map_len.is_multiple_of(METAL_PAGE));
         assert_eq!(delta, 20_032 % METAL_PAGE);
-        let same = map_file_range(&path, 20_032, 30_000).unwrap().unwrap();
+        let same = map_file_range(&path, 20_032, 30_000, false)
+            .unwrap()
+            .unwrap();
         assert!(Arc::ptr_eq(&first, &same));
-        assert!(map_file_range(&path, 60_000, 10_001).is_err());
+        assert!(map_file_range(&path, 60_000, 10_001, false).is_err());
         std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn rewritten_file_maps_new_contents() {
         let path = temp_file("rewrite", &[1; 32768]);
-        let old = map_file_range(&path, 0, 32768).unwrap().unwrap();
+        let old = map_file_range(&path, 0, 32768, false).unwrap().unwrap();
         std::fs::remove_file(&path).unwrap();
         temp_file("rewrite", &[2; 40000]);
-        let new = map_file_range(&path, 0, 32768).unwrap().unwrap();
+        let new = map_file_range(&path, 0, 32768, false).unwrap().unwrap();
         assert!(!Arc::ptr_eq(&old, &new));
         assert!(old.iter().all(|&b| b == 1) && new.iter().all(|&b| b == 2));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shared_and_private_windows_are_interned_separately() {
+        let bytes = vec![3; 32768];
+        let path = temp_file("mapping-mode", &bytes);
+        let private = map_file_range(&path, 16, 20000, false).unwrap().unwrap();
+        let shared = map_file_range(&path, 16, 20000, true).unwrap().unwrap();
+        let shared_again = map_file_range(&path, 16, 20000, true).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&private, &shared));
+        assert!(Arc::ptr_eq(&shared, &shared_again));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(&shared[..], &private[..]);
     }
 }

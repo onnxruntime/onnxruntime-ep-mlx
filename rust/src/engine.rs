@@ -698,7 +698,10 @@ impl ScatterPlanStats {
     fn from_nodes(nodes: &[NodeDesc]) -> Self {
         fn collect(nodes: &[NodeDesc], stats: &mut ScatterPlanStats, ctx_set: &mut HashSet<usize>) {
             for node in nodes {
-                if node.op_type == "PagedAttention" {
+                if matches!(
+                    node.op_type.as_str(),
+                    "PagedAttention" | "SparsePagedAttention"
+                ) {
                     stats.has_paged_attention = true;
                 }
                 if node.op_type == "GatedDeltaNet" {
@@ -1327,6 +1330,11 @@ pub struct TranslationContext<'a> {
     used_fast_topk: bool,
     /// True once external ORT outputs have been published or mutated during this execution.
     outputs_mutated: bool,
+    /// True once mid-translation `mlx_async_eval` has submitted work on `self.stream` that must
+    /// be synchronized before returning an error and releasing unowned caller buffers.
+    has_in_flight_async_eval: bool,
+    /// Roots submitted to mid-translation `mlx_async_eval`, kept alive until synchronized.
+    async_eval_batches: Vec<VectorArray>,
     /// Optional session-scoped cross-subgraph GPU shadow pipeline.
     shadow: Option<&'a crate::shadow::ShadowPipeline>,
     /// Shadowed host input tokens consumed during this translation.
@@ -1396,6 +1404,8 @@ impl<'a> TranslationContext<'a> {
             empty_scan_template: false,
             used_fast_topk: false,
             outputs_mutated: false,
+            has_in_flight_async_eval: false,
+            async_eval_batches: Vec::new(),
             shadow: None,
             consumed_shadow_tokens: Vec::new(),
             consumed_shadow_ctx_indices: HashSet::new(),
@@ -2190,15 +2200,20 @@ impl<'a> TranslationContext<'a> {
         let (data, shape, dtype) = self.read_ctx_input(input.ctx_index)?;
         let patches = self.contiguous(patches)?;
         let array = std::mem::ManuallyDrop::new(Array::from_raw(patches));
-        if shape.len() != 4 || array.dtype() != mlx_dtype_from_onnx(dtype) {
+        if !(shape.len() == 3 || shape.len() == 4) || array.dtype() != mlx_dtype_from_onnx(dtype) {
             return Err(
-                "MLX: cache patches must preserve the rank-4 input dtype and geometry".into(),
+                "MLX: cache patches must preserve the rank-3/rank-4 input dtype and geometry"
+                    .into(),
             );
         }
-        let row_bytes = (shape[2] as usize)
-            .checked_mul(shape[3] as usize)
-            .and_then(|v| v.checked_mul(array.itemsize()))
-            .ok_or("MLX: cache patch row size exceeds address space")?;
+        let row_bytes = if shape.len() == 4 {
+            (shape[2] as usize)
+                .checked_mul(shape[3] as usize)
+                .and_then(|v| v.checked_mul(array.itemsize()))
+        } else {
+            (shape[2] as usize).checked_mul(array.itemsize())
+        }
+        .ok_or("MLX: cache patch row size exceeds address space")?;
         if rows.len().checked_mul(row_bytes) != Some(array.size() * array.itemsize()) {
             return Err("MLX: cache patch storage must contain one complete row per slot".into());
         }
@@ -2239,16 +2254,18 @@ impl<'a> TranslationContext<'a> {
                 self.patched_alias_outputs.insert(output.name.clone());
             }
         }
-        let copies = rows
+        let copies: Vec<_> = rows
             .iter()
             .enumerate()
             .map(|(i, &row)| (i * row_bytes..(i + 1) * row_bytes, row * row_bytes))
             .collect();
-        self.input_writebacks.push(InputWriteback {
-            destination: data as *mut c_void,
-            array: patches,
-            copies,
-        });
+        if !copies.is_empty() {
+            self.input_writebacks.push(InputWriteback {
+                destination: data as *mut c_void,
+                array: patches,
+                copies,
+            });
+        }
         Ok(updated)
     }
 
@@ -2301,7 +2318,7 @@ impl<'a> TranslationContext<'a> {
             return Ok(false);
         }
         let (data, shape, dtype) = self.read_ctx_input(input.ctx_index)?;
-        if data.is_null() || shape.len() != 4 {
+        if data.is_null() || !(shape.len() == 3 || shape.len() == 4) {
             return Ok(false);
         }
         let mut out_val = std::ptr::null_mut();
@@ -4164,10 +4181,205 @@ impl<'a> TranslationContext<'a> {
     }
 
     pub(crate) fn translate_nodes(&mut self, nodes: &[NodeDesc]) -> Result<(), MlxError> {
-        for node in nodes {
+        // Partial-slice callers (e.g. `Schedule::execute`, region traces, and subgraphs) only
+        // pass a sub-range of the partition, so intra-slice liveness pruning would drop
+        // intermediates consumed by later regions or external outputs produced earlier.
+        self.translate_nodes_with_streaming(nodes, false)
+    }
+
+    fn translate_nodes_with_streaming(
+        &mut self,
+        nodes: &[NodeDesc],
+        allow_streaming: bool,
+    ) -> Result<(), MlxError> {
+        static STREAM_QMOE_EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let stream_every = *STREAM_QMOE_EVERY.get_or_init(|| {
+            std::env::var("ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+        });
+        self.translate_nodes_inner(nodes, allow_streaming, stream_every)
+    }
+
+    fn translate_nodes_inner(
+        &mut self,
+        nodes: &[NodeDesc],
+        allow_streaming: bool,
+        stream_every: usize,
+    ) -> Result<(), MlxError> {
+        // Only stream during full-partition eager small-T decode (never while tracing compiled
+        // closures or translating partial slices from `Schedule::execute`) so mid-translation
+        // `mlx_async_eval` overlaps CPU translation behind GPU work without dropping cross-region
+        // intermediates/external outputs, pinning large prefill activations, or passing tracer
+        // arrays to `mlx_async_eval`.
+        let mut stream_enabled =
+            allow_streaming && !self.is_capturing() && stream_every > 0 && nodes.len() >= 128;
+        let mut stream_checked_t = false;
+        let mut qmoe_seen: usize = 0;
+        let mut chunk_start: usize = 0;
+        let mut scatter_flushed: usize = self.gpu_scatter_roots.len();
+        let mut invalidated_direct_ptrs: Vec<(usize, usize)> = Vec::new();
+
+        for (idx, node) in nodes.iter().enumerate() {
             crate::registry::translate(self, node)?;
+            if stream_enabled && node.op_type == "QMoE" {
+                if !stream_checked_t {
+                    stream_checked_t = true;
+                    let is_decode = node
+                        .outputs
+                        .first()
+                        .and_then(|o| self.env.get(&o.name))
+                        .is_some_and(|&a| {
+                            let ndim = unsafe { mlxsys::mlx_array_ndim(a) };
+                            if ndim < 2 {
+                                return false;
+                            }
+                            let shape = unsafe {
+                                std::slice::from_raw_parts(mlxsys::mlx_array_shape(a), ndim)
+                            };
+                            shape[..ndim - 1]
+                                .iter()
+                                .try_fold(1i64, |acc, &d| acc.checked_mul(d as i64))
+                                .is_some_and(|tokens| tokens <= 16)
+                        });
+                    if !is_decode {
+                        stream_enabled = false;
+                        continue;
+                    }
+                }
+                qmoe_seen += 1;
+                if qmoe_seen.is_multiple_of(stream_every) && idx + 32 < nodes.len() {
+                    if let Some(shadow) = self.shadow {
+                        for &(dst_ptr, dst_bytes) in self.direct_written_outputs.values() {
+                            if dst_ptr != 0
+                                && dst_bytes > 0
+                                && !invalidated_direct_ptrs.contains(&(dst_ptr, dst_bytes))
+                            {
+                                shadow.invalidate_overlap(dst_ptr, dst_bytes)?;
+                                invalidated_direct_ptrs.push((dst_ptr, dst_bytes));
+                            }
+                        }
+                    }
+                    let mut chunk_outs = VectorArray::new();
+                    for o in &node.outputs {
+                        if let Some(&a) = self.env.get(&o.name) {
+                            chunk_outs.append(a);
+                        }
+                    }
+                    for prev in &nodes[chunk_start..=idx] {
+                        for o in &prev.outputs {
+                            if o.external
+                                && !self.patched_alias_outputs.contains(&o.name)
+                                && let Some(&a) = self.env.get(&o.name)
+                            {
+                                chunk_outs.append(a);
+                            }
+                        }
+                    }
+                    let has_new_scatters = scatter_flushed < self.gpu_scatter_roots.len();
+                    for root in &self.gpu_scatter_roots[scatter_flushed..] {
+                        chunk_outs.append(*root);
+                    }
+                    scatter_flushed = self.gpu_scatter_roots.len();
+                    chunk_start = idx + 1;
+                    // Prune dead intermediates from `env`, `astype_cache`, and `arena` BEFORE
+                    // submitting `mlx_async_eval` so MLX can immediately recycle GPU memory as
+                    // each chunk completes instead of pinning every intermediate until the end
+                    // of the partition.
+                    fn collect_live_node_deps<'b>(
+                        nodes: &'b [NodeDesc],
+                        live: &mut HashSet<&'b str>,
+                    ) {
+                        for rem in nodes {
+                            rem.visit_runtime_dependencies(&mut |dep| {
+                                if !dep.name.is_empty() {
+                                    live.insert(dep.name.as_str());
+                                }
+                            });
+                            for sg in &rem.subgraphs {
+                                for out_name in &sg.output_names {
+                                    if !out_name.is_empty() {
+                                        live.insert(out_name.as_str());
+                                    }
+                                }
+                                collect_live_node_deps(&sg.nodes, live);
+                            }
+                        }
+                    }
+                    let mut live_names: HashSet<&str> = HashSet::new();
+                    collect_live_node_deps(&nodes[idx + 1..], &mut live_names);
+                    for prev in &nodes[..=idx] {
+                        for o in &prev.outputs {
+                            if o.external && !self.patched_alias_outputs.contains(&o.name) {
+                                live_names.insert(o.name.as_str());
+                            }
+                        }
+                    }
+                    self.env
+                        .retain(|name, _| live_names.contains(name.as_str()));
+                    self.astype_cache.clear();
+                    let mut live_ptrs: HashSet<usize> = HashSet::with_capacity(
+                        self.env.len()
+                            + self.temporary_arrays.len()
+                            + self.input_writebacks.len()
+                            + self.gpu_scatter_roots.len()
+                            + self.compiled_workspace_guards.len(),
+                    );
+                    for &arr in self.env.values() {
+                        live_ptrs.insert(arr.ctx as usize);
+                    }
+                    for &arr in self.temporary_arrays.values() {
+                        live_ptrs.insert(arr.ctx as usize);
+                    }
+                    for wb in &self.input_writebacks {
+                        live_ptrs.insert(wb.array.ctx as usize);
+                    }
+                    for &root in &self.gpu_scatter_roots {
+                        live_ptrs.insert(root.ctx as usize);
+                    }
+                    for &guard in &self.compiled_workspace_guards {
+                        live_ptrs.insert(guard.ctx as usize);
+                    }
+                    self.arena
+                        .retain(|arr| live_ptrs.contains(&(arr.as_raw().ctx as usize)));
+                    if chunk_outs.size() > 0 {
+                        if !self.direct_written_outputs.is_empty() || has_new_scatters {
+                            self.outputs_mutated = true;
+                        }
+                        let status = unsafe { mlxsys::mlx_async_eval(chunk_outs.as_raw()) };
+                        if status != 0 {
+                            let mut failed = self.take_in_flight_async_eval_roots();
+                            for i in 0..chunk_outs.size() {
+                                failed.append(chunk_outs.get(i).as_raw());
+                            }
+                            self.handle_failed_eval(
+                                self.stream,
+                                failed,
+                                "intra-partition asynchronous evaluation",
+                            );
+                            return Err(
+                                "MLX: intra-partition asynchronous evaluation failed".into()
+                            );
+                        }
+                        self.has_in_flight_async_eval = true;
+                        self.async_eval_batches.push(chunk_outs);
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    fn take_in_flight_async_eval_roots(&mut self) -> VectorArray {
+        self.has_in_flight_async_eval = false;
+        let mut combined = VectorArray::new();
+        for batch in self.async_eval_batches.drain(..) {
+            for i in 0..batch.size() {
+                combined.append(batch.get(i).as_raw());
+            }
+        }
+        combined
     }
 
     pub(crate) fn region_call_context(
@@ -4290,7 +4502,7 @@ impl<'a> TranslationContext<'a> {
             if let Some(schedule) = &mut schedule {
                 schedule.execute(self, &nodes)
             } else {
-                self.translate_nodes(&nodes)
+                self.translate_nodes_with_streaming(&nodes, true)
             }
         };
         if allow_regional {
@@ -4298,6 +4510,14 @@ impl<'a> TranslationContext<'a> {
         }
         if result.is_ok() {
             result = self.finish_boundary(&nodes);
+        }
+        if result.is_err() && self.has_in_flight_async_eval {
+            let pending = self.take_in_flight_async_eval_roots();
+            self.handle_failed_eval(
+                self.stream,
+                pending,
+                "post-async-eval error synchronization",
+            );
         }
         // Restore the plan's node list (we only borrowed it).
         self.plan.nodes = nodes;
@@ -4378,6 +4598,12 @@ impl<'a> TranslationContext<'a> {
                 );
             }
             if capture.is_some() {
+                if self.has_in_flight_async_eval {
+                    let prior = self.take_in_flight_async_eval_roots();
+                    for i in 0..prior.size() {
+                        outs.append(prior.get(i).as_raw());
+                    }
+                }
                 let _eval = tr.eval_region();
                 if let Err(err) = mlx::eval(&outs) {
                     self.handle_failed_eval(self.stream, outs, "captured device evaluation");
@@ -4387,6 +4613,12 @@ impl<'a> TranslationContext<'a> {
             }
             let result = unsafe { mlxsys::mlx_async_eval(outs.as_raw()) };
             if result != 0 {
+                if self.has_in_flight_async_eval {
+                    let prior = self.take_in_flight_async_eval_roots();
+                    for i in 0..prior.size() {
+                        outs.append(prior.get(i).as_raw());
+                    }
+                }
                 self.handle_failed_eval(self.stream, outs, "asynchronous device evaluation");
                 return Err(
                     "MLX: asynchronous device output evaluation failed; inspect GPU availability"
@@ -4458,6 +4690,12 @@ impl<'a> TranslationContext<'a> {
                 if dst_ptr != 0 && dst_bytes > 0 {
                     shadow.invalidate_overlap(dst_ptr, dst_bytes)?;
                 }
+            }
+        }
+        if self.has_in_flight_async_eval {
+            let prior = self.take_in_flight_async_eval_roots();
+            for i in 0..prior.size() {
+                eval_outs.append(prior.get(i).as_raw());
             }
         }
         // The single synchronous `mlx_eval` boundary: with tracing on this is wrapped
@@ -5772,6 +6010,149 @@ mod tests {
         drop(owned);
         drop(ctx);
         drop(backing);
+    }
+
+    #[test]
+    fn partial_slice_translate_nodes_preserves_cross_region_intermediates_and_external_outputs() {
+        let gpu = crate::mlx::Stream::new_default_gpu();
+        let make_nodes = || {
+            let mut qmoe = node(
+                "QMoE",
+                &["x", "router", "fc1w", "fc1s", "", "fc2w", "fc2s"],
+                "qmoe_out",
+            );
+            qmoe.domain = "com.microsoft".into();
+            qmoe.inputs[4] = TensorRef::absent();
+            qmoe.outputs[0].external = false;
+            qmoe.outputs[0].otype =
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            qmoe.ints.insert("k".into(), 1);
+            qmoe.ints.insert("expert_weight_bits".into(), 4);
+            qmoe.ints.insert("normalize_routing_weights".into(), 1);
+            qmoe.ints.insert("swiglu_fusion".into(), 0);
+            qmoe.ints.insert("block_size".into(), 32);
+            qmoe.strings.insert("activation_type".into(), "relu".into());
+
+            let mut nodes = Vec::with_capacity(140);
+            let mut dead_prod = node("Identity", &["x"], "dead_before_qmoe");
+            dead_prod.outputs[0].external = false;
+            nodes.push(dead_prod);
+            nodes.push(qmoe);
+            let mut prev = "qmoe_out".to_string();
+            for i in 0..130 {
+                let out_name = format!("tail_{i}");
+                let mut id = node("Identity", &[&prev], &out_name);
+                id.outputs[0].external = i == 129;
+                nodes.push(id);
+                prev = out_name;
+            }
+            nodes
+        };
+
+        let seed_env = |ctx: &mut TranslationContext<'_>| {
+            let x_data = [1.0f32; 32];
+            let r_data = [1.0f32, 0.0f32];
+            let w_data = vec![0x99u8; 2 * 32 * 16];
+            let s_data = vec![1.0f32; 2 * 32];
+            let earlier_ext_data = [42.0f32; 4];
+            let cross_region_data = [7.0f32; 4];
+
+            let x = ctx.keep(Array::from_data(
+                x_data.as_ptr().cast(),
+                &[1, 32],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            let r = ctx.keep(Array::from_data(
+                r_data.as_ptr().cast(),
+                &[1, 2],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            let w = ctx.keep(Array::from_data(
+                w_data.as_ptr().cast(),
+                &[2, 32, 16],
+                mlxsys::mlx_dtype__MLX_UINT8,
+            ));
+            let s = ctx.keep(Array::from_data(
+                s_data.as_ptr().cast(),
+                &[2, 32, 1],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            let earlier_ext = ctx.keep(Array::from_data(
+                earlier_ext_data.as_ptr().cast(),
+                &[4],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            let cross_region = ctx.keep(Array::from_data(
+                cross_region_data.as_ptr().cast(),
+                &[4],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            ctx.env.insert("x".into(), x);
+            ctx.env.insert("router".into(), r);
+            ctx.env.insert("fc1w".into(), w);
+            ctx.env.insert("fc1s".into(), s);
+            ctx.env.insert("fc2w".into(), w);
+            ctx.env.insert("fc2s".into(), s);
+            ctx.env
+                .insert("earlier_region_external".into(), earlier_ext);
+            ctx.env
+                .insert("later_region_intermediate".into(), cross_region);
+        };
+
+        // Partial-slice execution (as called by `Schedule::execute`) must NOT stream/prune,
+        // preserving earlier-region external outputs and cross-region intermediates.
+        let nodes_partial = make_nodes();
+        let mut plan_partial = Plan::new(vec![]);
+        let mut ctx_partial = TranslationContext::new(
+            &mut plan_partial,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_partial);
+        ctx_partial
+            .translate_nodes_inner(&nodes_partial, false, 1)
+            .expect("partial-slice translation must succeed");
+        assert!(
+            ctx_partial.env.contains_key("earlier_region_external"),
+            "partial-slice translation must preserve external outputs from earlier regions"
+        );
+        assert!(
+            ctx_partial.env.contains_key("later_region_intermediate"),
+            "partial-slice translation must preserve intermediates needed by later regions"
+        );
+        assert!(!ctx_partial.has_in_flight_async_eval);
+        drop(ctx_partial);
+
+        // Full-partition streaming (from `execute_eager`) DOES prune dead intermediates
+        // while retaining downstream dependencies and external outputs.
+        let nodes_full = make_nodes();
+        let mut plan_full = Plan::new(vec![]);
+        let mut ctx_full = TranslationContext::new(
+            &mut plan_full,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_full);
+        ctx_full
+            .translate_nodes_inner(&nodes_full, true, 1)
+            .expect("full-partition streaming translation must succeed");
+        assert!(
+            !ctx_full.env.contains_key("dead_before_qmoe"),
+            "full-partition streaming should prune dead pre-chunk intermediates"
+        );
+        assert!(
+            ctx_full.env.contains_key("tail_129"),
+            "full-partition streaming must retain partition external output"
+        );
+        assert!(ctx_full.has_in_flight_async_eval);
+        let pending = ctx_full.take_in_flight_async_eval_roots();
+        unsafe { mlxsys::mlx_synchronize(gpu.as_raw()) };
+        drop(pending);
+        drop(ctx_full);
     }
 }
 
