@@ -60,9 +60,12 @@ onnx.save(model, "decoder/model.onnx")
 ```
 
 Metadata takes precedence over inference and does not rely on node names.
-The EP chooses groups of 4-8 layers, targeting about seven partitions.
-Override the group size with `ONNXRUNTIME_EP_MLX_LAYER_PARTITIONS=<layers>`;
-use `0` or `off` to disable partitioning.
+The EP chooses groups of 4-8 layers, targeting about seven partitions, and keeps
+trailing post-layer nodes (such as the final `RMSNorm` and `lm_head`) inside the
+last partition rather than splitting off a tiny tail partition when the boundary
+count is a multiple of the group size. Override the group size with
+`ONNXRUNTIME_EP_MLX_LAYER_PARTITIONS=<layers>`; use `0` or `off` to disable
+partitioning.
 
 For fully claimed decoders with at least eight singleton-padded
 `GroupQueryAttention` nodes and no other eager boundaries, the EP also compares
