@@ -666,6 +666,9 @@ pub struct Plan {
     /// One immutable mathematical fact per binding. Declared before `nodes`
     /// so keys are dropped before the nodes' retained owned payloads.
     pub(crate) binary_scale_facts: HashMap<BinaryScaleBindingKey, bool>,
+    /// Memoized NAX FP16 prescale eligibility (`isfinite(s) && |s| <= 1.0`) per
+    /// immutable binding. Declared before `nodes` for the same drop-order reason.
+    pub(crate) nax_prescale_facts: HashMap<BinaryScaleBindingKey, bool>,
     pub nodes: Vec<NodeDesc>,
     pub cache: HashMap<String, Array>,
     /// Keeps shared immutable storage alive while per-plan handles may be used or traced.
@@ -1115,6 +1118,7 @@ impl Plan {
             nodes,
             cache: HashMap::new(),
             binary_scale_facts: HashMap::new(),
+            nax_prescale_facts: HashMap::new(),
             shared_initializers: Vec::new(),
             immutable_inputs: Default::default(),
             native_attention_decode,
@@ -2098,6 +2102,17 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn remember_binary_scale_fact(&mut self, input: &TensorRef, value: bool) {
         if let Some(key) = input.binary_scale_binding_key() {
             self.plan.binary_scale_facts.insert(key, value);
+        }
+    }
+    pub(crate) fn nax_prescale_fact(&self, input: &TensorRef) -> Option<bool> {
+        self.plan
+            .nax_prescale_facts
+            .get(&input.binary_scale_binding_key()?)
+            .copied()
+    }
+    pub(crate) fn remember_nax_prescale_fact(&mut self, input: &TensorRef, value: bool) {
+        if let Some(key) = input.binary_scale_binding_key() {
+            self.plan.nax_prescale_facts.insert(key, value);
         }
     }
     /// Validate the actual runtime storage before a handler borrows host bytes.
