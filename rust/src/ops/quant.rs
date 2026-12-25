@@ -3841,12 +3841,13 @@ fn fp16_bytes_max_abs_bits(bytes: &[u8]) -> u16 {
 /// Returns `true` iff `scale_ref` is an immutable constant FP16 scale tensor whose every element
 /// satisfies `isfinite(s) && |s| <= 1.0`, allowing NAX kernels to dequantize weights into FP16
 /// `half((q - 8) * s)` before `multiply_accumulate` and accumulate directly across K-groups in
-/// FP32. This matches the FP16-weight-dequantization + direct-FP32-K-accumulation contract
-/// already used by MLX `quantized_matmul` / `gather_qmm`, guarantees zero FP16 overflow
-/// (`|(-8) * s| <= 8.0`), and keeps weight rounding bounded (`<= 0.5 ULP_fp16(7 * |s|)`).
-/// Dynamic, unowned, non-finite, or `|s| > 1.0` scale tensors return `false` and use per-group
-/// FP32 post-group scaling (`PRESCALE=false`). Result is memoized on `Plan::nax_prescale_facts`
-/// with zero GPU sync.
+/// FP32. This matches standard FP16-dequantized quantized GEMM (such as MLX's tiled `qmm` and
+/// FP16 `DequantizeLinear + MatMul`), guarantees zero FP16 overflow (`|(-8) * s| <= 8.0`), and
+/// bounds weight rounding to `<= 0.5 ULP_fp16(7 * |s|)` relative to exact per-group FP32
+/// post-group scaling (such as MLX's small-M `qmv` or `PRESCALE=false`). Dynamic, unowned,
+/// non-finite, or `|s| > 1.0` scale tensors return `false` and run exact per-group FP32
+/// post-group scaling (`PRESCALE=false`). Result is memoized on `Plan::nax_prescale_facts` with
+/// zero GPU sync.
 pub(crate) fn nax_fp16_scales_prescale_safe(
     ctx: &mut TranslationContext,
     scale_ref: &crate::engine::TensorRef,
@@ -4820,7 +4821,29 @@ pub(crate) fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
         && !present(n, QMOE_IN_FC1_B)
         && !present(n, QMOE_IN_FC2_B)
         && t >= 1
-        && crate::ops::packed_matmul::supports_nax_matmul(ctx);
+        && crate::ops::packed_matmul::supports_nax_matmul(ctx)
+        // Require finite constant FP16 scales (f32::INFINITY admits all finite FP16 up to 65504.0,
+        // including |s| > 8188.0 since NAX QMoE never forms FP16 `-8 * s` bias) while routing
+        // non-finite (+/-Inf, NaN) and dynamic scales to the fallback so NaN/Inf semantics match
+        // whether NAX is enabled or disabled. Also seeds Plan::nax_prescale_facts in one pass.
+        && qmoe_gather_scales_safe(
+            ctx,
+            &n.inputs[QMOE_IN_FC1_S],
+            bits1,
+            block_size,
+            hidden as i32,
+            f32::INFINITY,
+            "fp16",
+        )?
+        && qmoe_gather_scales_safe(
+            ctx,
+            &n.inputs[QMOE_IN_FC2_S],
+            bits2,
+            block_size,
+            inter as i32,
+            f32::INFINITY,
+            "fp16",
+        )?;
     if use_nax_qmoe {
         let fc1_raw = ctx.resolve(&n.inputs[QMOE_IN_FC1_W])?;
         let fc1_s_raw = ctx.resolve(&n.inputs[QMOE_IN_FC1_S])?;
@@ -6013,7 +6036,7 @@ mod compile_shape_safety_tests {
     }
 
     #[test]
-    fn qmoe_op_nax_postscale_handles_large_dynamic_and_inf_scales() {
+    fn qmoe_op_nax_postscale_handles_large_scales_and_preserves_inf_parity() {
         use super::{NodeDesc, Src, TranslationContext, mlx, qmoe_op};
         use crate::engine::{InitData, OutRef, Plan, TensorRef};
         use crate::host_bytes::HostBytes;
@@ -6084,13 +6107,36 @@ mod compile_shape_safety_tests {
         ));
         ctx.bind(&out_ref("fc1_w"), fc1_w_arr);
 
-        let fc1_s_bits = vec![half::f16::from_f32(1.0).to_bits(); 256 * 1024 * 64];
-        let fc1_s_arr = ctx.keep(Array::from_data(
-            fc1_s_bits.as_ptr().cast(),
-            &[256, 1024, 64],
-            mlx::mlx_dtype__MLX_FLOAT16,
-        ));
-        ctx.bind(&out_ref("fc1_s"), fc1_s_arr);
+        // fc1_s: owned constant FP16 initializer with scale 1.0 (finite and <= 1.0).
+        let owned_f16_tensor = |name: &str, shape: Vec<i64>, fill_bits: u16| -> TensorRef {
+            let count: usize = shape.iter().map(|&d| d as usize).product();
+            let mut raw = Vec::with_capacity(count * 2);
+            let b = fill_bits.to_ne_bytes();
+            for _ in 0..count {
+                raw.extend_from_slice(&b);
+            }
+            let owned = Arc::new(HostBytes::from(raw));
+            let data = owned.as_ptr().cast();
+            TensorRef {
+                name: name.to_string(),
+                source: Src::Initializer,
+                ctx_index: 0,
+                constant: true,
+                shape_const: false,
+                init: Some(InitData {
+                    data,
+                    shape,
+                    dtype: FLOAT16,
+                    count,
+                    owned: Some(owned),
+                }),
+            }
+        };
+        let fc1_s_ref = owned_f16_tensor(
+            "fc1_s_const",
+            vec![256, 1024, 64],
+            half::f16::from_f32(1.0).to_bits(),
+        );
 
         // fc2_w: [256, 2048, 256] uint8. Expert 0 row 0 byte 0 = 0x79 (+1 on inter[0], -1 on inter[1])
         // so group 0 has mixed-sign codes with strictly positive dot (inter[0] - inter[1] ≈ 0.001007).
@@ -6118,30 +6164,6 @@ mod compile_shape_safety_tests {
             constant: false,
             shape_const: false,
             init: None,
-        };
-        let owned_fc2_s_ref = |name: &str, fill_bits: u16| -> TensorRef {
-            let count = 256 * 2048 * 16;
-            let mut raw = Vec::with_capacity(count * 2);
-            let b = fill_bits.to_ne_bytes();
-            for _ in 0..count {
-                raw.extend_from_slice(&b);
-            }
-            let owned = Arc::new(HostBytes::from(raw));
-            let data = owned.as_ptr().cast();
-            TensorRef {
-                name: name.to_string(),
-                source: Src::Initializer,
-                ctx_index: 0,
-                constant: true,
-                shape_const: false,
-                init: Some(InitData {
-                    data,
-                    shape: vec![256, 2048, 16],
-                    dtype: FLOAT16,
-                    count,
-                    owned: Some(owned),
-                }),
-            }
         };
 
         let make_node = |fc2_s_ref: TensorRef, out_name: &str| -> NodeDesc {
@@ -6173,7 +6195,7 @@ mod compile_shape_safety_tests {
                     inter_ref("x"),
                     inter_ref("router"),
                     inter_ref("fc1_w"),
-                    inter_ref("fc1_s"),
+                    fc1_s_ref.clone(),
                     absent_ref(),
                     inter_ref("fc2_w"),
                     fc2_s_ref,
@@ -6203,9 +6225,14 @@ mod compile_shape_safety_tests {
         let silu_g = g / (1.0 + (-g).exp());
         let expected_dot = silu_g * (0.0625 - 0.03125); // ≈ 0.001007
 
-        // Case 1: constant FP16 scale 12000.0 (> 8188.0) -> still dispatches NAX QMoE postscale.
+        // Case 1: finite constant FP16 scale 12000.0 (> 8188.0) -> dispatches NAX QMoE postscale
+        // (since NAX QMoE never forms FP16 -8*s bias) and matches expected finite value.
         let node_large = make_node(
-            owned_fc2_s_ref("fc2_s_large", half::f16::from_f32(12000.0).to_bits()),
+            owned_f16_tensor(
+                "fc2_s_large",
+                vec![256, 2048, 16],
+                half::f16::from_f32(12000.0).to_bits(),
+            ),
             "out_large",
         );
         qmoe_op(&mut ctx, &node_large).unwrap();
@@ -6220,7 +6247,8 @@ mod compile_shape_safety_tests {
             expected_dot * 12000.0
         );
 
-        // Case 2: dynamic non-constant fc2_s (Src::Intermediate) -> still dispatches NAX QMoE postscale.
+        // Case 2: dynamic non-constant fc2_s -> routes to fallback (same semantics whether NAX is
+        // enabled or disabled) and computes the exact expected finite output.
         let dyn_s_bits = vec![half::f16::from_f32(1.0).to_bits(); 256 * 2048 * 16];
         let dyn_s_arr = ctx.keep(Array::from_data(
             dyn_s_bits.as_ptr().cast(),
@@ -6230,19 +6258,21 @@ mod compile_shape_safety_tests {
         ctx.bind(&out_ref("fc2_s_dyn"), dyn_s_arr);
         let node_dyn = make_node(inter_ref("fc2_s_dyn"), "out_dyn");
         qmoe_op(&mut ctx, &node_dyn).unwrap();
-        assert!(matches!(
-            ctx.take_path_mark(),
-            Some(crate::trace::PathMark::Fast("mlx_nax_qwen4_qmoe"))
-        ));
+        assert!(
+            !matches!(
+                ctx.take_path_mark(),
+                Some(crate::trace::PathMark::Fast("mlx_nax_qwen4_qmoe"))
+            ),
+            "dynamic scales must use fallback for NaN/Inf parity"
+        );
         let v_dyn = eval_out0(&mut ctx, "out_dyn");
         assert!(
             (v_dyn - expected_dot).abs() < 1e-4,
             "dynamic scale 1.0: got {v_dyn}, expected ≈ {expected_dot}"
         );
 
-        // Case 3: +Inf scale on group 0 (finite 1.0 on groups 1..15 so zero-dot groups stay 0)
-        // with mixed-sign codes (+1, -1) and positive dot -> exact FP32 post-group scaling yields
-        // +Inf (NOT NaN, which dequant-then-matmul or prescale would produce via +Inf + -Inf).
+        // Case 3: +Inf scale on group 0 with mixed-sign codes (+1, -1) -> routes to fallback
+        // (same NaN result via (+Inf)+(-Inf) as when NAX is disabled).
         let mut inf_raw = Vec::with_capacity(256 * 2048 * 16 * 2);
         let one_b = half::f16::from_f32(1.0).to_bits().to_ne_bytes();
         for _ in 0..(256 * 2048 * 16) {
@@ -6266,14 +6296,17 @@ mod compile_shape_safety_tests {
         };
         let node_inf = make_node(inf_ref, "out_inf");
         qmoe_op(&mut ctx, &node_inf).unwrap();
-        assert!(matches!(
-            ctx.take_path_mark(),
-            Some(crate::trace::PathMark::Fast("mlx_nax_qwen4_qmoe"))
-        ));
+        assert!(
+            !matches!(
+                ctx.take_path_mark(),
+                Some(crate::trace::PathMark::Fast("mlx_nax_qwen4_qmoe"))
+            ),
+            "+Inf scale must use fallback to preserve NaN/Inf parity with non-NAX QMoE"
+        );
         let v_inf = eval_out0(&mut ctx, "out_inf");
         assert!(
-            v_inf.is_infinite() && v_inf.is_sign_positive(),
-            "+Inf scale with positive mixed-sign dot must yield +Inf, got {v_inf}"
+            v_inf.is_nan(),
+            "+Inf scale with mixed-sign codes must match fallback NaN, got {v_inf}"
         );
     }
 }

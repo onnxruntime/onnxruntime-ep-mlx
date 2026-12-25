@@ -302,6 +302,20 @@ const NaxMatMulPipelines& load_nax_matmul_pipelines(mx::metal::Device& device) {
   return pipelines;
 }
 
+// Standalone byte-copy PSO for alignment materialization so ops that don't use
+// packed-matmul kernels can preflight copy_bytes without compiling them.
+MTL::ComputePipelineState* load_nax_copy_bytes_pso(mx::metal::Device& device) {
+  static MTL::ComputePipelineState* pso = [&device] {
+    auto* lib = load_nax_matmul_library(device);
+    auto* k = device.get_kernel("ort_mlx_nax_copy_bytes", lib);
+    if (!k) {
+      throw std::runtime_error("Failed to resolve NAX kernel: ort_mlx_nax_copy_bytes");
+    }
+    return k;
+  }();
+  return pso;
+}
+
 // QMoE pipelines are loaded lazily on first QMoE evaluation so models without
 // QMoE never pay the pipeline-compilation cost during supports_nax_matmul().
 const NaxQMoEPipelines& load_nax_qmoe_pipelines(mx::metal::Device& device) {
@@ -385,6 +399,7 @@ inline MTL::ComputePipelineState* resolve_std_int4_pso(
 }
 
 struct QmoeStagePsos {
+  MTL::ComputePipelineState* copy_bytes = nullptr;
   MTL::ComputePipelineState* fc1 = nullptr;
   MTL::ComputePipelineState* fc2 = nullptr;
 };
@@ -396,8 +411,9 @@ inline QmoeStagePsos resolve_qmoe_psos(
     bool use_smallm,
     bool fc1_prescale,
     bool fc2_prescale) {
+  auto* copy_bytes = load_nax_copy_bytes_pso(device);
   if (tu <= 8u && use_smallm) {
-    return {qmoe_pipelines.qmoe_smallm_fc1, qmoe_pipelines.qmoe_smallm_fc2};
+    return {copy_bytes, qmoe_pipelines.qmoe_smallm_fc1, qmoe_pipelines.qmoe_smallm_fc2};
   }
   const uint32_t bm = (tu <= 8u) ? 8u : ((tu <= 16u) ? 16u : 32u);
   const LazyKernel& fc1_k = fc1_prescale
@@ -412,10 +428,14 @@ inline QmoeStagePsos resolve_qmoe_psos(
                                    : qmoe_pipelines.qmoe_fc2_bm32_prescale))
       : ((bm == 8u) ? qmoe_pipelines.qmoe_fc2_bm8
                     : ((bm == 16u) ? qmoe_pipelines.qmoe_fc2_bm16 : qmoe_pipelines.qmoe_fc2_bm32));
-  return {fc1_k.get(device, qmoe_pipelines.lib), fc2_k.get(device, qmoe_pipelines.lib)};
+  return {
+      copy_bytes,
+      fc1_k.get(device, qmoe_pipelines.lib),
+      fc2_k.get(device, qmoe_pipelines.lib)};
 }
 
 struct MhcPreStagePsos {
+  MTL::ComputePipelineState* copy_bytes = nullptr;
   MTL::ComputePipelineState* down = nullptr;
   MTL::ComputePipelineState* up = nullptr;
 };
@@ -425,6 +445,7 @@ inline MhcPreStagePsos resolve_mhc_pre_psos(
     const NaxQwen4FusionPipelines& fusion_pipelines,
     size_t t,
     uint32_t prescale_mask) {
+  auto* copy_bytes = load_nax_copy_bytes_pso(device);
   const bool m_gt_8 = t > 8u;
   const bool down_prescale = (prescale_mask & kMhcPrePrescaleDown) != 0u;
   const bool up_prescale = (prescale_mask & kMhcPrePrescaleUp) != 0u;
@@ -438,7 +459,10 @@ inline MhcPreStagePsos resolve_mhc_pre_psos(
                 : fusion_pipelines.qwen4_mhc_up_premix_m8_prescale)
       : (m_gt_8 ? fusion_pipelines.qwen4_mhc_up_premix_m16
                 : fusion_pipelines.qwen4_mhc_up_premix_m8);
-  return {down_k.get(device, fusion_pipelines.lib), up_k.get(device, fusion_pipelines.lib)};
+  return {
+      copy_bytes,
+      down_k.get(device, fusion_pipelines.lib),
+      up_k.get(device, fusion_pipelines.lib)};
 }
 
 struct MoeBlockStagePsos {
@@ -478,7 +502,7 @@ inline MoeBlockStagePsos resolve_moe_block_psos(
 }
 mx::array materialize_aligned(
     mx::metal::CommandEncoder& encoder,
-    const NaxMatMulPipelines& pipelines,
+    MTL::ComputePipelineState* copy_bytes_pso,
     const mx::array& a,
     size_t alignment,
     bool& copied) {
@@ -490,7 +514,7 @@ mx::array materialize_aligned(
   encoder.add_temporary(tmp);
   const uint64_t nbytes = static_cast<uint64_t>(tmp.nbytes());
   if (nbytes > 0) {
-    encoder.set_compute_pipeline_state(pipelines.copy_bytes);
+    encoder.set_compute_pipeline_state(copy_bytes_pso);
     encoder.set_input_array(a, 0);
     encoder.set_output_array(tmp, 1);
     encoder.set_bytes(nbytes, 2);
@@ -500,6 +524,15 @@ mx::array materialize_aligned(
     copied = true;
   }
   return tmp;
+}
+
+mx::array materialize_aligned(
+    mx::metal::CommandEncoder& encoder,
+    const NaxMatMulPipelines& pipelines,
+    const mx::array& a,
+    size_t alignment,
+    bool& copied) {
+  return materialize_aligned(encoder, pipelines.copy_bytes, a, alignment, copied);
 }
 
 class NaxStdInt4MatMul : public mx::Primitive {
@@ -809,16 +842,15 @@ class NaxQwen4QMoE : public mx::Primitive {
 
     auto& st = stream();
     auto& device = mx::metal::device(st.device);
-    const auto& pipelines = load_nax_matmul_pipelines(device);
     const auto& qmoe_pipelines = load_nax_qmoe_pipelines(device);
     const auto qmoe_psos =
         resolve_qmoe_psos(device, qmoe_pipelines, tu, use_smallm, fc1_prescale_, fc2_prescale_);
     auto& encoder = mx::metal::get_command_encoder(st);
 
     bool copied = false;
-    mx::array x_al = materialize_aligned(encoder, pipelines, x, 8, copied);
-    mx::array fc1_w_al = materialize_aligned(encoder, pipelines, fc1_w, 16, copied);
-    mx::array fc2_w_al = materialize_aligned(encoder, pipelines, fc2_w, 16, copied);
+    mx::array x_al = materialize_aligned(encoder, qmoe_psos.copy_bytes, x, 8, copied);
+    mx::array fc1_w_al = materialize_aligned(encoder, qmoe_psos.copy_bytes, fc1_w, 16, copied);
+    mx::array fc2_w_al = materialize_aligned(encoder, qmoe_psos.copy_bytes, fc2_w, 16, copied);
     if (copied) {
       encoder.barrier();
     }
@@ -3029,15 +3061,14 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
 
     const auto& s = stream();
     auto& device = mx::metal::device(s.device);
-    const auto& pipelines = load_nax_matmul_pipelines(device);
     const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     const auto mhc_psos = resolve_mhc_pre_psos(device, fusion_pipelines, t, prescale_mask_);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c_hn = false, c_wd = false, c_wu = false;
-    auto hn = materialize_aligned(encoder, pipelines, inputs[0], 8, c_hn);
-    auto w_down = materialize_aligned(encoder, pipelines, inputs[1], 16, c_wd);
-    auto w_up = materialize_aligned(encoder, pipelines, inputs[3], 16, c_wu);
+    auto hn = materialize_aligned(encoder, mhc_psos.copy_bytes, inputs[0], 8, c_hn);
+    auto w_down = materialize_aligned(encoder, mhc_psos.copy_bytes, inputs[1], 16, c_wd);
+    auto w_up = materialize_aligned(encoder, mhc_psos.copy_bytes, inputs[3], 16, c_wu);
     if (c_hn || c_wd || c_wu) {
       encoder.barrier();
     }
