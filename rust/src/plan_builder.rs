@@ -79,7 +79,18 @@ pub(crate) unsafe fn build_plan(
     if !requires_cpu_stream {
         crate::ops::qwen4_fusion::fuse_plan_nodes(&mut nodes);
     }
-    annotate_sparse_indexer_order(&mut nodes, &[]);
+    let root_dtypes: HashMap<String, u32> = snapshot
+        .values
+        .values()
+        .filter_map(|value| {
+            value
+                .tensor
+                .as_ref()?
+                .dtype
+                .map(|dtype| (value.name.clone(), dtype.to_onnx() as u32))
+        })
+        .collect();
+    annotate_sparse_indexer_order(&mut nodes, &[], &root_dtypes);
 
     let has_control_flow = any_control_flow(&nodes);
     let has_compile_barrier = has_compile_barrier(&nodes);
@@ -691,12 +702,17 @@ fn subgraph_mentions_name(subgraphs: &[SubgraphDesc], name: &str) -> bool {
 }
 
 /// Marks `PackedSparseAttentionIndexer` nodes whose `indices` output (slot 0) is internal
-/// (and not exposed as a subgraph output) and consumed exclusively by `SparsePagedAttention`
-/// at input slot 9 (sparse selection indices) together with the same indexer's `counts`
-/// output (slot 1) at input slot 10. With matched `counts`, `SparsePagedAttention` treats the
-/// selected key indices as an unordered set and streams KV pages sequentially when indices are
-/// in ascending order, so skipping the descending-score bitonic sort preserves exact semantics.
-fn annotate_sparse_indexer_order(nodes: &mut [NodeDesc], excluded_outputs: &[String]) {
+/// (and not exposed as a subgraph output) and consumed exclusively by Qwen4 FP16 GQA-8
+/// `SparsePagedAttention` at input slot 9 together with the same indexer's `counts` output
+/// (slot 1) at input slot 10. Those consumers always execute either the order-invariant GQA-8
+/// sparse kernel or dense-mask scatter (never the gathered fallback), so skipping the
+/// descending-score bitonic sort preserves exact semantics and streams KV pages sequentially.
+fn annotate_sparse_indexer_order(
+    nodes: &mut [NodeDesc],
+    excluded_outputs: &[String],
+    dtypes: &HashMap<String, u32>,
+) {
+    const FP16: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
     let candidates: Vec<(usize, String, String)> = nodes
         .iter()
         .enumerate()
@@ -733,10 +749,22 @@ fn annotate_sparse_indexer_order(nodes: &mut [NodeDesc], excluded_outputs: &[Str
                         .inputs
                         .get(10)
                         .is_some_and(|c| c.source == Src::Intermediate && c.name == cnt_name);
+                    let qwen4_fp16_gqa8 = n.ints.get("num_heads") == Some(&16)
+                        && n.ints.get("kv_num_heads") == Some(&2)
+                        && n.floats.get("softcap").copied().unwrap_or(0.0) == 0.0
+                        && n.inputs
+                            .get(11..)
+                            .is_none_or(|rest| rest.iter().all(|r| r.source == Src::Absent))
+                        && (0..=4).all(|k| {
+                            n.inputs
+                                .get(k)
+                                .is_some_and(|t| dtypes.get(&t.name) == Some(&FP16))
+                        });
                     if n.op_type == "SparsePagedAttention"
                         && n.domain == "com.microsoft"
                         && slot == 9
                         && counts_match
+                        && qwen4_fp16_gqa8
                     {
                         spa_consumers += 1;
                     } else {
@@ -756,10 +784,11 @@ fn annotate_sparse_indexer_order(nodes: &mut [NodeDesc], excluded_outputs: &[Str
         }
     }
 
+    let empty_dtypes = HashMap::new();
     for n in nodes.iter_mut() {
         for sg in &mut n.subgraphs {
             let sub_outs = sg.output_names.clone();
-            annotate_sparse_indexer_order(&mut sg.nodes, &sub_outs);
+            annotate_sparse_indexer_order(&mut sg.nodes, &sub_outs, &empty_dtypes);
         }
     }
 }
@@ -1933,6 +1962,8 @@ mod tests {
     fn annotate_sparse_indexer_order_marks_internal_spa_slot9_only() {
         const I32: ort::ONNXTensorElementDataType =
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+        const FP16: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+        const BF16: u32 = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16;
         let out_ref = |name: &str, external: bool| OutRef {
             name: name.to_string(),
             otype: I32,
@@ -1940,6 +1971,10 @@ mod tests {
             external,
         };
         let inter = |name: &str| tensor_ref(name.to_string(), Src::Intermediate, 0, None);
+        let fp16_dtypes: HashMap<String, u32> =
+            (0..=4).map(|i| (format!("in_{i}"), FP16)).collect();
+        let bf16_dtypes: HashMap<String, u32> =
+            (0..=4).map(|i| (format!("in_{i}"), BF16)).collect();
         let mk_indexer = |external: bool| {
             let mut n = node(
                 "PackedSparseAttentionIndexer",
@@ -1959,14 +1994,28 @@ mod tests {
             }
             let mut n = node("SparsePagedAttention", inputs, vec![out_ref("y", true)]);
             n.domain = "com.microsoft".to_string();
+            n.ints.insert("num_heads".to_string(), 16);
+            n.ints.insert("kv_num_heads".to_string(), 2);
             n
         };
 
-        // Positive case: internal output consumed only by SparsePagedAttention at slot 9
-        // with slot 10 wired to the same indexer's counts output (slot 1).
+        // Positive case: internal output consumed only by Qwen4 FP16 GQA-8 SparsePagedAttention
+        // at slot 9 with slot 10 wired to the same indexer's counts output (slot 1).
         let mut nodes = vec![mk_indexer(false), mk_spa(9, inter("cnt"))];
-        annotate_sparse_indexer_order(&mut nodes, &[]);
+        annotate_sparse_indexer_order(&mut nodes, &[], &fp16_dtypes);
         assert_eq!(nodes[0].ints.get("_ort_mlx_qsa_asc_order"), Some(&1));
+
+        // BF16 SparsePagedAttention can take the order-sensitive gathered fallback -> keep descending.
+        let mut nodes = vec![mk_indexer(false), mk_spa(9, inter("cnt"))];
+        annotate_sparse_indexer_order(&mut nodes, &[], &bf16_dtypes);
+        assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
+
+        // Non-GQA8 geometry can take the gathered fallback -> keep descending.
+        let mut spa_other = mk_spa(9, inter("cnt"));
+        spa_other.ints.insert("num_heads".to_string(), 8);
+        let mut nodes = vec![mk_indexer(false), spa_other];
+        annotate_sparse_indexer_order(&mut nodes, &[], &fp16_dtypes);
+        assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
 
         // Mismatched counts input at slot 10 could truncate a prefix -> keep descending order.
         let mut nodes = vec![
@@ -1976,12 +2025,12 @@ mod tests {
                 tensor_ref("ext_cnt".to_string(), Src::CtxInput, 10, None),
             ),
         ];
-        annotate_sparse_indexer_order(&mut nodes, &[]);
+        annotate_sparse_indexer_order(&mut nodes, &[], &fp16_dtypes);
         assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
 
         // External output must keep descending order.
         let mut nodes = vec![mk_indexer(true), mk_spa(9, inter("cnt"))];
-        annotate_sparse_indexer_order(&mut nodes, &[]);
+        annotate_sparse_indexer_order(&mut nodes, &[], &fp16_dtypes);
         assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
 
         // Subgraph output name matches idx (external=false in subgraph) -> keep descending order.
@@ -1994,7 +2043,7 @@ mod tests {
             nodes: vec![mk_indexer(false), mk_spa(9, inter("cnt"))],
         });
         let mut nodes = vec![if_sub_out];
-        annotate_sparse_indexer_order(&mut nodes, &[]);
+        annotate_sparse_indexer_order(&mut nodes, &[], &fp16_dtypes);
         assert!(
             !nodes[0].subgraphs[0].nodes[0]
                 .ints
@@ -2003,7 +2052,7 @@ mod tests {
 
         // Consumer at wrong slot must keep descending order.
         let mut nodes = vec![mk_indexer(false), mk_spa(10, inter("cnt"))];
-        annotate_sparse_indexer_order(&mut nodes, &[]);
+        annotate_sparse_indexer_order(&mut nodes, &[], &fp16_dtypes);
         assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
 
         // Additional non-SPA consumer must keep descending order.
@@ -2012,7 +2061,7 @@ mod tests {
             mk_spa(9, inter("cnt")),
             node("Identity", vec![inter("idx")], vec![out_ref("dup", true)]),
         ];
-        annotate_sparse_indexer_order(&mut nodes, &[]);
+        annotate_sparse_indexer_order(&mut nodes, &[], &fp16_dtypes);
         assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
 
         // Nested subgraph consumer must keep descending order.
@@ -2029,7 +2078,7 @@ mod tests {
             )],
         });
         let mut nodes = vec![mk_indexer(false), mk_spa(9, inter("cnt")), if_node];
-        annotate_sparse_indexer_order(&mut nodes, &[]);
+        annotate_sparse_indexer_order(&mut nodes, &[], &fp16_dtypes);
         assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
     }
 }

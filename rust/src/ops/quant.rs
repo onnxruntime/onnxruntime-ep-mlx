@@ -3911,8 +3911,9 @@ pub(crate) fn qmoe_gather_scales_safe(
         return Ok(false);
     }
     let key = format!(
-        "{}#qmoe_{tag}_offset_safe_b{bits}_g{block}_k{k_dim}",
-        scale_ref.cache_key()
+        "{}#qmoe_{tag}_offset_safe_b{bits}_g{block}_k{k_dim}_m{:08x}",
+        scale_ref.cache_key(),
+        max_abs.to_bits()
     );
     if let Some(cached) = ctx.cache_get(&key) {
         let mut flag = false;
@@ -4840,7 +4841,7 @@ pub(crate) fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             block_size,
             hidden as i32,
             f32::INFINITY,
-            "fp16",
+            "fp16_finite",
         )?
         && qmoe_gather_scales_safe(
             ctx,
@@ -4849,7 +4850,7 @@ pub(crate) fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             block_size,
             inter as i32,
             f32::INFINITY,
-            "fp16",
+            "fp16_finite",
         )?;
     if use_nax_qmoe {
         let fc1_raw = ctx.resolve(&n.inputs[QMOE_IN_FC1_W])?;
@@ -6093,6 +6094,17 @@ mod compile_shape_safety_tests {
             !qmoe_gather_scales_safe(&mut ctx, &inf, 4, 32, 2048, f32::INFINITY, "fp16").unwrap()
         );
         assert_eq!(ctx.nax_prescale_fact(&inf), Some(false));
+
+        // Large finite FP16 scale (12000.0 > 65504/8 = 8188.0): calling with f32::INFINITY
+        // must NOT poison the cache for a subsequent 65504.0 offset-safety check.
+        let large = owned_f16_ref("large", &[0x71dc, 0x71dc]); // 12000.0
+        assert!(
+            qmoe_gather_scales_safe(&mut ctx, &large, 4, 32, 2048, f32::INFINITY, "fp16").unwrap()
+        );
+        assert!(
+            !qmoe_gather_scales_safe(&mut ctx, &large, 4, 32, 2048, 65504.0, "fp16").unwrap(),
+            "max_abs must be part of cache key so f32::INFINITY does not poison 65504.0"
+        );
     }
 
     #[test]

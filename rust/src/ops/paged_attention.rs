@@ -10879,6 +10879,89 @@ mod tests {
                 got_o[0]
             );
         }
+
+        // Case 4: Single-partition (nq=17) vs multi-partition (nq=1) replay must use identical
+        // paired-half dot reduction so boundary cancellation matches bit-for-bit.
+        let mut q_par = vec![0.0f32; 16 * 17 * 256];
+        for h in 0..16 {
+            for r in 0..17 {
+                let base = (h * 17 + r) * 256;
+                q_par[base] = 65504.0;
+                q_par[base + 1] = 1.0;
+                q_par[base + 128] = 65504.0;
+            }
+        }
+        let mut kc_par = vec![0.0f32; (block * 2 * 256) as usize];
+        let vc_par = vec![f32::INFINITY; (block * 2 * 256) as usize];
+        for kh in 0..2 {
+            let base = kh * 256;
+            kc_par[base] = -65504.0;
+            kc_par[base + 1] = -1.0;
+            kc_par[base + 128] = 65504.0;
+        }
+        let kc_p = to_f16(&mut ctx, &kc_par, &[1, block, 2, 256]);
+        let vc_p = to_f16(&mut ctx, &vc_par, &[1, block, 2, 256]);
+        let q_p1 = to_f16(&mut ctx, &q_par[..16 * 256], &[1, 16, 1, 256]);
+        let q_p17 = to_f16(&mut ctx, &q_par, &[1, 16, 17, 256]);
+        let mut ids1_vec = vec![-1i32; 512];
+        ids1_vec[0] = 0;
+        let ids1 = i32_array(&mut ctx, &ids1_vec, &[1, 512]);
+        let cnt1 = i32_array(&mut ctx, &[512], &[1]);
+        let mut ids17_vec = vec![-1i32; 17 * 512];
+        for r in 0..17 {
+            ids17_vec[r * 512] = 0;
+        }
+        let ids17 = i32_array(&mut ctx, &ids17_vec, &[17, 512]);
+        let cnt17 = i32_array(&mut ctx, &[512; 17], &[17]);
+        let nk17 = to_f16(&mut ctx, &vec![0.0f32; 2 * 17 * 256], &[1, 2, 17, 256]);
+        let nv17 = to_f16(&mut ctx, &vec![0.0f32; 2 * 17 * 256], &[1, 2, 17, 256]);
+        let out_p1 = super::qwen4_sparse_attn_gqa8(
+            &mut ctx,
+            q_p1,
+            kc_p,
+            vc_p,
+            table,
+            nk,
+            nv,
+            ids1,
+            cnt1,
+            1,
+            1,
+            block as u32,
+            512,
+            200.0,
+        )
+        .unwrap();
+        let out_p17 = super::qwen4_sparse_attn_gqa8(
+            &mut ctx,
+            q_p17,
+            kc_p,
+            vc_p,
+            table,
+            nk17,
+            nv17,
+            ids17,
+            cnt17,
+            1,
+            17,
+            block as u32,
+            512,
+            200.0,
+        )
+        .unwrap();
+        let p1_f32 = ctx.astype(out_p1, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+        let p17_f32 = ctx.astype(out_p17, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+        let mut arrs_p = VectorArray::new();
+        arrs_p.append(p1_f32);
+        arrs_p.append(p17_f32);
+        crate::mlx::eval(&arrs_p).unwrap();
+        let got_p1 = unsafe { *mlx::mlx_array_data_float32(p1_f32) };
+        let got_p17 = unsafe { *mlx::mlx_array_data_float32(p17_f32) };
+        assert_eq!(
+            got_p1.to_bits(),
+            got_p17.to_bits(),
+            "multi-partition (nq=1) and single-partition (nq=17) replay must agree bit-for-bit on paired-half cancellation: nq=1={got_p1}, nq=17={got_p17}"
+        );
     }
 
     #[test]

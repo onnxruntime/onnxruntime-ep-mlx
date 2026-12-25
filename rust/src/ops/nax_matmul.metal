@@ -3023,7 +3023,8 @@ kernel void ort_qwen4_sparse_attn_gqa8_reduce(
     const device half4* nv4 = reinterpret_cast<const device half4*>(new_v);
     const device int* row_ids = ids + size_t(row) * p.capacity;
 
-    threadgroup float smem_sg[2];
+    threadgroup float smem_lane[32];
+    threadgroup float smem_score;
 
     bool saw_valid = false;
     bool has_finite = false;
@@ -3045,11 +3046,15 @@ kernel void ort_qwen4_sparse_attn_gqa8_reduce(
             const size_t t_rel = uint(tok - past);
             kv = float4(nk4[size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4 + tid]);
         }
-        const float sg_dot = simd_sum(dot(qv, kv));
-        if (lane == 0u) smem_sg[sg] = sg_dot;
+        const float lane_dot = dot(qv, kv);
+        if (sg == 1u) smem_lane[lane] = lane_dot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float score = (smem_sg[0] + smem_sg[1]) * p.scale;
+        if (sg == 0u) {
+            const float s = simd_sum(lane_dot + smem_lane[lane]) * p.scale;
+            if (lane == 0u) smem_score = s;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = smem_score;
         if (isnan(score) || score == INFINITY) {
             poison = true;
         } else if (score > -INFINITY) {
@@ -3082,11 +3087,15 @@ kernel void ort_qwen4_sparse_attn_gqa8_reduce(
             const size_t t_rel = uint(tok - past);
             kv = float4(nk4[size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4 + tid]);
         }
-        const float sg_dot = simd_sum(dot(qv, kv));
-        if (lane == 0u) smem_sg[sg] = sg_dot;
+        const float lane_dot = dot(qv, kv);
+        if (sg == 1u) smem_lane[lane] = lane_dot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float score = (smem_sg[0] + smem_sg[1]) * p.scale;
+        if (sg == 0u) {
+            const float s = simd_sum(lane_dot + smem_lane[lane]) * p.scale;
+            if (lane == 0u) smem_score = s;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = smem_score;
         exact_sum += (score == -INFINITY) ? 0.0f : exp(score - max_score);
     }
 
@@ -3108,11 +3117,15 @@ kernel void ort_qwen4_sparse_attn_gqa8_reduce(
             kv = float4(nk4[size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4 + tid]);
             vv = float4(nv4[size_t(kh) * p.v_head_stride4 + t_rel * p.v_row_stride4 + tid]);
         }
-        const float sg_dot = simd_sum(dot(qv, kv));
-        if (lane == 0u) smem_sg[sg] = sg_dot;
+        const float lane_dot = dot(qv, kv);
+        if (sg == 1u) smem_lane[lane] = lane_dot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float score = (smem_sg[0] + smem_sg[1]) * p.scale;
+        if (sg == 0u) {
+            const float s = simd_sum(lane_dot + smem_lane[lane]) * p.scale;
+            if (lane == 0u) smem_score = s;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = smem_score;
         const float prob = ((score == -INFINITY) ? 0.0f : exp(score - max_score)) / exact_sum;
         acc += prob * vv;
     }
