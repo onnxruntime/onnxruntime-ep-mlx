@@ -4264,6 +4264,33 @@ fn sparse_safe_paged_sdpa_chunk(
     ctx.where_(sees_nan, nan_f, o)
 }
 
+fn sparse_sdpa_unfused_q_chunk(
+    num_heads: i32,
+    kh_heads: i32,
+    nq: i32,
+    s_len: i32,
+    k_head: i32,
+    q_dt: mlx::mlx_dtype,
+) -> Option<i32> {
+    const MAX_UNFUSED_SCORE_BYTES: u64 = 128 * 1024 * 1024;
+    let f16t = mlx::mlx_dtype__MLX_FLOAT16;
+    let gqa = num_heads / kh_heads.max(1);
+    let mlx_uses_fused_sdpa = if nq > 8 {
+        matches!(k_head, 64 | 72 | 80 | 96 | 128)
+            || (k_head == 256 && nq >= 1024 && s_len >= 1024 && q_dt == f16t)
+    } else {
+        matches!(k_head, 64 | 96 | 128 | 256) && nq <= s_len && nq * gqa <= 32
+    };
+    if mlx_uses_fused_sdpa {
+        return None;
+    }
+    let row_bytes = (num_heads as u64)
+        .saturating_mul(s_len as u64)
+        .saturating_mul(4);
+    let q_chunk = (MAX_UNFUSED_SCORE_BYTES / row_bytes.max(1)).clamp(1, nq as u64) as i32;
+    (nq > q_chunk).then_some(q_chunk)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sparse_safe_paged_sdpa(
     ctx: &mut TranslationContext,
@@ -4330,7 +4357,34 @@ fn sparse_safe_paged_sdpa(
     {
         let [k_clean, v_clean, bad_flag] =
             super::paged_attention::sparse_sdpa_sanitize(ctx, q, k, v, mask, scale)?;
-        let fast_o = paged_sdpa(ctx, q, k_clean, v_clean, scale, Some(mask), None, 0.0)?;
+        // Match MLX 0.32.4 ScaledDotProductAttention::use_fallback for has_arr_mask=true:
+        // when MLX would fall back to unfused Q @ K^T, chunk queries so the transient FP32
+        // score matrix stays bounded (<= 128 MiB) instead of allocating O(H * nq * s_len).
+        let fast_o = if let Some(q_chunk) =
+            sparse_sdpa_unfused_q_chunk(num_heads, kh_heads, nq, s_len, k_head, q_dt)
+        {
+            let mut chunks = VectorArray::new();
+            let mut q0 = 0i32;
+            while q0 < nq {
+                let q1 = (q0 + q_chunk).min(nq);
+                let qc = slice(ctx, q, &[0, 0, q0, 0], &[1, num_heads, q1, k_head])?;
+                let mc = slice(ctx, mask, &[0, 0, q0, 0], &[1, 1, q1, s_len])?;
+                chunks.append(paged_sdpa(
+                    ctx,
+                    qc,
+                    k_clean,
+                    v_clean,
+                    scale,
+                    Some(mc),
+                    None,
+                    0.0,
+                )?);
+                q0 = q1;
+            }
+            ctx.emit(|res, s| unsafe { mlx::mlx_concatenate_axis(res, chunks.as_raw(), 2, s) })?
+        } else {
+            paged_sdpa(ctx, q, k_clean, v_clean, scale, Some(mask), None, 0.0)?
+        };
         return super::paged_attention::sparse_sdpa_nonfin_fixup(
             ctx, q, k, v, mask, fast_o, bad_flag, scale,
         );
@@ -6613,6 +6667,35 @@ mod tests {
         assert!(
             max_err <= 1e-3,
             "non-causal FP16 Steel SDPA drifted from FP32 reference: max_err={max_err}"
+        );
+    }
+
+    #[test]
+    fn sparse_sdpa_unfused_q_chunk_bounds_transient_scores_on_fallback_shapes() {
+        let f16 = mlx::mlx_dtype__MLX_FLOAT16;
+        let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+        // Fused Steel SDPA shapes require no query chunking.
+        assert_eq!(
+            super::sparse_sdpa_unfused_q_chunk(16, 2, 4096, 8192, 128, f16),
+            None
+        );
+        assert_eq!(
+            super::sparse_sdpa_unfused_q_chunk(16, 2, 4096, 4096, 256, f16),
+            None
+        );
+        // Unfused fallback shapes (head_dim=256 with nq<1024, head_dim=256 FP32, head_dim=192)
+        // must chunk queries so H * q_chunk * s_len * 4 <= 128 MiB.
+        assert_eq!(
+            super::sparse_sdpa_unfused_q_chunk(16, 2, 512, 65536, 256, f16),
+            Some(32)
+        );
+        assert_eq!(
+            super::sparse_sdpa_unfused_q_chunk(16, 2, 2048, 16384, 192, f16),
+            Some(128)
+        );
+        assert_eq!(
+            super::sparse_sdpa_unfused_q_chunk(16, 2, 2048, 16384, 256, f32t),
+            Some(128)
         );
     }
 }

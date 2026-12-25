@@ -79,7 +79,7 @@ pub(crate) unsafe fn build_plan(
     if !requires_cpu_stream {
         crate::ops::qwen4_fusion::fuse_plan_nodes(&mut nodes);
     }
-    annotate_sparse_indexer_order(&mut nodes);
+    annotate_sparse_indexer_order(&mut nodes, &[]);
 
     let has_control_flow = any_control_flow(&nodes);
     let has_compile_barrier = has_compile_barrier(&nodes);
@@ -691,41 +691,52 @@ fn subgraph_mentions_name(subgraphs: &[SubgraphDesc], name: &str) -> bool {
 }
 
 /// Marks `PackedSparseAttentionIndexer` nodes whose `indices` output (slot 0) is internal
-/// and consumed exclusively by `SparsePagedAttention` at input slot 9 (sparse selection
-/// indices). `SparsePagedAttention` treats the selected key indices as an unordered set
-/// and streams KV pages sequentially when indices are in ascending order, so skipping the
-/// descending-score bitonic sort inside the indexer preserves exact attention semantics.
-fn annotate_sparse_indexer_order(nodes: &mut [NodeDesc]) {
-    let candidates: Vec<(usize, String)> = nodes
+/// (and not exposed as a subgraph output) and consumed exclusively by `SparsePagedAttention`
+/// at input slot 9 (sparse selection indices) together with the same indexer's `counts`
+/// output (slot 1) at input slot 10. With matched `counts`, `SparsePagedAttention` treats the
+/// selected key indices as an unordered set and streams KV pages sequentially when indices are
+/// in ascending order, so skipping the descending-score bitonic sort preserves exact semantics.
+fn annotate_sparse_indexer_order(nodes: &mut [NodeDesc], excluded_outputs: &[String]) {
+    let candidates: Vec<(usize, String, String)> = nodes
         .iter()
         .enumerate()
         .filter_map(|(idx, n)| {
             if n.op_type == "PackedSparseAttentionIndexer" && n.domain == "com.microsoft" {
                 let out0 = n.outputs.first()?;
-                if !out0.external && !out0.name.is_empty() {
-                    return Some((idx, out0.name.clone()));
+                let out1 = n.outputs.get(1)?;
+                if !out0.external
+                    && !out0.name.is_empty()
+                    && !out1.name.is_empty()
+                    && !excluded_outputs.iter().any(|o| o == &out0.name)
+                {
+                    return Some((idx, out0.name.clone(), out1.name.clone()));
                 }
             }
             None
         })
         .collect();
 
-    for (producer_idx, name) in candidates {
+    for (producer_idx, idx_name, cnt_name) in candidates {
         let mut spa_consumers = 0usize;
         let mut only_spa_slot9 = true;
         for (i, n) in nodes.iter().enumerate() {
             if i == producer_idx {
                 continue;
             }
-            if subgraph_mentions_name(&n.subgraphs, &name) {
+            if subgraph_mentions_name(&n.subgraphs, &idx_name) {
                 only_spa_slot9 = false;
                 break;
             }
             for (slot, inp) in n.inputs.iter().enumerate() {
-                if inp.source == Src::Intermediate && inp.name == name {
+                if inp.source == Src::Intermediate && inp.name == idx_name {
+                    let counts_match = n
+                        .inputs
+                        .get(10)
+                        .is_some_and(|c| c.source == Src::Intermediate && c.name == cnt_name);
                     if n.op_type == "SparsePagedAttention"
                         && n.domain == "com.microsoft"
                         && slot == 9
+                        && counts_match
                     {
                         spa_consumers += 1;
                     } else {
@@ -747,7 +758,8 @@ fn annotate_sparse_indexer_order(nodes: &mut [NodeDesc]) {
 
     for n in nodes.iter_mut() {
         for sg in &mut n.subgraphs {
-            annotate_sparse_indexer_order(&mut sg.nodes);
+            let sub_outs = sg.output_names.clone();
+            annotate_sparse_indexer_order(&mut sg.nodes, &sub_outs);
         }
     }
 }
@@ -1937,38 +1949,70 @@ mod tests {
             n.domain = "com.microsoft".to_string();
             n
         };
-        let mk_spa = |idx_slot: usize| {
+        let mk_spa = |idx_slot: usize, cnt_ref: TensorRef| {
             let mut inputs = (0..11)
                 .map(|i| tensor_ref(format!("in_{i}"), Src::CtxInput, i, None))
                 .collect::<Vec<_>>();
             inputs[idx_slot] = inter("idx");
+            if idx_slot != 10 {
+                inputs[10] = cnt_ref;
+            }
             let mut n = node("SparsePagedAttention", inputs, vec![out_ref("y", true)]);
             n.domain = "com.microsoft".to_string();
             n
         };
 
-        // Positive case: internal output consumed only by SparsePagedAttention at slot 9.
-        let mut nodes = vec![mk_indexer(false), mk_spa(9)];
-        annotate_sparse_indexer_order(&mut nodes);
+        // Positive case: internal output consumed only by SparsePagedAttention at slot 9
+        // with slot 10 wired to the same indexer's counts output (slot 1).
+        let mut nodes = vec![mk_indexer(false), mk_spa(9, inter("cnt"))];
+        annotate_sparse_indexer_order(&mut nodes, &[]);
         assert_eq!(nodes[0].ints.get("_ort_mlx_qsa_asc_order"), Some(&1));
 
-        // External output must keep descending order.
-        let mut nodes = vec![mk_indexer(true), mk_spa(9)];
-        annotate_sparse_indexer_order(&mut nodes);
+        // Mismatched counts input at slot 10 could truncate a prefix -> keep descending order.
+        let mut nodes = vec![
+            mk_indexer(false),
+            mk_spa(
+                9,
+                tensor_ref("ext_cnt".to_string(), Src::CtxInput, 10, None),
+            ),
+        ];
+        annotate_sparse_indexer_order(&mut nodes, &[]);
         assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
 
+        // External output must keep descending order.
+        let mut nodes = vec![mk_indexer(true), mk_spa(9, inter("cnt"))];
+        annotate_sparse_indexer_order(&mut nodes, &[]);
+        assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
+
+        // Subgraph output name matches idx (external=false in subgraph) -> keep descending order.
+        let mut if_sub_out = node("If", vec![], vec![out_ref("if_out", true)]);
+        if_sub_out.subgraphs.push(SubgraphDesc {
+            local_initializer_names: Vec::new(),
+            attr_name: "then_branch".to_string(),
+            input_names: Vec::new(),
+            output_names: vec!["idx".to_string()],
+            nodes: vec![mk_indexer(false), mk_spa(9, inter("cnt"))],
+        });
+        let mut nodes = vec![if_sub_out];
+        annotate_sparse_indexer_order(&mut nodes, &[]);
+        assert!(
+            !nodes[0].subgraphs[0].nodes[0]
+                .ints
+                .contains_key("_ort_mlx_qsa_asc_order")
+        );
+
         // Consumer at wrong slot must keep descending order.
-        let mut nodes = vec![mk_indexer(false), mk_spa(10)];
-        annotate_sparse_indexer_order(&mut nodes);
+        let mut nodes = vec![mk_indexer(false), mk_spa(10, inter("cnt"))];
+        annotate_sparse_indexer_order(&mut nodes, &[]);
         assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
 
         // Additional non-SPA consumer must keep descending order.
         let mut nodes = vec![
             mk_indexer(false),
-            mk_spa(9),
+            mk_spa(9, inter("cnt")),
             node("Identity", vec![inter("idx")], vec![out_ref("dup", true)]),
         ];
-        annotate_sparse_indexer_order(&mut nodes);
+        annotate_sparse_indexer_order(&mut nodes, &[]);
         assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
 
         // Nested subgraph consumer must keep descending order.
@@ -1984,8 +2028,8 @@ mod tests {
                 vec![out_ref("sub_out", true)],
             )],
         });
-        let mut nodes = vec![mk_indexer(false), mk_spa(9), if_node];
-        annotate_sparse_indexer_order(&mut nodes);
+        let mut nodes = vec![mk_indexer(false), mk_spa(9, inter("cnt")), if_node];
+        annotate_sparse_indexer_order(&mut nodes, &[]);
         assert!(!nodes[0].ints.contains_key("_ort_mlx_qsa_asc_order"));
     }
 }

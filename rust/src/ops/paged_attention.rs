@@ -10606,6 +10606,282 @@ mod tests {
     }
 
     #[test]
+    fn sparse_sdpa_fixup_handles_score_neg_inf_overflow_and_huge_values() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        if !require_nax_or_skip(&ctx) {
+            return;
+        }
+        // Case A: Finite Q=1e20, K=-1e20, mask=0 -> selected scores overflow to -Inf.
+        // Must output NaN (not false 0.0 as if all keys were masked).
+        let q = f32_array(&mut ctx, &[1e20f32, 0.0, 0.0, 0.0], &[1, 1, 1, 4]);
+        let k = f32_array(
+            &mut ctx,
+            &[-1e20f32, 0.0, 0.0, 0.0, -1e20f32, 0.0, 0.0, 0.0],
+            &[1, 1, 2, 4],
+        );
+        let v = f32_array(
+            &mut ctx,
+            &[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            &[1, 1, 2, 4],
+        );
+        let m = f32_array(&mut ctx, &[0.0f32, 0.0], &[1, 1, 1, 2]);
+        let [kc, vc, bad_flag] = super::sparse_sdpa_sanitize(&mut ctx, q, k, v, m, 1.0).unwrap();
+        let fast_o = ctx
+            .emit(|res, s| unsafe {
+                mlx::mlx_fast_scaled_dot_product_attention(
+                    res,
+                    q,
+                    kc,
+                    vc,
+                    1.0,
+                    c"array".as_ptr(),
+                    m,
+                    mlx::mlx_array {
+                        ctx: std::ptr::null_mut(),
+                    },
+                    false,
+                    s,
+                )
+            })
+            .unwrap();
+        let out =
+            super::sparse_sdpa_nonfin_fixup(&mut ctx, q, k, v, m, fast_o, bad_flag, 1.0).unwrap();
+        let mut arrs = VectorArray::new();
+        arrs.append(out);
+        arrs.append(bad_flag);
+        crate::mlx::eval(&arrs).unwrap();
+        assert_eq!(unsafe { *mlx::mlx_array_data_uint32(bad_flag) }, 1u32);
+        let got_a = unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(out), 4) };
+        assert!(
+            got_a.iter().all(|x| x.is_nan()),
+            "finite-input -Inf score overflow must yield NaN, got {got_a:?}"
+        );
+
+        // Case B: Huge finite V=3e38 across 2 equal-weight keys.
+        // 3-pass normalized-weight replay must yield ~3e38 (not +Inf from (3e38+3e38)/2).
+        let q2 = f32_array(&mut ctx, &[0.0f32; 4], &[1, 1, 1, 4]);
+        let k2 = f32_array(&mut ctx, &[0.0f32; 8], &[1, 1, 2, 4]);
+        let v2 = f32_array(&mut ctx, &[3e38f32; 8], &[1, 1, 2, 4]);
+        let [kc2, vc2, bad2] = super::sparse_sdpa_sanitize(&mut ctx, q2, k2, v2, m, 1.0).unwrap();
+        let fast_o2 = ctx
+            .emit(|res, s| unsafe {
+                mlx::mlx_fast_scaled_dot_product_attention(
+                    res,
+                    q2,
+                    kc2,
+                    vc2,
+                    1.0,
+                    c"array".as_ptr(),
+                    m,
+                    mlx::mlx_array {
+                        ctx: std::ptr::null_mut(),
+                    },
+                    false,
+                    s,
+                )
+            })
+            .unwrap();
+        let out2 =
+            super::sparse_sdpa_nonfin_fixup(&mut ctx, q2, k2, v2, m, fast_o2, bad2, 1.0).unwrap();
+        let mut arrs2 = VectorArray::new();
+        arrs2.append(out2);
+        arrs2.append(bad2);
+        crate::mlx::eval(&arrs2).unwrap();
+        assert_eq!(unsafe { *mlx::mlx_array_data_uint32(bad2) }, 1u32);
+        let got_b = unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(out2), 4) };
+        assert!(
+            got_b
+                .iter()
+                .all(|&x| x.is_finite() && (x - 3e38f32).abs() / 3e38f32 < 1e-5),
+            "normalized 3-pass fixup must preserve huge finite V=3e38, got {got_b:?}"
+        );
+    }
+
+    #[test]
+    fn qwen4_sparse_attn_gqa8_post_dot_scale_and_order_invariant_nonfin_v() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        if !require_nax_or_skip(&ctx) {
+            return;
+        }
+        let to_f16 = |ctx: &mut TranslationContext, vals: &[f32], shape: &[i32]| {
+            let a = f32_array(ctx, vals, shape);
+            ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT16).unwrap()
+        };
+
+        // Case 1: Q=[60000, 60032, 0..], K0=[1, -1, 0..] (dot=-32) vs K1=[0..] (dot=0)
+        // with scale=0.0625 -> exact scores are -2.0 vs 0.0 (no Q-prescale rounding blowup).
+        let block = 256i32;
+        let mut q_vals = vec![0.0f32; 16 * 256];
+        for h in 0..16 {
+            q_vals[h * 256] = 60000.0;
+            q_vals[h * 256 + 1] = 60032.0;
+        }
+        let mut kc_vals = vec![0.0f32; (block * 2 * 256) as usize];
+        let mut vc_vals = vec![0.0f32; (block * 2 * 256) as usize];
+        // Token 0: K=[1, -1, 0..], V=1.0; Token 1: K=[0..], V=2.0.
+        kc_vals[0] = 1.0;
+        kc_vals[1] = -1.0;
+        for d in 0..256 {
+            vc_vals[d] = 1.0;
+            vc_vals[(2 * 256) + d] = 2.0;
+        }
+        let q = to_f16(&mut ctx, &q_vals, &[1, 16, 1, 256]);
+        let kc = to_f16(&mut ctx, &kc_vals, &[1, block, 2, 256]);
+        let vc = to_f16(&mut ctx, &vc_vals, &[1, block, 2, 256]);
+        let table = i32_array(&mut ctx, &[0], &[1, 1]);
+        let nk = to_f16(&mut ctx, &vec![0.0f32; 2 * 256], &[1, 2, 1, 256]);
+        let nv = to_f16(&mut ctx, &vec![0.0f32; 2 * 256], &[1, 2, 1, 256]);
+        let ids = i32_array(&mut ctx, &[0, 1], &[1, 2]);
+        let counts = i32_array(&mut ctx, &[2], &[1]);
+        let out = super::qwen4_sparse_attn_gqa8(
+            &mut ctx,
+            q,
+            kc,
+            vc,
+            table,
+            nk,
+            nv,
+            ids,
+            counts,
+            2,
+            1,
+            block as u32,
+            2,
+            0.0625,
+        )
+        .unwrap();
+        let out_f32 = ctx.astype(out, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+        let mut arrs = VectorArray::new();
+        arrs.append(out_f32);
+        crate::mlx::eval(&arrs).unwrap();
+        let got = unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(out_f32), 256) };
+        let w0 = (-2.0f32).exp();
+        let expected = (w0 * 1.0 + 1.0 * 2.0) / (w0 + 1.0);
+        assert!(
+            (got[0] - expected).abs() < 2e-3,
+            "post-dot scaling must preserve exact score=-2.0 (expected ~{expected}, got {})",
+            got[0]
+        );
+
+        // Case 2: Large scale=1e36 with dot=256 (score=2.56e38 < FLT_MAX, but score*log2(e) overflows).
+        // Must remain finite V=3.0 (not NaN).
+        let q_big = to_f16(&mut ctx, &vec![1.0f32; 16 * 256], &[1, 16, 1, 256]);
+        let kc_big = to_f16(
+            &mut ctx,
+            &vec![1.0f32; (block * 2 * 256) as usize],
+            &[1, block, 2, 256],
+        );
+        let vc_big = to_f16(
+            &mut ctx,
+            &vec![3.0f32; (block * 2 * 256) as usize],
+            &[1, block, 2, 256],
+        );
+        let out_big = super::qwen4_sparse_attn_gqa8(
+            &mut ctx,
+            q_big,
+            kc_big,
+            vc_big,
+            table,
+            nk,
+            nv,
+            ids,
+            counts,
+            2,
+            1,
+            block as u32,
+            2,
+            1e36,
+        )
+        .unwrap();
+        let out_big_f32 = ctx.astype(out_big, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+        let mut arrs_big = VectorArray::new();
+        arrs_big.append(out_big_f32);
+        crate::mlx::eval(&arrs_big).unwrap();
+        let got_big =
+            unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(out_big_f32), 256) };
+        assert!(
+            (got_big[0] - 3.0).abs() < 1e-2,
+            "scale=1e36 with dot=256 must not overflow via log2(e), got {}",
+            got_big[0]
+        );
+
+        // Case 3: Order-invariance on non-finite V with scores [-120, -60, 0] and V=[+Inf, 1, 1]
+        // for both ascending and descending key orders, and both single- and multi-partition runs.
+        let mut q_ord = vec![0.0f32; 16 * 256];
+        for h in 0..16 {
+            q_ord[h * 256] = 1.0;
+        }
+        let mut kc_ord = vec![0.0f32; (block * 2 * 256) as usize];
+        let mut vc_ord = vec![1.0f32; (block * 2 * 256) as usize];
+        // Token 0: score=-120, V=+Inf; Token 1: score=-60, V=1; Token 2: score=0, V=1.
+        kc_ord[0] = -120.0;
+        kc_ord[2 * 256] = -60.0;
+        kc_ord[4 * 256] = 0.0;
+        vc_ord[..256].fill(f32::INFINITY);
+        let q_o = to_f16(&mut ctx, &q_ord, &[1, 16, 1, 256]);
+        let kc_o = to_f16(&mut ctx, &kc_ord, &[1, block, 2, 256]);
+        let vc_o = to_f16(&mut ctx, &vc_ord, &[1, block, 2, 256]);
+        for (cap, ord) in [
+            (4i32, vec![0i32, 1, 2, -1]),
+            (4i32, vec![2i32, 1, 0, -1]),
+            (512i32, {
+                let mut v = vec![-1i32; 512];
+                v[0] = 0;
+                v[1] = 1;
+                v[2] = 2;
+                v
+            }),
+            (512i32, {
+                let mut v = vec![-1i32; 512];
+                v[0] = 2;
+                v[1] = 1;
+                v[2] = 0;
+                v
+            }),
+        ] {
+            let ids_o = i32_array(&mut ctx, &ord, &[1, cap]);
+            let cnt_o = i32_array(&mut ctx, &[cap], &[1]);
+            let out_o = super::qwen4_sparse_attn_gqa8(
+                &mut ctx,
+                q_o,
+                kc_o,
+                vc_o,
+                table,
+                nk,
+                nv,
+                ids_o,
+                cnt_o,
+                3,
+                1,
+                block as u32,
+                cap as u32,
+                1.0,
+            )
+            .unwrap();
+            let out_o_f32 = ctx.astype(out_o, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+            let mut arrs_o = VectorArray::new();
+            arrs_o.append(out_o_f32);
+            crate::mlx::eval(&arrs_o).unwrap();
+            let got_o =
+                unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(out_o_f32), 256) };
+            assert!(
+                got_o[0].is_nan(),
+                "non-finite V with underflowed weight must produce order-invariant NaN (cap={cap}, first={}, got={})",
+                ord[0],
+                got_o[0]
+            );
+        }
+    }
+
+    #[test]
     fn qwen4_qsa_indexer_ascending_matches_descending_set_and_small_visible_fastpath() {
         let Some(stream) = require_gpu_stream_or_skip() else {
             return;

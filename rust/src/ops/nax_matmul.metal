@@ -2660,12 +2660,13 @@ struct Qwen4SparseAttnParams {
 
 // Stage 1 (and complete kernel when partitions == 1):
 // Grid: {2 (kh), nq (row), partitions (part)}, TG: {256, 1, 1} (8 simdgroups = 8 Q heads per KV head).
-// All 8 query heads sharing kh cooperatively load 4 tokens of K & V into 4 KB threadgroup memory
+// All 8 query heads sharing kh cooperatively load 8 tokens of K & V into 8 KB threadgroup memory
 // via coalesced 128-bit half4 loads -> 8x less KV DRAM traffic than per-head sparse_qwen4.
-// PRESCALE=true pre-multiplies Q by (scale * log2(e)) once before the loop so the hot finite path
-// uses single-cycle fast::exp2 with zero per-key scale multiply, while the cold !isfinite(score)
-// branch preserves exact IEEE-754 NaN / +Inf / -Inf propagation under -fno-fast-math.
-template <bool PRESCALE>
+// Computes exact post-dot scores in natural-log units (avoiding Q-prescale precision loss and
+// log2(e) overflow on large scales) and converts only score differences to base 2 for exp2.
+// FAST_SCORE=true tracks score finiteness via branchless score_acc; any non-finite score, sum,
+// or V triggers an exact order-invariant 3-pass normalized-weight IEEE-754 replay.
+template <bool FAST_SCORE>
 kernel void ort_qwen4_sparse_attn_gqa8_partials_impl(
     device const half* query [[buffer(0)]],
     device const half* k_cache [[buffer(1)]],
@@ -2697,13 +2698,8 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials_impl(
 
     const device half4* q4 = reinterpret_cast<const device half4*>(query)
         + size_t(h) * p.q_head_stride4 + size_t(row) * p.q_row_stride4;
-    float4 q0 = float4(q4[lane]);
-    float4 q1 = float4(q4[lane + 32u]);
-    if (PRESCALE) {
-        const float q_scale = p.scale * kLog2E;
-        q0 *= q_scale;
-        q1 *= q_scale;
-    }
+    const float4 q0 = float4(q4[lane]);
+    const float4 q1 = float4(q4[lane + 32u]);
 
     const device half4* kc4 = reinterpret_cast<const device half4*>(k_cache);
     const device half4* vc4 = reinterpret_cast<const device half4*>(v_cache);
@@ -2725,12 +2721,12 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials_impl(
     const bool pow2 = (p.block_size & bmask) == 0u;
     const uint bshift = ctz(p.block_size);
 
-    bool saw_valid = false;
     float maximum = -INFINITY;
     float sum = 0.0f;
     float4 o0 = float4(0.0f);
     float4 o1 = float4(0.0f);
     float score_acc = 0.0f;
+    bool saw_nonfin_score = false;
 
     for (uint o_idx = o_start; o_idx < o_end; ++o_idx) {
         #pragma unroll
@@ -2759,152 +2755,171 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (PRESCALE) {
-            // Under -fno-fast-math and |scale| <= 1e12, finite FP16 Q/K scores satisfy
-            // |score| <= 1.6e24, so score_acc remains finite iff every valid score was
-            // finite. Any +/-Inf or NaN score makes score_acc non-finite and triggers
-            // the barrier-free exact IEEE-754 replay below.
-            #pragma unroll
-            for (uint t = 0u; t < 8u; ++t) {
-                if (!smem_valid[t]) continue;
-                const float score = simd_sum(
-                    dot(q0, float4(smem_k[t][lane])) + dot(q1, float4(smem_k[t][lane + 32u])));
+        // Under -fno-fast-math and |scale| <= 1e12, finite FP16 Q/K scores satisfy
+        // |score| <= 1.1e24, so score_acc remains finite iff every valid score was
+        // finite. Any +/-Inf or NaN score or V makes lane_bad true and triggers the
+        // exact order-invariant 3-pass normalized-weight IEEE-754 replay.
+        #pragma unroll
+        for (uint t = 0u; t < 8u; ++t) {
+            if (!smem_valid[t]) continue;
+            const float score = simd_sum(
+                dot(q0, float4(smem_k[t][lane])) + dot(q1, float4(smem_k[t][lane + 32u]))) * p.scale;
+            if (FAST_SCORE) {
                 score_acc += score;
-                if (score > maximum) {
-                    const float factor = (sum > 0.0f) ? fast::exp2(maximum - score) : 0.0f;
-                    maximum = score;
-                    sum = sum * factor + 1.0f;
-                    o0 = o0 * factor + float4(smem_v[t][lane]);
-                    o1 = o1 * factor + float4(smem_v[t][lane + 32u]);
-                } else {
-                    const float weight = fast::exp2(score - maximum);
-                    sum += weight;
-                    o0 += weight * float4(smem_v[t][lane]);
-                    o1 += weight * float4(smem_v[t][lane + 32u]);
-                }
+            } else if (!isfinite(score)) {
+                saw_nonfin_score = true;
+                continue;
             }
-        } else {
-            #pragma unroll
-            for (uint t = 0u; t < 8u; ++t) {
-                if (!smem_valid[t]) continue;
-                saw_valid = true;
-                float score = dot(q0, float4(smem_k[t][lane]))
-                            + dot(q1, float4(smem_k[t][lane + 32u]));
-                score = (simd_sum(score) * p.scale) * kLog2E;
-                const float4 v0 = float4(smem_v[t][lane]);
-                const float4 v1 = float4(smem_v[t][lane + 32u]);
-                if (isfinite(score)) {
-                    if (score > maximum) {
-                        const float factor = (sum > 0.0f) ? fast::exp2(maximum - score) : 0.0f;
-                        maximum = score;
-                        sum = sum * factor + 1.0f;
-                        o0 = o0 * factor + v0;
-                        o1 = o1 * factor + v1;
-                    } else {
-                        const float weight = fast::exp2(score - maximum);
-                        sum += weight;
-                        o0 += weight * v0;
-                        o1 += weight * v1;
-                    }
-                } else if (score == -INFINITY) {
-                    o0 += 0.0f * v0;
-                    o1 += 0.0f * v1;
-                } else {
-                    maximum = NAN;
-                    sum = NAN;
-                    o0 = float4(NAN);
-                    o1 = float4(NAN);
-                }
+            if (score > maximum) {
+                const float factor = (sum > 0.0f) ? exp2((maximum - score) * kLog2E) : 0.0f;
+                maximum = score;
+                sum = sum * factor + 1.0f;
+                o0 = o0 * factor + float4(smem_v[t][lane]);
+                o1 = o1 * factor + float4(smem_v[t][lane + 32u]);
+            } else {
+                const float weight = exp2((score - maximum) * kLog2E);
+                sum += weight;
+                o0 += weight * float4(smem_v[t][lane]);
+                o1 += weight * float4(smem_v[t][lane + 32u]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (PRESCALE) {
-        if (__builtin_expect(isfinite(score_acc), 1)) {
-            saw_valid = (sum > 0.0f);
-        } else {
-            saw_valid = false;
-            maximum = -INFINITY;
-            sum = 0.0f;
-            o0 = float4(0.0f);
-            o1 = float4(0.0f);
-            const uint idx_start = o_start * 8u;
-            const uint idx_end = min(o_end * 8u, uentries);
-            for (uint idx = idx_start; idx < idx_end; ++idx) {
-                const int tok = row_ids[idx];
-                if (tok < 0 || tok >= visible) continue;
-                saw_valid = true;
-                float4 k0, k1, v0, v1;
-                if (tok < past) {
-                    const uint utok = uint(tok);
-                    const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
-                    const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
-                    const uint page = uint(table[blk]);
-                    const size_t slot = size_t(page) * p.block_size + rem;
-                    const size_t base4 = (slot * 2u + kh) * 64u;
-                    k0 = float4(kc4[base4 + lane]);
-                    k1 = float4(kc4[base4 + lane + 32u]);
-                    v0 = float4(vc4[base4 + lane]);
-                    v1 = float4(vc4[base4 + lane + 32u]);
-                } else {
-                    const size_t t_rel = uint(tok - past);
-                    const size_t kbase = size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4;
-                    const size_t vbase = size_t(kh) * p.v_head_stride4 + t_rel * p.v_row_stride4;
-                    k0 = float4(nk4[kbase + lane]);
-                    k1 = float4(nk4[kbase + lane + 32u]);
-                    v0 = float4(nv4[vbase + lane]);
-                    v1 = float4(nv4[vbase + lane + 32u]);
-                }
-                const float score = simd_sum(dot(q0, k0) + dot(q1, k1));
-                if (isfinite(score)) {
-                    if (score > maximum) {
-                        const float factor = (sum > 0.0f) ? fast::exp2(maximum - score) : 0.0f;
-                        maximum = score;
-                        sum = sum * factor + 1.0f;
-                        o0 = o0 * factor + v0;
-                        o1 = o1 * factor + v1;
-                    } else {
-                        const float weight = fast::exp2(score - maximum);
-                        sum += weight;
-                        o0 += weight * v0;
-                        o1 += weight * v1;
-                    }
-                } else if (score == -INFINITY) {
-                    o0 += 0.0f * v0;
-                    o1 += 0.0f * v1;
-                } else {
-                    maximum = NAN;
-                    sum = NAN;
-                    o0 = float4(NAN);
-                    o1 = float4(NAN);
-                }
-            }
-        }
-    }
+    const bool lane_bad =
+        !isfinite(score_acc) || saw_nonfin_score || !isfinite(sum) ||
+        !isfinite(o0.x) || !isfinite(o0.y) || !isfinite(o0.z) || !isfinite(o0.w) ||
+        !isfinite(o1.x) || !isfinite(o1.y) || !isfinite(o1.z) || !isfinite(o1.w);
+    const bool any_bad = simd_any(lane_bad);
 
     if (p.partitions == 1u) {
         device half4* dst4 = reinterpret_cast<device half4*>(direct_out)
             + (size_t(row) * 16u + h) * 64u;
+        if (__builtin_expect(!any_bad, 1)) {
+            if (sum == 0.0f) {
+                dst4[lane] = half4(0.0h);
+                dst4[lane + 32u] = half4(0.0h);
+            } else {
+                const float inv = 1.0f / sum;
+                dst4[lane] = half4(o0 * inv);
+                dst4[lane + 32u] = half4(o1 * inv);
+            }
+            return;
+        }
+
+        // Cold exact order-invariant 3-pass normalized-weight IEEE-754 replay.
+        bool saw_valid = false;
+        bool has_finite = false;
+        bool poison = false;
+        float max_score = -INFINITY;
+        for (uint idx = 0u; idx < uentries; ++idx) {
+            const int tok = row_ids[idx];
+            if (tok < 0 || tok >= visible) continue;
+            saw_valid = true;
+            float4 k0, k1;
+            if (tok < past) {
+                const uint utok = uint(tok);
+                const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+                const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+                const uint page = uint(table[blk]);
+                const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+                k0 = float4(kc4[base4 + lane]);
+                k1 = float4(kc4[base4 + lane + 32u]);
+            } else {
+                const size_t t_rel = uint(tok - past);
+                const size_t kbase = size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4;
+                k0 = float4(nk4[kbase + lane]);
+                k1 = float4(nk4[kbase + lane + 32u]);
+            }
+            const float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * p.scale;
+            if (isnan(score) || score == INFINITY) {
+                poison = true;
+            } else if (score > -INFINITY) {
+                has_finite = true;
+                max_score = max(max_score, score);
+            }
+        }
         if (!saw_valid) {
             dst4[lane] = half4(0.0h);
             dst4[lane + 32u] = half4(0.0h);
-        } else if (sum == 0.0f) {
+            return;
+        }
+        if (poison || !has_finite) {
             dst4[lane] = half4(NAN);
             dst4[lane + 32u] = half4(NAN);
-        } else {
-            const float inv = 1.0f / sum;
-            dst4[lane] = half4(o0 * inv);
-            dst4[lane + 32u] = half4(o1 * inv);
+            return;
         }
+
+        float exact_sum = 0.0f;
+        for (uint idx = 0u; idx < uentries; ++idx) {
+            const int tok = row_ids[idx];
+            if (tok < 0 || tok >= visible) continue;
+            float4 k0, k1;
+            if (tok < past) {
+                const uint utok = uint(tok);
+                const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+                const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+                const uint page = uint(table[blk]);
+                const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+                k0 = float4(kc4[base4 + lane]);
+                k1 = float4(kc4[base4 + lane + 32u]);
+            } else {
+                const size_t t_rel = uint(tok - past);
+                const size_t kbase = size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4;
+                k0 = float4(nk4[kbase + lane]);
+                k1 = float4(nk4[kbase + lane + 32u]);
+            }
+            const float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * p.scale;
+            exact_sum += (score == -INFINITY) ? 0.0f : exp(score - max_score);
+        }
+
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        for (uint idx = 0u; idx < uentries; ++idx) {
+            const int tok = row_ids[idx];
+            if (tok < 0 || tok >= visible) continue;
+            float4 k0, k1, v0, v1;
+            if (tok < past) {
+                const uint utok = uint(tok);
+                const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+                const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+                const uint page = uint(table[blk]);
+                const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+                k0 = float4(kc4[base4 + lane]);
+                k1 = float4(kc4[base4 + lane + 32u]);
+                v0 = float4(vc4[base4 + lane]);
+                v1 = float4(vc4[base4 + lane + 32u]);
+            } else {
+                const size_t t_rel = uint(tok - past);
+                const size_t kbase = size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4;
+                const size_t vbase = size_t(kh) * p.v_head_stride4 + t_rel * p.v_row_stride4;
+                k0 = float4(nk4[kbase + lane]);
+                k1 = float4(nk4[kbase + lane + 32u]);
+                v0 = float4(nv4[vbase + lane]);
+                v1 = float4(nv4[vbase + lane + 32u]);
+            }
+            const float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * p.scale;
+            const float prob = ((score == -INFINITY) ? 0.0f : exp(score - max_score)) / exact_sum;
+            acc0 += prob * v0;
+            acc1 += prob * v1;
+        }
+        dst4[lane] = half4(acc0);
+        dst4[lane + 32u] = half4(acc1);
         return;
     }
 
     const size_t p_idx = (size_t(h) * p.nq + row) * p.partitions + part;
+    if (__builtin_expect(any_bad, 0)) {
+        if (lane == 0u) {
+            // NaN sentinel tells reduce to execute exact order-invariant 3-pass IEEE replay.
+            partial_sums[p_idx] = NAN;
+            partial_maxima[p_idx] = NAN;
+        }
+        return;
+    }
     if (lane == 0u) {
-        // Negative sentinel (-1.0f) encodes an empty partition; 0.0f encodes a nonempty
-        // partition whose selected logits were all -INFINITY (with 0 * V accumulated in partials).
-        partial_sums[p_idx] = saw_valid ? sum : -1.0f;
+        // Negative sentinel (-1.0f) encodes an empty partition.
+        partial_sums[p_idx] = (sum > 0.0f) ? sum : -1.0f;
         partial_maxima[p_idx] = maximum;
     }
     device float4* dst_p4 = reinterpret_cast<device float4*>(partials) + p_idx * 64u;
@@ -2919,7 +2934,7 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials_impl<false>(
     device float*, device float*, device float*, device half*,
     constant Qwen4SparseAttnParams&, uint3, uint, uint, uint);
 
-template [[host_name("ort_qwen4_sparse_attn_gqa8_partials_prescale")]]
+template [[host_name("ort_qwen4_sparse_attn_gqa8_partials_fast")]]
 kernel void ort_qwen4_sparse_attn_gqa8_partials_impl<true>(
     device const half*, device const half*, device const half*, device const int*,
     device const half*, device const half*, device const int*, device const int*,
@@ -2934,8 +2949,17 @@ kernel void ort_qwen4_sparse_attn_gqa8_reduce(
     device const float* partial_maxima [[buffer(2)]],
     device half* out [[buffer(3)]],
     constant Qwen4SparseAttnParams& p [[buffer(4)]],
+    device const half* query [[buffer(5)]],
+    device const half* k_cache [[buffer(6)]],
+    device const half* v_cache [[buffer(7)]],
+    device const int* table [[buffer(8)]],
+    device const half* new_k [[buffer(9)]],
+    device const half* new_v [[buffer(10)]],
+    device const int* ids [[buffer(11)]],
+    device const int* counts [[buffer(12)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
+    constexpr float kLog2E = 1.4426950408889634f;
     const uint h = tgid.x;
     const uint row = tgid.y;
     if (h >= 16u || row >= p.nq || tid >= 64u) return;
@@ -2943,51 +2967,156 @@ kernel void ort_qwen4_sparse_attn_gqa8_reduce(
     const size_t base = (size_t(h) * p.nq + row) * p.partitions;
     float peak = -INFINITY;
     bool any_selected = false;
-    bool any_mass = false;
+    bool any_nonfin = false;
     for (uint i = 0u; i < p.partitions; ++i) {
         const float ps = partial_sums[base + i];
+        if (isnan(ps)) {
+            any_nonfin = true;
+            break;
+        }
         if (!(ps < 0.0f)) {
             any_selected = true;
-            if (!(ps <= 0.0f)) {
-                const float pm = partial_maxima[base + i];
-                if (!any_mass) {
-                    peak = pm;
-                } else if (isnan(peak) || isnan(pm)) {
-                    peak = NAN;
-                } else {
-                    peak = max(peak, pm);
-                }
-                any_mass = true;
-            }
+            peak = max(peak, partial_maxima[base + i]);
         }
     }
     device half4* dst4 = reinterpret_cast<device half4*>(out)
         + (size_t(row) * 16u + h) * 64u;
-    if (!any_selected) {
+    if (__builtin_expect(!any_nonfin, 1)) {
+        if (!any_selected) {
+            dst4[tid] = half4(0.0h);
+            return;
+        }
+        float mass = 0.0f;
+        float4 acc = float4(0.0f);
+        const device float4* p4 = reinterpret_cast<const device float4*>(partials);
+        for (uint i = 0u; i < p.partitions; ++i) {
+            const float ps = partial_sums[base + i];
+            if (ps < 0.0f) continue;
+            const float m = partial_maxima[base + i];
+            const float f = (m == peak) ? 1.0f : exp2((m - peak) * kLog2E);
+            mass += ps * f;
+            acc += f * p4[(base + i) * 64u + tid];
+        }
+        if (__builtin_expect(isfinite(mass) && mass > 0.0f, 1)) {
+            dst4[tid] = half4(acc / mass);
+            return;
+        }
+    }
+
+    // Cold exact order-invariant 3-pass normalized-weight IEEE-754 replay across all 0..uentries.
+    const uint kh = h >> 3u;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const int past = p.past;
+    const int visible = past + int(row) + 1;
+    const uint uentries = uint(clamp(counts[row], 0, int(p.capacity)));
+    const uint bmask = p.block_size - 1u;
+    const bool pow2 = (p.block_size & bmask) == 0u;
+    const uint bshift = ctz(p.block_size);
+
+    const device half4* q4 = reinterpret_cast<const device half4*>(query)
+        + size_t(h) * p.q_head_stride4 + size_t(row) * p.q_row_stride4;
+    const float4 qv = float4(q4[tid]);
+    const device half4* kc4 = reinterpret_cast<const device half4*>(k_cache);
+    const device half4* vc4 = reinterpret_cast<const device half4*>(v_cache);
+    const device half4* nk4 = reinterpret_cast<const device half4*>(new_k);
+    const device half4* nv4 = reinterpret_cast<const device half4*>(new_v);
+    const device int* row_ids = ids + size_t(row) * p.capacity;
+
+    threadgroup float smem_sg[2];
+
+    bool saw_valid = false;
+    bool has_finite = false;
+    bool poison = false;
+    float max_score = -INFINITY;
+    for (uint idx = 0u; idx < uentries; ++idx) {
+        const int tok = row_ids[idx];
+        if (tok < 0 || tok >= visible) continue;
+        saw_valid = true;
+        float4 kv;
+        if (tok < past) {
+            const uint utok = uint(tok);
+            const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+            const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+            const uint page = uint(table[blk]);
+            const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+            kv = float4(kc4[base4 + tid]);
+        } else {
+            const size_t t_rel = uint(tok - past);
+            kv = float4(nk4[size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4 + tid]);
+        }
+        const float sg_dot = simd_sum(dot(qv, kv));
+        if (lane == 0u) smem_sg[sg] = sg_dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = (smem_sg[0] + smem_sg[1]) * p.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (isnan(score) || score == INFINITY) {
+            poison = true;
+        } else if (score > -INFINITY) {
+            has_finite = true;
+            max_score = max(max_score, score);
+        }
+    }
+    if (!saw_valid) {
         dst4[tid] = half4(0.0h);
         return;
     }
-    if (!any_mass) {
+    if (poison || !has_finite) {
         dst4[tid] = half4(NAN);
         return;
     }
-    float mass = 0.0f;
-    float4 acc = float4(0.0f);
-    const device float4* p4 = reinterpret_cast<const device float4*>(partials);
-    for (uint i = 0u; i < p.partitions; ++i) {
-        const float ps = partial_sums[base + i];
-        if (ps < 0.0f) continue;
-        if (ps == 0.0f) {
-            // Preserve zero-weight numerator contributions (e.g., 0 * Inf/NaN = NaN).
-            acc += p4[(base + i) * 64u + tid];
-            continue;
+
+    float exact_sum = 0.0f;
+    for (uint idx = 0u; idx < uentries; ++idx) {
+        const int tok = row_ids[idx];
+        if (tok < 0 || tok >= visible) continue;
+        float4 kv;
+        if (tok < past) {
+            const uint utok = uint(tok);
+            const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+            const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+            const uint page = uint(table[blk]);
+            const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+            kv = float4(kc4[base4 + tid]);
+        } else {
+            const size_t t_rel = uint(tok - past);
+            kv = float4(nk4[size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4 + tid]);
         }
-        const float m = partial_maxima[base + i];
-        const float f = (m == peak && isfinite(m)) ? 1.0f : fast::exp2(m - peak);
-        mass += ps * f;
-        acc += f * p4[(base + i) * 64u + tid];
+        const float sg_dot = simd_sum(dot(qv, kv));
+        if (lane == 0u) smem_sg[sg] = sg_dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = (smem_sg[0] + smem_sg[1]) * p.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        exact_sum += (score == -INFINITY) ? 0.0f : exp(score - max_score);
     }
-    dst4[tid] = half4(acc / mass);
+
+    float4 acc = float4(0.0f);
+    for (uint idx = 0u; idx < uentries; ++idx) {
+        const int tok = row_ids[idx];
+        if (tok < 0 || tok >= visible) continue;
+        float4 kv, vv;
+        if (tok < past) {
+            const uint utok = uint(tok);
+            const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+            const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+            const uint page = uint(table[blk]);
+            const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+            kv = float4(kc4[base4 + tid]);
+            vv = float4(vc4[base4 + tid]);
+        } else {
+            const size_t t_rel = uint(tok - past);
+            kv = float4(nk4[size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4 + tid]);
+            vv = float4(nv4[size_t(kh) * p.v_head_stride4 + t_rel * p.v_row_stride4 + tid]);
+        }
+        const float sg_dot = simd_sum(dot(qv, kv));
+        if (lane == 0u) smem_sg[sg] = sg_dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = (smem_sg[0] + smem_sg[1]) * p.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float prob = ((score == -INFINITY) ? 0.0f : exp(score - max_score)) / exact_sum;
+        acc += prob * vv;
+    }
+    dst4[tid] = half4(acc);
 }
 
 // ============================================================================
@@ -3659,22 +3788,30 @@ inline void ort_sparse_sdpa_sanitize_impl(
     constant SparseSdpaSanitizeParams& p,
     uint gid,
     uint lane) {
+    // Magnitude guards ensure |dot(q, k) * scale + mask| <= 5.2e34 << FLT_MAX
+    // (for head_dim <= 512 and |scale| <= 1e4) and |sum(w * v)| <= 4e35 << FLT_MAX,
+    // so the fast SDPA path cannot silently overflow finite selected scores to -Inf
+    // or overflow unnormalized V sums. Any extreme or non-finite input sets bad_flag
+    // so the cold exact 3-pass normalized-weight IEEE replay handles it.
     uint bad = 0u;
     if (gid < p.kv_n) {
         const T kv_raw = k[gid];
         const T vv_raw = v[gid];
-        const bool kf = isfinite(float(kv_raw));
-        const bool vf = isfinite(float(vv_raw));
+        const float kf_val = float(kv_raw);
+        const float vf_val = float(vv_raw);
+        const bool kf = isfinite(kf_val);
+        const bool vf = isfinite(vf_val);
         k_clean[gid] = kf ? kv_raw : T(0.0f);
         v_clean[gid] = vf ? vv_raw : T(0.0f);
-        bad |= (!kf || !vf) ? 1u : 0u;
+        if (!kf || fabs(kf_val) > 1e14f || !vf || fabs(vf_val) > 1e26f) bad = 1u;
     }
     if (gid < p.q_n) {
-        if (!isfinite(float(q[gid]))) bad = 1u;
+        const float qf_val = float(q[gid]);
+        if (!isfinite(qf_val) || fabs(qf_val) > 1e14f) bad = 1u;
     }
     if (gid < p.m_n) {
         const float mv = float(mask[gid]);
-        if (isnan(mv) || mv == INFINITY) bad = 1u;
+        if (isnan(mv) || mv == INFINITY || (mv > -INFINITY && fabs(mv) > 1e30f)) bad = 1u;
     }
     if (simd_any(bad != 0u) && lane == 0u) {
         atomic_store_explicit(bad_flag, 1u, memory_order_relaxed);
@@ -3785,11 +3922,25 @@ inline void ort_sparse_sdpa_nonfin_fixup_impl(
         return;
     }
 
-    // Pass 2: exact 2-pass IEEE weighted sum over allowed keys (head_dim <= 512 -> <= 16 regs/lane).
+    // Pass 2: compute exact softmax normalizer sum over allowed keys.
+    float sum = 0.0f;
+    for (uint s = 0u; s < p.s_len; ++s) {
+        const float m = float(m_row[s]);
+        if (!(m > -INFINITY)) continue;
+        const device T* ks = k_base + size_t(s) * p.head_dim;
+        float partial = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            partial += float(q_row[d]) * float(ks[d]);
+        }
+        const float score = simd_sum(partial) * p.scale + m;
+        sum += (score == -INFINITY) ? 0.0f : exp(score - max_score);
+    }
+
+    // Pass 3: accumulate normalized probabilities * V (prevents V-sum overflow and
+    // preserves 0 * Inf = NaN when w / sum underflows to 0).
     float acc[16];
     #pragma unroll
     for (uint c = 0u; c < 16u; ++c) acc[c] = 0.0f;
-    float sum = 0.0f;
 
     for (uint s = 0u; s < p.s_len; ++s) {
         const float m = float(m_row[s]);
@@ -3801,19 +3952,18 @@ inline void ort_sparse_sdpa_nonfin_fixup_impl(
             partial += float(q_row[d]) * float(ks[d]);
         }
         const float score = simd_sum(partial) * p.scale + m;
-        const float w = (score == -INFINITY) ? 0.0f : exp(score - max_score);
-        sum += w;
+        const float prob = ((score == -INFINITY) ? 0.0f : exp(score - max_score)) / sum;
         for (uint c = 0u; c < 16u; ++c) {
             const uint d = lane + c * 32u;
             if (d >= p.head_dim) break;
-            acc[c] += w * float(vs[d]);
+            acc[c] += prob * float(vs[d]);
         }
     }
 
     for (uint c = 0u; c < 16u; ++c) {
         const uint d = lane + c * 32u;
         if (d >= p.head_dim) break;
-        out_row[d] = T(acc[c] / sum);
+        out_row[d] = T(acc[c]);
     }
 }
 

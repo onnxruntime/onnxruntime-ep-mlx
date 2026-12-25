@@ -214,7 +214,7 @@ struct NaxQwen4SparsePipelines {
   // GQA-8 SparsePagedAttention, fused QSA PackedSparseAttentionIndexer, and
   // zero-sync FP32 sparse SDPA non-finite sanitize/fixup helpers.
   MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_partials = nullptr;
-  MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_partials_prescale = nullptr;
+  MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_partials_fast = nullptr;
   MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_reduce = nullptr;
   MTL::ComputePipelineState* qwen4_qsa_prep_keys = nullptr;
   MTL::ComputePipelineState* qwen4_qsa_prep_queries = nullptr;
@@ -345,8 +345,8 @@ const NaxQwen4SparsePipelines& load_nax_qwen4_sparse_pipelines(mx::metal::Device
       return k;
     };
     p.qwen4_sparse_attn_gqa8_partials = req("ort_qwen4_sparse_attn_gqa8_partials");
-    p.qwen4_sparse_attn_gqa8_partials_prescale =
-        req("ort_qwen4_sparse_attn_gqa8_partials_prescale");
+    p.qwen4_sparse_attn_gqa8_partials_fast =
+        req("ort_qwen4_sparse_attn_gqa8_partials_fast");
     p.qwen4_sparse_attn_gqa8_reduce = req("ort_qwen4_sparse_attn_gqa8_reduce");
     p.qwen4_qsa_prep_keys = req("ort_qwen4_qsa_prep_keys");
     p.qwen4_qsa_prep_queries = req("ort_qwen4_qsa_prep_queries");
@@ -1729,12 +1729,11 @@ class Qwen4SparseAttnGqa8Prim : public mx::Primitive {
     p.v_head_stride4 = static_cast<uint32_t>(nv_in.strides(1) / 4);
     p.v_row_stride4 = static_cast<uint32_t>(nv_in.strides(2) / 4);
 
-    // Only prescale q by scale * log2(e) when scale is finite and moderate so
-    // q_prescaled and accumulated finite scores (score_acc) cannot overflow/underflow FP32.
-    const bool use_prescale =
-        std::isfinite(scale_) && std::fabs(scale_) >= 1e-12f && std::fabs(scale_) <= 1e12f;
-    auto* partials_pso = use_prescale
-        ? sparse_pipelines.qwen4_sparse_attn_gqa8_partials_prescale
+    // Use branchless score_acc finiteness tracking when |scale| <= 1e12 so finite
+    // FP16 Q/K scores (|score| <= 1.1e24) cannot overflow score_acc.
+    const bool fast_score = std::isfinite(scale_) && std::fabs(scale_) <= 1e12f;
+    auto* partials_pso = fast_score
+        ? sparse_pipelines.qwen4_sparse_attn_gqa8_partials_fast
         : sparse_pipelines.qwen4_sparse_attn_gqa8_partials;
 
     if (partitions == 1u) {
@@ -1792,6 +1791,14 @@ class Qwen4SparseAttnGqa8Prim : public mx::Primitive {
     encoder.set_input_array(scratch, 2, off_max);
     encoder.set_output_array(out, 3);
     encoder.set_bytes(p, 4);
+    encoder.set_input_array(q_in, 5);
+    encoder.set_input_array(kc, 6);
+    encoder.set_input_array(vc, 7);
+    encoder.set_input_array(tb, 8);
+    encoder.set_input_array(nk_in, 9);
+    encoder.set_input_array(nv_in, 10);
+    encoder.set_input_array(ids, 11);
+    encoder.set_input_array(cnt, 12);
     encoder.dispatch_threadgroups({16u, nq_, 1u}, {64u, 1u, 1u});
   }
 
@@ -3263,7 +3270,7 @@ extern "C" int onnxrt_mlx_sparse_sdpa_sanitize(
         static_cast<uint32_t>(q.size()),
         static_cast<uint32_t>(k.size()),
         static_cast<uint32_t>(mask.size()),
-        std::isfinite(scale) ? 0u : 1u,
+        (std::isfinite(scale) && std::fabs(scale) <= 1e4f) ? 0u : 1u,
     };
     const auto kv_shape = k.shape();
     auto outs = mx::array::make_arrays(

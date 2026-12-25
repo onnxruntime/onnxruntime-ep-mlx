@@ -300,7 +300,9 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         } else {
             0
         };
-        let sort_descending = n.ints.get("_ort_mlx_qsa_asc_order").copied().unwrap_or(0) == 0;
+        let sort_descending = n.ints.get("_ort_mlx_qsa_asc_order").copied().unwrap_or(0) == 0
+            || std::env::var("ORT_MLX_QWEN4_SPARSE_DIRECT").is_ok_and(|v| v == "0")
+            || std::env::var("ORT_MLX_QWEN4_SPARSE_GQA8").is_ok_and(|v| v == "0");
         ctx.mark_fast("mlx_qwen4_qsa_indexer");
         let [indices, counts, stored_keys, new_pending, fused_updates] =
             crate::ops::paged_attention::qwen4_qsa_indexer(
