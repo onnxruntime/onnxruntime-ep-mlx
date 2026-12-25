@@ -10564,4 +10564,303 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn int8_nax_fast_pv_normal_prob_opposing_values_matches_fp64() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        let h = INT8_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // Normal-range probabilities (p ~= 0.999756 and p ~= 0.999268) with opposing V = +-127.
+        // Single-plane FP16 prob rounds these by +-2^-12 in opposite directions, causing ~0.031
+        // cancellation error while bypassing any subnormal-only loss filter.
+        for (label, nq, past, is_prefill) in [
+            ("pv_normal_opposing_dec", 4, 256, false),
+            ("pv_normal_opposing_pref", 16, 2048, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1903);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            // Token 0 anchors peak at logit 0 (V=0); even tokens have logit -7*2^-15 (p ~= 0.999786,
+            // rounds UP to 1.0 in FP16), odd tokens have logit -9*2^-15 (p ~= 0.999725, rounds DOWN
+            // to 1.0 - 2^-11 in FP16). Single-plane FP16 prob errors (+2^-12 and -2^-12) reinforce
+            // across opposing V = +-127 for ~0.027 output error while bypassing subnormal filters.
+            case.query_f32.fill(0.0);
+            for qh in 0..h {
+                for r in 0..nq as usize {
+                    let base = (qh * (nq as usize) + r) * d;
+                    case.query_f32[base] = 1.0;
+                    case.query_f32[base + 1] = 1.0 / 2048.0;
+                }
+            }
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for tok in 1..past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                let base = (page * blk + off) * kv * d;
+                let odd = (tok & 1) == 1;
+                for kh in 0..kv {
+                    case.keys[base + kh * d + 1] = if odd { -9 } else { -7 };
+                    let v = if odd { -127i8 } else { 127i8 };
+                    for c in 0..d {
+                        case.values[base + kh * d + c] = v;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                let base = r * kv * d;
+                let odd = ((past as usize + r) & 1) == 1;
+                for kh in 0..kv {
+                    case.new_key[base + kh * d + 1] = if odd { -9 } else { -7 };
+                    let v = if odd { -127i8 } else { 127i8 };
+                    for c in 0..d {
+                        case.new_value[base + kh * d + c] = v;
+                    }
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect("fast nax pv normal opposing values case");
+            assert!(scattered);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(
+                after,
+                before + 1,
+                "{label}: expected NAX fast path dispatch"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            assert_matches_oracle(&actual, &expected, 5e-3, label);
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_qk_128_large_128_tiny_cancellation_matches_fp64() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        let h = INT8_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // 126 channels at 1.0 (canceling +-127 in K) plus tiny channels at 2^-14 (exact FP16,
+        // non-canceling +-3 in K). Cover both the extreme L1 regime (scale=0.125, caught by the
+        // FP32 dot-product rounding guard) and the fast-path regime (scale=0.01, kept accurate on
+        // the fast path by routing |sv| < 2^-11 into the low plane).
+        for (label, nq, past, is_prefill, scale, expect_fast_path) in [
+            ("qk_128x1_128x2m14_dec", 4, 256, false, 0.125f32, false),
+            ("qk_128x1_128x2m14_pref", 16, 2048, true, 0.125f32, false),
+            ("qk_128x1_128x2m14_fast_dec", 4, 256, false, 0.01f32, true),
+            ("qk_128x1_128x2m14_fast_pref", 16, 2048, true, 0.01f32, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1904);
+            case.scale = scale;
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            let large = 1.0f32;
+            let tiny = f32::from_bits(0x3880_0000); // 2^-14 (exact normal FP16!)
+            for qh in 0..h {
+                for r in 0..nq as usize {
+                    let base = (qh * (nq as usize) + r) * d;
+                    // 126 channels at 1.0 (+127 in 0..63 and -127 in 192..255), with tiny
+                    // channels in 64..192.
+                    for c in 0..63 {
+                        case.query_f32[base + c] = large;
+                    }
+                    for c in 64..192 {
+                        case.query_f32[base + c] = tiny;
+                    }
+                    for c in 192..255 {
+                        case.query_f32[base + c] = large;
+                    }
+                }
+            }
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for tok in 0..past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                let base = (page * blk + off) * kv * d;
+                let odd = (tok & 1) == 1;
+                for kh in 0..kv {
+                    for c in 0..63 {
+                        case.keys[base + kh * d + c] = 127;
+                    }
+                    // Put +-3 on one channel per 16-channel K-tile (8 tiles in 64..192):
+                    // each 32-channel tile sums to +-6 * 2^-14 = +-0.000366 < 0.5 ULP(8001) = 0.000488.
+                    let tiny_k = if odd { -3i8 } else { 3i8 };
+                    for tile in 0..8 {
+                        case.keys[base + kh * d + 64 + tile * 16] = tiny_k;
+                    }
+                    for c in 192..255 {
+                        case.keys[base + kh * d + c] = -127;
+                    }
+                    let v = if odd { -127i8 } else { 127i8 };
+                    for c in 0..d {
+                        case.values[base + kh * d + c] = v;
+                    }
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            if expect_fast_path {
+                assert_prescale_fast_path(
+                    &mut ctx, &arrays, case.nq, case.scale, is_prefill, label,
+                );
+            }
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect("fast nax qk 128x1+128x2^-14 case");
+            assert!(scattered);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(
+                after,
+                before + 1,
+                "{label}: expected NAX fast path dispatch"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            assert_matches_oracle(&actual, &expected, 5e-3, label);
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_qwen38_max_vscale_stays_on_fast_path() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+
+        // Real Qwen3.8 layer-63 KV scale envelope: k_scale <= 0.18061, v_scale <= 0.91289.
+        for (label, nq, past, is_prefill) in [
+            ("qwen38_max_vscale_dec", 8, 256, false),
+            ("qwen38_max_vscale_pref", 16, 2048, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1905);
+            case.scale = 0.0625;
+            for kh in 0..kv {
+                for c in 0..d {
+                    let frac = (c as f32) / ((d - 1) as f32);
+                    case.key_scales[kh * d + c] = 0.015 + frac * (0.18061 - 0.015);
+                    case.value_scales[kh * d + c] = 0.05 + frac * (0.91289 - 0.05);
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            assert_prescale_fast_path(&mut ctx, &arrays, case.nq, case.scale, is_prefill, label);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect("fast nax qwen38 max vscale case");
+            assert!(scattered);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(
+                after,
+                before + 1,
+                "{label}: expected NAX fast path dispatch"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            // Output is FP16; at magnitude ~17.4, 0.5 ULP_f16 is 0.0078125.
+            assert_matches_oracle(&actual, &expected, 8e-3, label);
+        }
+    }
 }

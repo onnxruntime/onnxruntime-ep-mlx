@@ -2662,12 +2662,16 @@ void ort_mlx_int8_dec_prescale_q_fast(
   }
 
   // Exact power-of-two 2-plane decomposition: 22 exact mantissa bits for Q * key_scales.
+  // Route small channels (|sv| < 2^-11) into the low plane without widening lo_amax
+  // (large-channel half rounding remainders are already <= 2^-11), so tiny channels are
+  // isolated from FP32 accumulation rounding against large canceling channels in prod_hi.
   half qh_vals[8];
   float rems[8];
   float lo_lmax = 0.0f;
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const half qh = half(vals[i] * inv_amax_p2);
+    const float sv = vals[i] * inv_amax_p2;
+    const half qh = (fabs(sv) >= 0.00048828125f) ? half(sv) : half(0);
     qh_vals[i] = qh;
     const float rem = fma(-float(qh), amax_p2, vals[i]);
     rems[i] = rem;
@@ -2694,8 +2698,11 @@ void ort_mlx_int8_dec_prescale_q_fast(
     q_err_l1 += fabs(lo_active ? fma(-float(ql), lo_amax_p2, rems[i]) : rems[i]);
   }
   const float q_err_sum = simd_sum(q_err_l1);
-  const float qk_err_bound = 128.0f * fabs(params.scale) * q_err_sum;
-  if (!isfinite(qk_err_bound) || (qk_err_bound * 127.0f * max(vs_hi, 1.0f) > 5e-3f)) {
+  // Include both 2-plane quantization error and worst-case FP32 dot-product rounding
+  // across the 8 K=32 NAX tiles (2^-22 * l1_score_bound).
+  const float qk_err_bound =
+      128.0f * fabs(params.scale) * q_err_sum + 2.3841858e-7f * l1_score_bound;
+  if (!isfinite(qk_err_bound) || (qk_err_bound * 128.0f * max(vs_hi, 1.0f) > 5e-3f)) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int d = int(lane) + i * 32;
@@ -2798,6 +2805,7 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
   threadgroup float sum_tg[M];
   threadgroup float lost_tg[M];
   threadgroup uchar rescale_sg[NSG];
+  threadgroup uchar prob_lo_sg[NSG];
 
   if (tid < M) {
     q_sc_hi_tg[tid] = q_row_scale_hi[kh * M + int(tid)];
@@ -2826,14 +2834,16 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
       array<int, 2>{1, D});
   auto t_scores = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(
       sp_tg.score, dextents<int, 2>(BK, M), array<int, 2>{1, BK});
-  auto t_prob = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(
+  auto t_prob_hi = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(
       sp_tg.prob, dextents<int, 2>(BK, M), array<int, 2>{1, 2 * BK});
+  auto t_prob_lo = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(
+      sp_tg.prob + BK, dextents<int, 2>(BK, M), array<int, 2>{1, 2 * BK});
   auto dummy_v = tensor<device int8_t, dextents<int, 2>, tensor_inline>(
       const_cast<device int8_t*>(values),
       dextents<int, 2>(D, BK),
       array<int, 2>{1, KV * D});
   auto out = pv.template get_destination_cooperative_tensor<
-      decltype(t_prob), decltype(dummy_v), float>();
+      decltype(t_prob_hi), decltype(dummy_v), float>();
   #pragma unroll
   for (uint i = 0; i < out.get_capacity(); ++i) out[i] = 0.0f;
 
@@ -2910,6 +2920,7 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     bool local_rescale = false;
+    bool local_prob_lo = false;
     for (int r = int(simd); r < M; r += NSG) {
       const int q_idx = r % 8;
       const int visible = (q_idx < nq) ? (past + q_idx + 1) : 0;
@@ -2923,6 +2934,8 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
         s[b] = (!row_nan && vis) ? sp_tg.score[r * BK + col] : -INFINITY;
         lmax = max(lmax, s[b]);
       }
+      // Ensure all lanes finish reading sp_tg.score for row r before overwriting sp_tg.prob.
+      simdgroup_barrier(mem_flags::mem_threadgroup);
       const float row_max = simd_max(lmax);
       float pk = peak_tg[r];
       float c = 1.0f;
@@ -2947,11 +2960,13 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
             ? fast_safe_exp2(s[b] - pk)
             : 0.0f;
         const half ph = half(p);
+        const float p_rem = p - float(ph);
+        const half pl = half(p_rem);
+        if (pl != half(0)) local_prob_lo = true;
         lsum += p;
-        if (p < 6.1035156e-5f) {
-          llost += fabs(p - float(ph));
-        }
+        llost += fabs(p_rem - float(pl));
         sp_tg.prob[r * (2 * BK) + col] = ph;
+        sp_tg.prob[r * (2 * BK) + BK + col] = pl;
       }
       const float row_sum = simd_sum(lsum);
       const float row_lost = simd_sum(llost);
@@ -2960,11 +2975,17 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
         lost_tg[r] += row_lost;
       }
     }
-    if (lane == 0) rescale_sg[simd] = local_rescale ? uchar(1) : uchar(0);
+    const uint sg_prob_lo = simd_or(local_prob_lo ? 1u : 0u);
+    if (lane == 0) {
+      rescale_sg[simd] = local_rescale ? uchar(1) : uchar(0);
+      prob_lo_sg[simd] = (sg_prob_lo != 0u) ? uchar(1) : uchar(0);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const bool any_rescale = ((rescale_sg[0] | rescale_sg[1] | rescale_sg[2] | rescale_sg[3]
         | rescale_sg[4] | rescale_sg[5] | rescale_sg[6] | rescale_sg[7]) != uchar(0));
+    const bool any_prob_lo = ((prob_lo_sg[0] | prob_lo_sg[1] | prob_lo_sg[2] | prob_lo_sg[3]
+        | prob_lo_sg[4] | prob_lo_sg[5] | prob_lo_sg[6] | prob_lo_sg[7]) != uchar(0));
     if (any_rescale) {
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
@@ -2978,7 +2999,10 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
           const_cast<device int8_t*>(values) + page_base,
           dextents<int, 2>(D, BK),
           array<int, 2>{1, KV * D});
-      pv.run(t_prob, tv, out);
+      pv.run(t_prob_hi, tv, out);
+      if (any_prob_lo) {
+        pv.run(t_prob_lo, tv, out);
+      }
     } else {
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
@@ -2995,7 +3019,8 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
               const int8_t v = tok < past
                   ? values[(size_t(row_table[tok / PAGE]) * PAGE + (tok % PAGE)) * KV * D + channel + d]
                   : new_value[size_t(tok - past) * KV * D + channel + d];
-              acc += float(sp_tg.prob[r * (2 * BK) + k]) * float(v);
+              acc += (float(sp_tg.prob[r * (2 * BK) + k])
+                  + float(sp_tg.prob[r * (2 * BK) + BK + k])) * float(v);
             }
             out[i] = acc;
           }
@@ -3105,7 +3130,7 @@ void ort_mlx_int8_dec_reduce_fast(
     const float vs_hi = simd_max(lvs);
     if (lane == 0) {
       row_nan_tg[0] = any_nan;
-      if (any_nan == 0u && (lost * inv_sum) * 127.0f * vs_hi > 4e-3f) {
+      if (any_nan == 0u && (lost * inv_sum) * 128.0f * vs_hi > 4e-3f) {
         need_exact_row[size_t(h) * size_t(nq) + size_t(row)] = uchar(1);
       }
     }
@@ -3246,12 +3271,16 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
     return;
   }
 
+  // Route small channels (|sv| < 2^-11) into the low plane without widening lo_amax
+  // (large-channel half rounding remainders are already <= 2^-11), so tiny channels are
+  // isolated from FP32 accumulation rounding against large canceling channels in prod_hi.
   half qh_vals[8];
   float rems[8];
   float lo_lmax = 0.0f;
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const half qh = half(vals[i] * inv_amax_p2);
+    const float sv = vals[i] * inv_amax_p2;
+    const half qh = (fabs(sv) >= 0.00048828125f) ? half(sv) : half(0);
     qh_vals[i] = qh;
     const float rem = fma(-float(qh), amax_p2, vals[i]);
     rems[i] = rem;
@@ -3278,8 +3307,11 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
     q_err_l1 += fabs(lo_active ? fma(-float(ql), lo_amax_p2, rems[i]) : rems[i]);
   }
   const float q_err_sum = simd_sum(q_err_l1);
-  const float qk_err_bound = 128.0f * fabs(params.scale) * q_err_sum;
-  if (!isfinite(qk_err_bound) || (qk_err_bound * 127.0f * max(vs_hi, 1.0f) > 5e-3f)) {
+  // Include both 2-plane quantization error and worst-case FP32 dot-product rounding
+  // across the 8 K=32 NAX tiles (2^-22 * l1_score_bound).
+  const float qk_err_bound =
+      128.0f * fabs(params.scale) * q_err_sum + 2.3841858e-7f * l1_score_bound;
+  if (!isfinite(qk_err_bound) || (qk_err_bound * 128.0f * max(vs_hi, 1.0f) > 5e-3f)) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int d = int(lane) + i * 32;
@@ -3361,6 +3393,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
   threadgroup float lost_tg[BQ];
   threadgroup float vs_sg[NSG];
   threadgroup uchar rescale_sg[NSG];
+  threadgroup uchar prob_lo_sg[NSG];
 
   const float vs_lane_max = simd_max(fabs(value_scales[channel + int(tid)]));
   if (lane == 0) vs_sg[simd] = vs_lane_max;
@@ -3394,14 +3427,16 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
       array<int, 2>{1, D});
   auto t_fscores = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(
       sp_tg.fscore, dextents<int, 2>(BK, BQ), array<int, 2>{1, BK});
-  auto t_prob = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(
+  auto t_prob_hi = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(
       sp_tg.prob, dextents<int, 2>(BK, BQ), array<int, 2>{1, 2 * BK});
+  auto t_prob_lo = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(
+      sp_tg.prob + BK, dextents<int, 2>(BK, BQ), array<int, 2>{1, 2 * BK});
   auto dummy_v = tensor<device int8_t, dextents<int, 2>, tensor_inline>(
       const_cast<device int8_t*>(values),
       dextents<int, 2>(D, BK),
       array<int, 2>{1, KV * D});
   auto out = pv.template get_destination_cooperative_tensor<
-      decltype(t_prob), decltype(dummy_v), float>();
+      decltype(t_prob_hi), decltype(dummy_v), float>();
   #pragma unroll
   for (uint i = 0; i < out.get_capacity(); ++i) out[i] = 0.0f;
 
@@ -3490,12 +3525,15 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
 
     const bool needs_causal = (pos + BK > past + qt_start);
     bool local_rescale = false;
+    bool local_prob_lo = false;
     if (!needs_causal) {
       for (int r = int(simd); r < BQ; r += NSG) {
         const bool row_nan = !isfinite(q_sc_hi_tg[r]) || !isfinite(q_sc_lo_tg[r]);
         const float4 sv = row_nan
             ? float4(-INFINITY)
             : reinterpret_cast<threadgroup float4*>(sp_tg.fscore + r * 128)[lane];
+        // Ensure all lanes finish reading sp_tg.fscore for row r before overwriting sp_tg.prob.
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         const float row_max = simd_max(max(max(sv.x, sv.y), max(sv.z, sv.w)));
         float pk = peak_tg[r];
         float c = 1.0f;
@@ -3512,7 +3550,10 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
         if (lane == 0) carry_tg[r] = c;
         const float4 pv4 = row_nan ? float4(0.0f) : fast_safe_exp2_4(sv - pk);
         const half4 ph4 = half4(pv4);
-        const float4 err4 = select(float4(0.0f), fabs(pv4 - float4(ph4)), pv4 < 6.1035156e-5f);
+        const float4 prem4 = pv4 - float4(ph4);
+        const half4 pl4 = half4(prem4);
+        if (any(pl4 != half4(0))) local_prob_lo = true;
+        const float4 err4 = fabs(prem4 - float4(pl4));
         const float row_sum = simd_sum((pv4.x + pv4.y) + (pv4.z + pv4.w));
         const float row_lost = simd_sum((err4.x + err4.y) + (err4.z + err4.w));
         if (lane == 0) {
@@ -3520,6 +3561,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
           lost_tg[r] += row_lost;
         }
         reinterpret_cast<threadgroup half4*>(sp_tg.prob + r * 256)[lane] = ph4;
+        reinterpret_cast<threadgroup half4*>(sp_tg.prob + r * 256 + BK)[lane] = pl4;
       }
     } else {
       constexpr int BKS = BK / 32;
@@ -3536,6 +3578,8 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
           s[b] = (!row_nan && vis) ? sp_tg.fscore[r * BK + col] : -INFINITY;
           lmax = max(lmax, s[b]);
         }
+        // Ensure all lanes finish reading sp_tg.fscore for row r before overwriting sp_tg.prob.
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         const float row_max = simd_max(lmax);
         float pk = peak_tg[r];
         float c = 1.0f;
@@ -3560,11 +3604,13 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
               ? fast_safe_exp2(s[b] - pk)
               : 0.0f;
           const half ph = half(p);
+          const float p_rem = p - float(ph);
+          const half pl = half(p_rem);
+          if (pl != half(0)) local_prob_lo = true;
           lsum += p;
-          if (p < 6.1035156e-5f) {
-            llost += fabs(p - float(ph));
-          }
+          llost += fabs(p_rem - float(pl));
           sp_tg.prob[r * (2 * BK) + col] = ph;
+          sp_tg.prob[r * (2 * BK) + BK + col] = pl;
         }
         const float row_sum = simd_sum(lsum);
         const float row_lost = simd_sum(llost);
@@ -3574,11 +3620,17 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
         }
       }
     }
-    if (lane == 0) rescale_sg[simd] = local_rescale ? uchar(1) : uchar(0);
+    const uint sg_prob_lo = simd_or(local_prob_lo ? 1u : 0u);
+    if (lane == 0) {
+      rescale_sg[simd] = local_rescale ? uchar(1) : uchar(0);
+      prob_lo_sg[simd] = (sg_prob_lo != 0u) ? uchar(1) : uchar(0);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const bool any_rescale = ((rescale_sg[0] | rescale_sg[1] | rescale_sg[2] | rescale_sg[3]
         | rescale_sg[4] | rescale_sg[5] | rescale_sg[6] | rescale_sg[7]) != uchar(0));
+    const bool any_prob_lo = ((prob_lo_sg[0] | prob_lo_sg[1] | prob_lo_sg[2] | prob_lo_sg[3]
+        | prob_lo_sg[4] | prob_lo_sg[5] | prob_lo_sg[6] | prob_lo_sg[7]) != uchar(0));
     if (any_rescale) {
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
@@ -3592,7 +3644,10 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
           const_cast<device int8_t*>(v_ptr),
           dextents<int, 2>(D, BK),
           array<int, 2>{1, KV * D});
-      pv.run(t_prob, tv, out);
+      pv.run(t_prob_hi, tv, out);
+      if (any_prob_lo) {
+        pv.run(t_prob_lo, tv, out);
+      }
     } else {
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
@@ -3609,7 +3664,8 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
               const int8_t v = tok < past
                   ? values[(size_t(row_table[tok / PAGE]) * PAGE + (tok % PAGE)) * KV * D + channel + d]
                   : new_value[size_t(tok - past) * KV * D + channel + d];
-              acc += float(sp_tg.prob[r * (2 * BK) + k]) * float(v);
+              acc += (float(sp_tg.prob[r * (2 * BK) + k])
+                  + float(sp_tg.prob[r * (2 * BK) + BK + k])) * float(v);
             }
             out[i] = acc;
           }
@@ -3623,7 +3679,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
     const int qt = qt_start + (int(tid) / G);
     const int g = int(tid) % G;
     if (qt < params.nq && sum_tg[tid] > 0.0f && isfinite(q_sc_hi_tg[tid]) && isfinite(q_sc_lo_tg[tid])) {
-      if ((lost_tg[tid] / sum_tg[tid]) * 127.0f * vs_hi > 4e-3f) {
+      if ((lost_tg[tid] / sum_tg[tid]) * 128.0f * vs_hi > 4e-3f) {
         const int h = kh * G + g;
         need_exact_row[size_t(h) * size_t(params.nq) + size_t(qt)] = uchar(1);
       }
