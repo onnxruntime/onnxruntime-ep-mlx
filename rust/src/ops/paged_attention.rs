@@ -10339,4 +10339,229 @@ mod tests {
         // Output magnitude is ~100 where 1 FP16 ULP is 0.0625.
         assert_matches_oracle(&actual, &expected, 0.07, "fast_nax_large_vs_fallback");
     }
+
+    #[test]
+    fn int8_nax_fast_qk_prescale_rounding_cancellation_matches_fp64() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        let h = INT8_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        for (label, nq, past, is_prefill, ks1) in [
+            ("qk_round_2plane_dec", 4, 256, false, 0.500125f32),
+            ("qk_round_2plane_pref", 16, 2048, true, 0.500125f32),
+            (
+                "qk_round_24bit_dec",
+                4,
+                256,
+                false,
+                0.5f32 + f32::from_bits(0x3980_0000) + f32::from_bits(0x3400_0000),
+            ),
+            (
+                "qk_round_24bit_pref",
+                16,
+                2048,
+                true,
+                0.5f32 + f32::from_bits(0x3980_0000) + f32::from_bits(0x3400_0000),
+            ),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1901);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0);
+            for kh in 0..kv {
+                case.key_scales[kh * d + 1] = ks1;
+            }
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            for qh in 0..h {
+                for r in 0..nq as usize {
+                    let base = (qh * (nq as usize) + r) * d;
+                    case.query_f32[base] = 1.0;
+                    case.query_f32[base + 1] = 1.0;
+                }
+            }
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for tok in 0..past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                let base = (page * blk + off) * kv * d;
+                let odd = (tok & 1) == 1;
+                for kh in 0..kv {
+                    if odd {
+                        case.keys[base + kh * d] = 64;
+                        case.keys[base + kh * d + 1] = -128;
+                    }
+                    let v = if odd { 127i8 } else { -127i8 };
+                    for c in 0..d {
+                        case.values[base + kh * d + c] = v;
+                    }
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect("fast nax qk prescale rounding case");
+            assert!(scattered);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(
+                after,
+                before + 1,
+                "{label}: expected NAX fast path dispatch"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            assert_matches_oracle(&actual, &expected, 1e-2, label);
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_32k_fp16_prob_underflow_matches_fp64() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        let h = INT8_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // 1 key with logit 0 (V=0) and 32,767 keys with logit -18 (V=+127, vs=1.0).
+        // Each exp(-18) ~= 1.523e-8 flushes to 0 in FP16, losing ~0.06335 in aggregate.
+        for (label, nq, past, is_prefill) in [
+            ("prob_underflow_32k_dec", 1, 32767, false),
+            ("prob_underflow_32k_pref", 16, 32768, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1902);
+            case.scale = 0.0625;
+            case.key_scales.fill(1.0);
+            for kh in 0..kv {
+                case.key_scales[kh * d] = 2.25;
+            }
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            for qh in 0..h {
+                for r in 0..nq as usize {
+                    case.query_f32[(qh * (nq as usize) + r) * d] = 1.0;
+                }
+            }
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            // Token 0 has K[0] = 0 (logit 0) and V = 0; tokens 1..past have K[0] = -128
+            // (logit -18.0) and V = +127. For prefill, new tokens also have K[0] = -128, V = +127.
+            for tok in 1..past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                let base = (page * blk + off) * kv * d;
+                for kh in 0..kv {
+                    case.keys[base + kh * d] = -128;
+                    for c in 0..d {
+                        case.values[base + kh * d + c] = 127;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                let base = r * kv * d;
+                for kh in 0..kv {
+                    case.new_key[base + kh * d] = -128;
+                    for c in 0..d {
+                        case.new_value[base + kh * d + c] = 127;
+                    }
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect("fast nax 32k prob underflow case");
+            assert!(scattered);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(
+                after,
+                before + 1,
+                "{label}: expected NAX fast path dispatch"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            // Reference for this analytic case: 1 key at logit 0 (V=0) and N_tail keys at
+            // logit -18 (V=127, vs=1.0).
+            for r in 0..nq as usize {
+                let n_tail = (past as f64) + (r as f64); // tokens 1..(past+r)
+                let tail_w = n_tail * (-18.0f64).exp();
+                let expected_val = (127.0f64 * tail_w / (1.0f64 + tail_w)) as f32;
+                for qh in 0..h {
+                    let base = (qh * (nq as usize) + r) * d;
+                    for c in 0..d {
+                        let got = actual[base + c];
+                        assert!(
+                            (got - expected_val).abs() < 2e-3,
+                            "{label}: head {qh} row {r} dim {c} got {got} expected {expected_val}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

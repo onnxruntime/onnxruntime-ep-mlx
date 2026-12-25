@@ -2551,10 +2551,12 @@ void ort_mlx_int8_dec_prescale_q_fast(
     const device half* query [[buffer(0)]],
     const device float* key_scales [[buffer(1)]],
     const device float* value_scales [[buffer(2)]],
-    device half* query_scaled [[buffer(3)]],
-    device float* q_row_scale [[buffer(4)]],
-    device uchar* need_exact_row [[buffer(5)]],
-    constant Int8DecodeNaxFastParams& params [[buffer(6)]],
+    device half* query_scaled_hi [[buffer(3)]],
+    device half* query_scaled_lo [[buffer(4)]],
+    device float* q_row_scale_hi [[buffer(5)]],
+    device float* q_row_scale_lo [[buffer(6)]],
+    device uchar* need_exact_row [[buffer(7)]],
+    constant Int8DecodeNaxFastParams& params [[buffer(8)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -2563,14 +2565,20 @@ void ort_mlx_int8_dec_prescale_q_fast(
   const int q_idx = int(simd);
   const int r = g * 8 + q_idx;
   const int row_all = kh * 48 + r;
-  device half* out = query_scaled + size_t(row_all) * D;
+  device half* out_hi = query_scaled_hi + size_t(row_all) * D;
+  device half* out_lo = query_scaled_lo + size_t(row_all) * D;
 
   if (q_idx >= params.nq) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      out[int(lane) + i * 32] = half(0);
+      const int d = int(lane) + i * 32;
+      out_hi[d] = half(0);
+      out_lo[d] = half(0);
     }
-    if (lane == 0) q_row_scale[row_all] = 0.0f;
+    if (lane == 0) {
+      q_row_scale_hi[row_all] = 0.0f;
+      q_row_scale_lo[row_all] = 0.0f;
+    }
     return;
   }
 
@@ -2620,61 +2628,123 @@ void ort_mlx_int8_dec_prescale_q_fast(
   const float vs_hi = simd_max(max_vs);
   const uint any_bad = simd_or(bad);
   const float l1_score_bound = 128.0f * fabs(params.scale) * l1_sum;
-  const float row_scale = amax * params.scale_log2e;
-  const bool need_exact = (any_bad != 0u)
+
+  const uint amax_exp = (amax > 0.0f) ? ((as_type<uint>(amax) >> 23) & 0xFFu) : 0u;
+  const bool exp_ok = (amax == 0.0f) || (amax_exp >= 2u && amax_exp <= 253u);
+  const float amax_p2 = (amax > 0.0f && exp_ok) ? as_type<float>(amax_exp << 23) : 0.0f;
+  const float inv_amax_p2 = (amax > 0.0f && exp_ok) ? as_type<float>((254u - amax_exp) << 23) : 0.0f;
+  const float row_scale_hi = amax_p2 * params.scale_log2e;
+
+  bool need_exact = (any_bad != 0u)
       || !isfinite(params.scale) || df_is_subnormal_bits(params.scale)
       || !(params.scale > 0.0f)
-      || !isfinite(amax)
+      || !isfinite(amax) || !exp_ok
       || !isfinite(l1_score_bound) || (l1_score_bound > 2048.0f)
       || (vs_hi > 1.0f)
       || (ks_hi > 0.0f && ks_lo < FLT_MAX && ks_hi > ks_lo * 1024.0f)
-      || (amax > 0.0f && (!isfinite(row_scale) || df_is_subnormal_bits(row_scale)
-          || fabs(row_scale) < 1e-24f || fabs(row_scale) > 1e20f));
+      || (amax > 0.0f && (!isfinite(row_scale_hi) || df_is_subnormal_bits(row_scale_hi)
+          || fabs(row_scale_hi) < 1e-24f || fabs(row_scale_hi) > 1e20f));
 
   if (need_exact || amax == 0.0f) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      out[int(lane) + i * 32] = half(0);
+      const int d = int(lane) + i * 32;
+      out_hi[d] = half(0);
+      out_lo[d] = half(0);
     }
     if (lane == 0) {
-      q_row_scale[row_all] = 0.0f;
+      q_row_scale_hi[row_all] = 0.0f;
+      q_row_scale_lo[row_all] = 0.0f;
       need_exact_row[size_t(h) * size_t(params.nq) + size_t(q_idx)] =
           need_exact ? uchar(1) : uchar(0);
     }
     return;
   }
 
-  const float inv_amax = 1.0f / amax;
+  // Exact power-of-two 2-plane decomposition: 22 exact mantissa bits for Q * key_scales.
+  half qh_vals[8];
+  float rems[8];
+  float lo_lmax = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const half qh = half(vals[i] * inv_amax_p2);
+    qh_vals[i] = qh;
+    const float rem = fma(-float(qh), amax_p2, vals[i]);
+    rems[i] = rem;
+    lo_lmax = max(lo_lmax, fabs(rem));
+  }
+  const float lo_amax = simd_max(lo_lmax);
+  const uint lo_exp = (lo_amax > 0.0f) ? ((as_type<uint>(lo_amax) >> 23) & 0xFFu) : 0u;
+  const bool use_lo = (lo_amax > 0.0f) && (lo_exp >= 2u && lo_exp <= 253u);
+  const float lo_p2_cand = use_lo ? as_type<float>(lo_exp << 23) : 0.0f;
+  const float lo_scale_cand = lo_p2_cand * params.scale_log2e;
+  const bool lo_active = use_lo && isfinite(lo_scale_cand)
+      && !df_is_subnormal_bits(lo_scale_cand)
+      && fabs(lo_scale_cand) >= 1e-24f && fabs(lo_scale_cand) <= 1e20f;
+  const float lo_amax_p2 = lo_active ? lo_p2_cand : 0.0f;
+  const float inv_lo_amax_p2 = lo_active ? as_type<float>((254u - lo_exp) << 23) : 0.0f;
+  const float row_scale_lo = lo_active ? lo_scale_cand : 0.0f;
+
+  half ql_vals[8];
+  float q_err_l1 = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const half ql = lo_active ? half(rems[i] * inv_lo_amax_p2) : half(0);
+    ql_vals[i] = ql;
+    q_err_l1 += fabs(lo_active ? fma(-float(ql), lo_amax_p2, rems[i]) : rems[i]);
+  }
+  const float q_err_sum = simd_sum(q_err_l1);
+  const float qk_err_bound = 128.0f * fabs(params.scale) * q_err_sum;
+  if (!isfinite(qk_err_bound) || (qk_err_bound * 127.0f * max(vs_hi, 1.0f) > 5e-3f)) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int d = int(lane) + i * 32;
+      out_hi[d] = half(0);
+      out_lo[d] = half(0);
+    }
+    if (lane == 0) {
+      q_row_scale_hi[row_all] = 0.0f;
+      q_row_scale_lo[row_all] = 0.0f;
+      need_exact_row[size_t(h) * size_t(params.nq) + size_t(q_idx)] = uchar(1);
+    }
+    return;
+  }
+
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int d = int(lane) + i * 32;
-    out[d] = half(vals[i] * inv_amax);
+    out_hi[d] = qh_vals[i];
+    out_lo[d] = ql_vals[i];
   }
   if (lane == 0) {
-    q_row_scale[row_all] = row_scale;
+    q_row_scale_hi[row_all] = row_scale_hi;
+    q_row_scale_lo[row_all] = row_scale_lo;
     need_exact_row[size_t(h) * size_t(params.nq) + size_t(q_idx)] = uchar(0);
   }
 }
 
 // =========================================================================
 // DECODE (NQ in [1..8]): Metal 4.0 MPP NAX dec_8sg_128
-// 8 simdgroups, BK=128, 24 KiB union score/prob, 1-pass QK + 1-pass PV.
+// 8 simdgroups, BK=128, 24 KiB union score/prob, 2-plane QK (hi+lo) + 1-pass PV.
 // Reads live past = position[0] and batch_row = position[1] directly on GPU.
 // =========================================================================
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void ort_mlx_int8_dec_nax_fast_8sg_128(
-    const device half* query_scaled [[buffer(0)]],
-    const device float* q_row_scale [[buffer(1)]],
-    const device int8_t* keys [[buffer(2)]],
-    const device int8_t* values [[buffer(3)]],
-    const device int* table [[buffer(4)]],
-    const device int8_t* new_key [[buffer(5)]],
-    const device int8_t* new_value [[buffer(6)]],
-    const constant int* position [[buffer(7)]],
-    device float* output [[buffer(8)]],
-    device float* partial_sums [[buffer(9)]],
-    device float* partial_maxima [[buffer(10)]],
-    constant Int8DecodeNaxFastParams& params [[buffer(11)]],
+    const device half* query_scaled_hi [[buffer(0)]],
+    const device half* query_scaled_lo [[buffer(1)]],
+    const device float* q_row_scale_hi [[buffer(2)]],
+    const device float* q_row_scale_lo [[buffer(3)]],
+    const device int8_t* keys [[buffer(4)]],
+    const device int8_t* values [[buffer(5)]],
+    const device int* table [[buffer(6)]],
+    const device int8_t* new_key [[buffer(7)]],
+    const device int8_t* new_value [[buffer(8)]],
+    const constant int* position [[buffer(9)]],
+    device float* output [[buffer(10)]],
+    device float* partial_sums [[buffer(11)]],
+    device float* partial_maxima [[buffer(12)]],
+    device float* partial_lost [[buffer(13)]],
+    constant Int8DecodeNaxFastParams& params [[buffer(14)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]],
@@ -2710,30 +2780,48 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
         const size_t idx = size_t(h * nq + q_idx) * params.partitions + partition;
         partial_sums[idx] = 0.0f;
         partial_maxima[idx] = -INFINITY;
+        partial_lost[idx] = 0.0f;
       }
     }
     return;
   }
 
   threadgroup union {
+    float4 align_vec[1];
     float score[M * BK];
     half prob[M * BK * 2];
   } sp_tg;
-  threadgroup float q_sc_tg[M];
+  threadgroup float q_sc_hi_tg[M];
+  threadgroup float q_sc_lo_tg[M];
   threadgroup float carry_tg[M];
   threadgroup float peak_tg[M];
   threadgroup float sum_tg[M];
-  threadgroup int any_rescale_tg;
+  threadgroup float lost_tg[M];
+  threadgroup uchar rescale_sg[NSG];
 
   if (tid < M) {
-    q_sc_tg[tid] = q_row_scale[kh * M + int(tid)];
+    q_sc_hi_tg[tid] = q_row_scale_hi[kh * M + int(tid)];
+    q_sc_lo_tg[tid] = q_row_scale_lo[kh * M + int(tid)];
     peak_tg[tid] = -INFINITY;
     sum_tg[tid] = 0.0f;
+    lost_tg[tid] = 0.0f;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  auto ta = tensor<device half, dextents<int, 2>, tensor_inline>(
-      const_cast<device half*>(query_scaled) + kh * M * D,
+  bool has_q_lo = false;
+  for (int r = 0; r < M; ++r) {
+    if (q_sc_lo_tg[r] != 0.0f) {
+      has_q_lo = true;
+      break;
+    }
+  }
+
+  auto ta_hi = tensor<device half, dextents<int, 2>, tensor_inline>(
+      const_cast<device half*>(query_scaled_hi) + kh * M * D,
+      dextents<int, 2>(D, M),
+      array<int, 2>{1, D});
+  auto ta_lo = tensor<device half, dextents<int, 2>, tensor_inline>(
+      const_cast<device half*>(query_scaled_lo) + kh * M * D,
       dextents<int, 2>(D, M),
       array<int, 2>{1, D});
   auto t_scores = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(
@@ -2761,48 +2849,78 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
           const_cast<device int8_t*>(keys) + page_base,
           dextents<int, 2>(D, BK),
           array<int, 2>{1, KV * D});
-      auto prod = qk.template get_destination_cooperative_tensor<
-          decltype(ta), decltype(tk), float>();
-      qk.run(ta, tk, prod);
-      prod.store(t_scores);
+      {
+        auto prod_hi = qk.template get_destination_cooperative_tensor<
+            decltype(ta_hi), decltype(tk), float>();
+        qk.run(ta_hi, tk, prod_hi);
+        #pragma unroll
+        for (uint i = 0; i < prod_hi.get_capacity(); ++i) {
+          if (prod_hi.is_valid_element(i)) {
+            prod_hi[i] *= q_sc_hi_tg[prod_hi.get_multidimensional_index(i)[1]];
+          }
+        }
+        prod_hi.store(t_scores);
+      }
+      if (has_q_lo) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto prod_lo = qk.template get_destination_cooperative_tensor<
+            decltype(ta_lo), decltype(tk), float>();
+        qk.run(ta_lo, tk, prod_lo);
+        #pragma unroll
+        for (uint i = 0; i < prod_lo.get_capacity(); ++i) {
+          if (prod_lo.is_valid_element(i)) {
+            auto coord = prod_lo.get_multidimensional_index(i);
+            const int col = coord[0];
+            const int r = coord[1];
+            sp_tg.score[r * BK + col] =
+                fma(prod_lo[i], q_sc_lo_tg[r], sp_tg.score[r * BK + col]);
+          }
+        }
+      }
     } else {
       for (int r = int(simd); r < M; r += NSG) {
         const int q_idx = r % 8;
-        const device half* qrow = query_scaled + (kh * M + r) * D;
+        const device half* qrow_hi = query_scaled_hi + (kh * M + r) * D;
+        const device half* qrow_lo = query_scaled_lo + (kh * M + r) * D;
+        const float qs_hi = q_sc_hi_tg[r];
+        const float qs_lo = q_sc_lo_tg[r];
         for (int b = 0; b < BKS; ++b) {
           const int col = b * 32 + int(lane);
           const int tok = pos + col;
-          float acc = 0.0f;
+          float acc_hi = 0.0f;
+          float acc_lo = 0.0f;
           if (q_idx < nq && tok < end) {
             const device int8_t* krow = tok < past
                 ? keys + (size_t(row_table[tok / PAGE]) * PAGE + (tok % PAGE)) * KV * D + channel
                 : new_key + size_t(tok - past) * KV * D + channel;
             for (int d = 0; d < D; d += 4) {
-              acc += dot(
-                  float4(*reinterpret_cast<const device half4*>(qrow + d)),
-                  float4(*reinterpret_cast<const device char4*>(krow + d)));
+              const float4 kv = float4(*reinterpret_cast<const device char4*>(krow + d));
+              acc_hi += dot(
+                  float4(*reinterpret_cast<const device half4*>(qrow_hi + d)), kv);
+              if (qs_lo != 0.0f) {
+                acc_lo += dot(
+                    float4(*reinterpret_cast<const device half4*>(qrow_lo + d)), kv);
+              }
             }
           }
-          sp_tg.score[r * BK + col] = acc;
+          sp_tg.score[r * BK + col] = fma(acc_lo, qs_lo, acc_hi * qs_hi);
         }
       }
     }
-    if (tid == 0) any_rescale_tg = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     bool local_rescale = false;
     for (int r = int(simd); r < M; r += NSG) {
       const int q_idx = r % 8;
       const int visible = (q_idx < nq) ? (past + q_idx + 1) : 0;
-      const float qs = q_sc_tg[r];
-      const bool row_nan = !isfinite(qs);
+      const bool row_nan = !isfinite(q_sc_hi_tg[r]) || !isfinite(q_sc_lo_tg[r]);
       float s[BKS];
       float lmax = -INFINITY;
       #pragma unroll
       for (int b = 0; b < BKS; ++b) {
         const int col = b * 32 + int(lane);
         const bool vis = (pos + col) < visible;
-        s[b] = (!row_nan && vis) ? (sp_tg.score[r * BK + col] * qs) : -INFINITY;
+        s[b] = (!row_nan && vis) ? sp_tg.score[r * BK + col] : -INFINITY;
         lmax = max(lmax, s[b]);
       }
       const float row_max = simd_max(lmax);
@@ -2814,11 +2932,13 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
         if (lane == 0) {
           peak_tg[r] = pk;
           sum_tg[r] *= c;
+          lost_tg[r] *= c;
         }
         local_rescale = true;
       }
       if (lane == 0) carry_tg[r] = c;
       float lsum = 0.0f;
+      float llost = 0.0f;
       #pragma unroll
       for (int b = 0; b < BKS; ++b) {
         const int col = b * 32 + int(lane);
@@ -2826,16 +2946,26 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
         const float p = (!row_nan && vis && pk > -INFINITY)
             ? fast_safe_exp2(s[b] - pk)
             : 0.0f;
+        const half ph = half(p);
         lsum += p;
-        sp_tg.prob[r * (2 * BK) + col] = half(p);
+        if (p < 6.1035156e-5f) {
+          llost += fabs(p - float(ph));
+        }
+        sp_tg.prob[r * (2 * BK) + col] = ph;
       }
       const float row_sum = simd_sum(lsum);
-      if (lane == 0) sum_tg[r] += row_sum;
+      const float row_lost = simd_sum(llost);
+      if (lane == 0) {
+        sum_tg[r] += row_sum;
+        lost_tg[r] += row_lost;
+      }
     }
-    if (local_rescale && lane == 0) any_rescale_tg = 1;
+    if (lane == 0) rescale_sg[simd] = local_rescale ? uchar(1) : uchar(0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (any_rescale_tg != 0) {
+    const bool any_rescale = ((rescale_sg[0] | rescale_sg[1] | rescale_sg[2] | rescale_sg[3]
+        | rescale_sg[4] | rescale_sg[5] | rescale_sg[6] | rescale_sg[7]) != uchar(0));
+    if (any_rescale) {
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
         if (out.is_valid_element(i)) {
@@ -2881,12 +3011,14 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
     if (q_idx < nq) {
       const int h = kh * G + g;
       const size_t idx = size_t(h * nq + q_idx) * params.partitions + partition;
-      if (!isfinite(q_sc_tg[tid])) {
+      if (!isfinite(q_sc_hi_tg[tid]) || !isfinite(q_sc_lo_tg[tid])) {
         partial_sums[idx] = NAN;
         partial_maxima[idx] = NAN;
+        partial_lost[idx] = 0.0f;
       } else {
         partial_sums[idx] = sum_tg[tid];
         partial_maxima[idx] = peak_tg[tid];
+        partial_lost[idx] = lost_tg[tid];
       }
     }
   }
@@ -2917,9 +3049,11 @@ void ort_mlx_int8_dec_reduce_fast(
     const device float* partials [[buffer(0)]],
     const device float* sums [[buffer(1)]],
     const device float* maxima [[buffer(2)]],
-    const device float* value_scales [[buffer(3)]],
-    device half* output [[buffer(4)]],
-    constant Int8DecodeNaxFastParams& params [[buffer(5)]],
+    const device float* partial_lost [[buffer(3)]],
+    const device float* value_scales [[buffer(4)]],
+    device half* output [[buffer(5)]],
+    device uchar* need_exact_row [[buffer(6)]],
+    constant Int8DecodeNaxFastParams& params [[buffer(7)]],
     uint2 gid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -2928,6 +3062,7 @@ void ort_mlx_int8_dec_reduce_fast(
   const uint row = gid.y;
   const int nq = params.nq;
   const int parts = params.partitions;
+  const int kh = int(h) / G;
   const size_t base = (size_t(h) * nq + row) * parts;
   threadgroup float weights_tg[64];
   threadgroup uint row_nan_tg[1];
@@ -2947,6 +3082,7 @@ void ort_mlx_int8_dec_reduce_fast(
     const uint any_nan = simd_or(local_nan);
     maximum = simd_max(maximum);
     float sum = 0.0f;
+    float lost = 0.0f;
     for (int p = int(lane); p < parts; p += 32) {
       const float mx = maxima[base + p];
       const float f = (any_nan == 0u && mx > -INFINITY)
@@ -2954,20 +3090,29 @@ void ort_mlx_int8_dec_reduce_fast(
           : 0.0f;
       weights_tg[p] = f;
       sum += f * sums[base + p];
+      lost += f * partial_lost[base + p];
     }
     sum = simd_sum(sum);
+    lost = simd_sum(lost);
     const float inv_sum = (sum == 0.0f) ? 0.0f : (1.0f / sum);
     for (int p = int(lane); p < parts; p += 32) {
       weights_tg[p] *= inv_sum;
     }
+    float lvs = 0.0f;
+    for (int d = int(lane); d < D; d += 32) {
+      lvs = max(lvs, fabs(value_scales[kh * D + d]));
+    }
+    const float vs_hi = simd_max(lvs);
     if (lane == 0) {
       row_nan_tg[0] = any_nan;
+      if (any_nan == 0u && (lost * inv_sum) * 127.0f * vs_hi > 4e-3f) {
+        need_exact_row[size_t(h) * size_t(nq) + size_t(row)] = uchar(1);
+      }
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   const int d = int(tid);
-  const int kh = int(h) / G;
   if (row_nan_tg[0] != 0u) {
     output[(size_t(row) * H + h) * D + d] = half(NAN);
     return;
@@ -2984,17 +3129,19 @@ void ort_mlx_int8_dec_reduce_fast(
 
 // =========================================================================
 // PREFILL (NQ > 8): Direct-Paged-INT8 NAX (prescale_q_gqa6 + thalf_48x128_8sg)
-// 1-pass QK + 1-pass PV, BK=128, per-row FP32 query normalization.
+// 2-plane QK (hi+lo) + 1-pass PV, BK=128, exact power-of-two query normalization.
 // =========================================================================
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void ort_mlx_int8_pref_prescale_q_fast_gqa6(
     const device half* query [[buffer(0)]],
     const device float* key_scales [[buffer(1)]],
     const device float* value_scales [[buffer(2)]],
-    device half* query_scaled [[buffer(3)]],
-    device float* q_row_scale [[buffer(4)]],
-    device uchar* need_exact_row [[buffer(5)]],
-    constant Int8PrefillNaxFastParams& params [[buffer(6)]],
+    device half* query_scaled_hi [[buffer(3)]],
+    device half* query_scaled_lo [[buffer(4)]],
+    device float* q_row_scale_hi [[buffer(5)]],
+    device float* q_row_scale_lo [[buffer(6)]],
+    device uchar* need_exact_row [[buffer(7)]],
+    constant Int8PrefillNaxFastParams& params [[buffer(8)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -3006,14 +3153,20 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
 
   const int channel = kh * D;
   const size_t row_all = size_t(kh) * params.nq_pad * G + size_t(r) * G + g;
-  device half* out = query_scaled + row_all * D;
+  device half* out_hi = query_scaled_hi + row_all * D;
+  device half* out_lo = query_scaled_lo + row_all * D;
 
   if (r >= params.nq) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      out[int(lane) + i * 32] = half(0);
+      const int d = int(lane) + i * 32;
+      out_hi[d] = half(0);
+      out_lo[d] = half(0);
     }
-    if (lane == 0) q_row_scale[row_all] = 0.0f;
+    if (lane == 0) {
+      q_row_scale_hi[row_all] = 0.0f;
+      q_row_scale_lo[row_all] = 0.0f;
+    }
     return;
   }
 
@@ -3060,55 +3213,116 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
   const float vs_hi = simd_max(max_vs);
   const uint any_bad = simd_or(bad);
   const float l1_score_bound = 128.0f * fabs(params.scale) * l1_sum;
-  const float row_scale = amax * params.scale_log2e;
+
+  const uint amax_exp = (amax > 0.0f) ? ((as_type<uint>(amax) >> 23) & 0xFFu) : 0u;
+  const bool exp_ok = (amax == 0.0f) || (amax_exp >= 2u && amax_exp <= 253u);
+  const float amax_p2 = (amax > 0.0f && exp_ok) ? as_type<float>(amax_exp << 23) : 0.0f;
+  const float inv_amax_p2 = (amax > 0.0f && exp_ok) ? as_type<float>((254u - amax_exp) << 23) : 0.0f;
+  const float row_scale_hi = amax_p2 * params.scale_log2e;
+
   const bool need_exact = (any_bad != 0u)
       || !isfinite(params.scale) || df_is_subnormal_bits(params.scale)
       || !(params.scale > 0.0f)
-      || !isfinite(amax)
+      || !isfinite(amax) || !exp_ok
       || !isfinite(l1_score_bound) || (l1_score_bound > 2048.0f)
       || (vs_hi > 1.0f)
       || (ks_hi > 0.0f && ks_lo < FLT_MAX && ks_hi > ks_lo * 1024.0f)
-      || (amax > 0.0f && (!isfinite(row_scale) || df_is_subnormal_bits(row_scale)
-          || fabs(row_scale) < 1e-24f || fabs(row_scale) > 1e20f));
+      || (amax > 0.0f && (!isfinite(row_scale_hi) || df_is_subnormal_bits(row_scale_hi)
+          || fabs(row_scale_hi) < 1e-24f || fabs(row_scale_hi) > 1e20f));
 
   if (need_exact || amax == 0.0f) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      out[int(lane) + i * 32] = half(0);
+      const int d = int(lane) + i * 32;
+      out_hi[d] = half(0);
+      out_lo[d] = half(0);
     }
     if (lane == 0) {
-      q_row_scale[row_all] = 0.0f;
+      q_row_scale_hi[row_all] = 0.0f;
+      q_row_scale_lo[row_all] = 0.0f;
       need_exact_row[size_t(h) * size_t(params.nq) + size_t(r)] =
           need_exact ? uchar(1) : uchar(0);
     }
     return;
   }
 
-  const float inv_amax = 1.0f / amax;
+  half qh_vals[8];
+  float rems[8];
+  float lo_lmax = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const half qh = half(vals[i] * inv_amax_p2);
+    qh_vals[i] = qh;
+    const float rem = fma(-float(qh), amax_p2, vals[i]);
+    rems[i] = rem;
+    lo_lmax = max(lo_lmax, fabs(rem));
+  }
+  const float lo_amax = simd_max(lo_lmax);
+  const uint lo_exp = (lo_amax > 0.0f) ? ((as_type<uint>(lo_amax) >> 23) & 0xFFu) : 0u;
+  const bool use_lo = (lo_amax > 0.0f) && (lo_exp >= 2u && lo_exp <= 253u);
+  const float lo_p2_cand = use_lo ? as_type<float>(lo_exp << 23) : 0.0f;
+  const float lo_scale_cand = lo_p2_cand * params.scale_log2e;
+  const bool lo_active = use_lo && isfinite(lo_scale_cand)
+      && !df_is_subnormal_bits(lo_scale_cand)
+      && fabs(lo_scale_cand) >= 1e-24f && fabs(lo_scale_cand) <= 1e20f;
+  const float lo_amax_p2 = lo_active ? lo_p2_cand : 0.0f;
+  const float inv_lo_amax_p2 = lo_active ? as_type<float>((254u - lo_exp) << 23) : 0.0f;
+  const float row_scale_lo = lo_active ? lo_scale_cand : 0.0f;
+
+  half ql_vals[8];
+  float q_err_l1 = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const half ql = lo_active ? half(rems[i] * inv_lo_amax_p2) : half(0);
+    ql_vals[i] = ql;
+    q_err_l1 += fabs(lo_active ? fma(-float(ql), lo_amax_p2, rems[i]) : rems[i]);
+  }
+  const float q_err_sum = simd_sum(q_err_l1);
+  const float qk_err_bound = 128.0f * fabs(params.scale) * q_err_sum;
+  if (!isfinite(qk_err_bound) || (qk_err_bound * 127.0f * max(vs_hi, 1.0f) > 5e-3f)) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int d = int(lane) + i * 32;
+      out_hi[d] = half(0);
+      out_lo[d] = half(0);
+    }
+    if (lane == 0) {
+      q_row_scale_hi[row_all] = 0.0f;
+      q_row_scale_lo[row_all] = 0.0f;
+      need_exact_row[size_t(h) * size_t(params.nq) + size_t(r)] = uchar(1);
+    }
+    return;
+  }
+
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int d = int(lane) + i * 32;
-    out[d] = half(vals[i] * inv_amax);
+    out_hi[d] = qh_vals[i];
+    out_lo[d] = ql_vals[i];
   }
   if (lane == 0) {
-    q_row_scale[row_all] = row_scale;
+    q_row_scale_hi[row_all] = row_scale_hi;
+    q_row_scale_lo[row_all] = row_scale_lo;
     need_exact_row[size_t(h) * size_t(params.nq) + size_t(r)] = uchar(0);
   }
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void ort_mlx_int8_pref_fast_48x128_8sg(
-    const device half* query_scaled [[buffer(0)]],
-    const device float* q_row_scale [[buffer(1)]],
-    const device int8_t* keys [[buffer(2)]],
-    const device int8_t* values [[buffer(3)]],
-    const device int* table [[buffer(4)]],
-    const device int8_t* new_key [[buffer(5)]],
-    const device int8_t* new_value [[buffer(6)]],
-    const constant int* position [[buffer(7)]],
-    const device float* value_scales [[buffer(8)]],
-    device half* output [[buffer(9)]],
-    constant Int8PrefillNaxFastParams& params [[buffer(10)]],
+    const device half* query_scaled_hi [[buffer(0)]],
+    const device half* query_scaled_lo [[buffer(1)]],
+    const device float* q_row_scale_hi [[buffer(2)]],
+    const device float* q_row_scale_lo [[buffer(3)]],
+    const device int8_t* keys [[buffer(4)]],
+    const device int8_t* values [[buffer(5)]],
+    const device int* table [[buffer(6)]],
+    const device int8_t* new_key [[buffer(7)]],
+    const device int8_t* new_value [[buffer(8)]],
+    const constant int* position [[buffer(9)]],
+    const device float* value_scales [[buffer(10)]],
+    device half* output [[buffer(11)]],
+    device uchar* need_exact_row [[buffer(12)]],
+    constant Int8PrefillNaxFastParams& params [[buffer(13)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]],
@@ -3135,24 +3349,47 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
   const size_t q_row_base = size_t(kh) * params.nq_pad * G + size_t(qt_start) * G;
 
   threadgroup union {
+    float4 align_vec[1];
     float fscore[BQ * BK];
     half prob[BQ * BK * 2];
   } sp_tg;
-  threadgroup float q_sc_tg[BQ];
+  threadgroup float q_sc_hi_tg[BQ];
+  threadgroup float q_sc_lo_tg[BQ];
   threadgroup float carry_tg[BQ];
   threadgroup float peak_tg[BQ];
   threadgroup float sum_tg[BQ];
-  threadgroup int any_rescale_tg;
+  threadgroup float lost_tg[BQ];
+  threadgroup float vs_sg[NSG];
+  threadgroup uchar rescale_sg[NSG];
 
+  const float vs_lane_max = simd_max(fabs(value_scales[channel + int(tid)]));
+  if (lane == 0) vs_sg[simd] = vs_lane_max;
   for (int r = int(tid); r < BQ; r += NSG * 32) {
-    q_sc_tg[r] = q_row_scale[q_row_base + r];
+    q_sc_hi_tg[r] = q_row_scale_hi[q_row_base + r];
+    q_sc_lo_tg[r] = q_row_scale_lo[q_row_base + r];
     peak_tg[r] = -INFINITY;
     sum_tg[r] = 0.0f;
+    lost_tg[r] = 0.0f;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  auto ta = tensor<device half, dextents<int, 2>, tensor_inline>(
-      const_cast<device half*>(query_scaled) + q_row_base * D,
+  const float vs_hi = max(
+      max(max(vs_sg[0], vs_sg[1]), max(vs_sg[2], vs_sg[3])),
+      max(max(vs_sg[4], vs_sg[5]), max(vs_sg[6], vs_sg[7])));
+  bool has_q_lo = false;
+  for (int r = 0; r < BQ; ++r) {
+    if (q_sc_lo_tg[r] != 0.0f) {
+      has_q_lo = true;
+      break;
+    }
+  }
+
+  auto ta_hi = tensor<device half, dextents<int, 2>, tensor_inline>(
+      const_cast<device half*>(query_scaled_hi) + q_row_base * D,
+      dextents<int, 2>(D, BQ),
+      array<int, 2>{1, D});
+  auto ta_lo = tensor<device half, dextents<int, 2>, tensor_inline>(
+      const_cast<device half*>(query_scaled_lo) + q_row_base * D,
       dextents<int, 2>(D, BQ),
       array<int, 2>{1, D});
   auto t_fscores = tensor<threadgroup float, dextents<int, 2>, tensor_inline>(
@@ -3192,43 +3429,73 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
           const_cast<device int8_t*>(k_ptr),
           dextents<int, 2>(D, BK),
           array<int, 2>{1, KV * D});
-      auto prod = qk.template get_destination_cooperative_tensor<
-          decltype(ta), decltype(tk), float>();
-      qk.run(ta, tk, prod);
-      prod.store(t_fscores);
+      {
+        auto prod_hi = qk.template get_destination_cooperative_tensor<
+            decltype(ta_hi), decltype(tk), float>();
+        qk.run(ta_hi, tk, prod_hi);
+        #pragma unroll
+        for (uint i = 0; i < prod_hi.get_capacity(); ++i) {
+          if (prod_hi.is_valid_element(i)) {
+            prod_hi[i] *= q_sc_hi_tg[prod_hi.get_multidimensional_index(i)[1]];
+          }
+        }
+        prod_hi.store(t_fscores);
+      }
+      if (has_q_lo) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto prod_lo = qk.template get_destination_cooperative_tensor<
+            decltype(ta_lo), decltype(tk), float>();
+        qk.run(ta_lo, tk, prod_lo);
+        #pragma unroll
+        for (uint i = 0; i < prod_lo.get_capacity(); ++i) {
+          if (prod_lo.is_valid_element(i)) {
+            auto coord = prod_lo.get_multidimensional_index(i);
+            const int col = coord[0];
+            const int r = coord[1];
+            sp_tg.fscore[r * BK + col] =
+                fma(prod_lo[i], q_sc_lo_tg[r], sp_tg.fscore[r * BK + col]);
+          }
+        }
+      }
     } else {
       for (int r = int(simd); r < BQ; r += NSG) {
         const int qt = qt_start + (r / G);
-        const device half* qrow = query_scaled + (q_row_base + r) * D;
+        const device half* qrow_hi = query_scaled_hi + (q_row_base + r) * D;
+        const device half* qrow_lo = query_scaled_lo + (q_row_base + r) * D;
+        const float qs_hi = q_sc_hi_tg[r];
+        const float qs_lo = q_sc_lo_tg[r];
         for (int col = int(lane); col < BK; col += 32) {
           const int tok = pos + col;
-          float acc = 0.0f;
+          float acc_hi = 0.0f;
+          float acc_lo = 0.0f;
           if (qt < params.nq && tok < total_end) {
             const device int8_t* krow = tok < past
                 ? keys + (size_t(row_table[tok / PAGE]) * PAGE + (tok % PAGE)) * KV * D + channel
                 : new_key + size_t(tok - past) * KV * D + channel;
             for (int d = 0; d < D; d += 4) {
-              const float4 qv = float4(*reinterpret_cast<const device half4*>(qrow + d));
               const float4 kv = float4(*reinterpret_cast<const device char4*>(krow + d));
-              acc += dot(qv, kv);
+              acc_hi += dot(
+                  float4(*reinterpret_cast<const device half4*>(qrow_hi + d)), kv);
+              if (qs_lo != 0.0f) {
+                acc_lo += dot(
+                    float4(*reinterpret_cast<const device half4*>(qrow_lo + d)), kv);
+              }
             }
           }
-          sp_tg.fscore[r * BK + col] = acc;
+          sp_tg.fscore[r * BK + col] = fma(acc_lo, qs_lo, acc_hi * qs_hi);
         }
       }
     }
-    if (tid == 0) any_rescale_tg = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const bool needs_causal = (pos + BK > past + qt_start);
     bool local_rescale = false;
     if (!needs_causal) {
       for (int r = int(simd); r < BQ; r += NSG) {
-        const float qs = q_sc_tg[r];
-        const bool row_nan = !isfinite(qs);
+        const bool row_nan = !isfinite(q_sc_hi_tg[r]) || !isfinite(q_sc_lo_tg[r]);
         const float4 sv = row_nan
             ? float4(-INFINITY)
-            : (reinterpret_cast<threadgroup float4*>(sp_tg.fscore + r * 128)[lane] * qs);
+            : reinterpret_cast<threadgroup float4*>(sp_tg.fscore + r * 128)[lane];
         const float row_max = simd_max(max(max(sv.x, sv.y), max(sv.z, sv.w)));
         float pk = peak_tg[r];
         float c = 1.0f;
@@ -3238,29 +3505,35 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
           if (lane == 0) {
             peak_tg[r] = pk;
             sum_tg[r] *= c;
+            lost_tg[r] *= c;
           }
           local_rescale = true;
         }
         if (lane == 0) carry_tg[r] = c;
         const float4 pv4 = row_nan ? float4(0.0f) : fast_safe_exp2_4(sv - pk);
+        const half4 ph4 = half4(pv4);
+        const float4 err4 = select(float4(0.0f), fabs(pv4 - float4(ph4)), pv4 < 6.1035156e-5f);
         const float row_sum = simd_sum((pv4.x + pv4.y) + (pv4.z + pv4.w));
-        if (lane == 0) sum_tg[r] += row_sum;
-        reinterpret_cast<threadgroup half4*>(sp_tg.prob + r * 256)[lane] = half4(pv4);
+        const float row_lost = simd_sum((err4.x + err4.y) + (err4.z + err4.w));
+        if (lane == 0) {
+          sum_tg[r] += row_sum;
+          lost_tg[r] += row_lost;
+        }
+        reinterpret_cast<threadgroup half4*>(sp_tg.prob + r * 256)[lane] = ph4;
       }
     } else {
       constexpr int BKS = BK / 32;
       for (int r = int(simd); r < BQ; r += NSG) {
         const int qt = qt_start + (r / G);
         const int visible = (qt < params.nq) ? (past + qt + 1) : 0;
-        const float qs = q_sc_tg[r];
-        const bool row_nan = !isfinite(qs);
+        const bool row_nan = !isfinite(q_sc_hi_tg[r]) || !isfinite(q_sc_lo_tg[r]);
         float s[BKS];
         float lmax = -INFINITY;
         #pragma unroll
         for (int b = 0; b < BKS; ++b) {
           const int col = b * 32 + int(lane);
           const bool vis = (pos + col) < visible;
-          s[b] = (!row_nan && vis) ? (sp_tg.fscore[r * BK + col] * qs) : -INFINITY;
+          s[b] = (!row_nan && vis) ? sp_tg.fscore[r * BK + col] : -INFINITY;
           lmax = max(lmax, s[b]);
         }
         const float row_max = simd_max(lmax);
@@ -3272,11 +3545,13 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
           if (lane == 0) {
             peak_tg[r] = pk;
             sum_tg[r] *= c;
+            lost_tg[r] *= c;
           }
           local_rescale = true;
         }
         if (lane == 0) carry_tg[r] = c;
         float lsum = 0.0f;
+        float llost = 0.0f;
         #pragma unroll
         for (int b = 0; b < BKS; ++b) {
           const int col = b * 32 + int(lane);
@@ -3284,17 +3559,27 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
           const float p = (!row_nan && vis && pk > -INFINITY)
               ? fast_safe_exp2(s[b] - pk)
               : 0.0f;
+          const half ph = half(p);
           lsum += p;
-          sp_tg.prob[r * (2 * BK) + col] = half(p);
+          if (p < 6.1035156e-5f) {
+            llost += fabs(p - float(ph));
+          }
+          sp_tg.prob[r * (2 * BK) + col] = ph;
         }
         const float row_sum = simd_sum(lsum);
-        if (lane == 0) sum_tg[r] += row_sum;
+        const float row_lost = simd_sum(llost);
+        if (lane == 0) {
+          sum_tg[r] += row_sum;
+          lost_tg[r] += row_lost;
+        }
       }
     }
-    if (local_rescale && lane == 0) any_rescale_tg = 1;
+    if (lane == 0) rescale_sg[simd] = local_rescale ? uchar(1) : uchar(0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (any_rescale_tg != 0) {
+    const bool any_rescale = ((rescale_sg[0] | rescale_sg[1] | rescale_sg[2] | rescale_sg[3]
+        | rescale_sg[4] | rescale_sg[5] | rescale_sg[6] | rescale_sg[7]) != uchar(0));
+    if (any_rescale) {
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
         if (out.is_valid_element(i)) {
@@ -3334,6 +3619,17 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  if (tid < BQ) {
+    const int qt = qt_start + (int(tid) / G);
+    const int g = int(tid) % G;
+    if (qt < params.nq && sum_tg[tid] > 0.0f && isfinite(q_sc_hi_tg[tid]) && isfinite(q_sc_lo_tg[tid])) {
+      if ((lost_tg[tid] / sum_tg[tid]) * 127.0f * vs_hi > 4e-3f) {
+        const int h = kh * G + g;
+        need_exact_row[size_t(h) * size_t(params.nq) + size_t(qt)] = uchar(1);
+      }
+    }
+  }
+
   #pragma unroll
   for (uint i = 0; i < out.get_capacity(); ++i) {
     if (out.is_valid_element(i)) {
@@ -3344,7 +3640,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
       const int g = r % G;
       if (qt < params.nq) {
         const int h = kh * G + g;
-        const float res = !isfinite(q_sc_tg[r])
+        const float res = (!isfinite(q_sc_hi_tg[r]) || !isfinite(q_sc_lo_tg[r]))
             ? NAN
             : (out[i] * (sum_tg[r] > 0.0f ? (1.0f / sum_tg[r]) : 0.0f) * value_scales[channel + d]);
         output[(size_t(qt) * H + h) * D + d] = half(res);
