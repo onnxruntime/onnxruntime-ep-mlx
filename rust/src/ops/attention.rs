@@ -4278,6 +4278,64 @@ fn sparse_safe_paged_sdpa(
     nq: i32,
     v_head: i32,
 ) -> Result<mlx::mlx_array, MlxError> {
+    let qs = ctx.shape_of(q);
+    let ks = ctx.shape_of(k);
+    let vs = ctx.shape_of(v);
+    let ms = ctx.shape_of(mask);
+    let kh_heads = ks[1];
+    let s_len = ks[2];
+    let k_head = ks[3];
+    let q_dt = ctx.dtype_of(q);
+    let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+    let f16t = mlx::mlx_dtype__MLX_FLOAT16;
+    let fits_u32 = |dims: &[i32]| -> bool {
+        dims.iter()
+            .try_fold(1u64, |acc, &d| {
+                u64::try_from(d).ok().and_then(|v| acc.checked_mul(v))
+            })
+            .is_some_and(|n| n > 0 && n <= u32::MAX as u64)
+    };
+    if head_sink.is_none()
+        && softcap == 0.0
+        && qs.len() == 4
+        && ks.len() == 4
+        && vs.len() == 4
+        && ms.len() == 4
+        && qs[0] == 1
+        && ks[0] == 1
+        && vs[0] == 1
+        && ms[0] == 1
+        && qs[1] == num_heads
+        && qs[2] == nq
+        && qs[3] == k_head
+        && vs == ks
+        && ms[1] == 1
+        && ms[2] == nq
+        && ms[3] == s_len
+        && nq > 0
+        && s_len > 0
+        && k_head == v_head
+        && k_head > 0
+        && k_head <= 512
+        && kh_heads > 0
+        && num_heads % kh_heads == 0
+        && fits_u32(&qs)
+        && fits_u32(&ks)
+        && fits_u32(&ms)
+        && (q_dt == f32t || q_dt == f16t)
+        && ctx.dtype_of(k) == q_dt
+        && ctx.dtype_of(v) == q_dt
+        && ctx.dtype_of(mask) == q_dt
+        && crate::ops::packed_matmul::supports_nax_matmul(ctx)
+    {
+        let [k_clean, v_clean, bad_flag] =
+            super::paged_attention::sparse_sdpa_sanitize(ctx, q, k, v, mask, scale)?;
+        let fast_o = paged_sdpa(ctx, q, k_clean, v_clean, scale, Some(mask), None, 0.0)?;
+        return super::paged_attention::sparse_sdpa_nonfin_fixup(
+            ctx, q, k, v, mask, fast_o, bad_flag, scale,
+        );
+    }
+
     let neg_inf_s = ctx.scalar_f32(f32::NEG_INFINITY);
     let neg_inf = ctx.astype(neg_inf_s, ctx.dtype_of(mask))?;
     let allowed = ctx.binary(mlx::mlx_greater, mask, neg_inf)?;

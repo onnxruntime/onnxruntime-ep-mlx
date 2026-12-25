@@ -3838,6 +3838,10 @@ fn fp16_bytes_max_abs_bits(bytes: &[u8]) -> u16 {
         .fold(0u16, |acc, &b| acc.max(u16::from_ne_bytes(b) & 0x7FFFu16))
 }
 
+fn fp16_host_bytes_max_abs_bits(owned: &crate::host_bytes::HostBytes) -> Option<u16> {
+    owned.fold_chunks(0u16, |acc, chunk| acc.max(fp16_bytes_max_abs_bits(chunk)))
+}
+
 /// Returns `true` iff `scale_ref` is an immutable constant FP16 scale tensor whose every element
 /// satisfies `isfinite(s) && |s| <= 1.0`, allowing NAX kernels to dequantize weights into FP16
 /// `half((q - 8) * s)` before `multiply_accumulate` and accumulate directly across K-groups in
@@ -3869,7 +3873,7 @@ pub(crate) fn nax_fp16_scales_prescale_safe(
                 && init.count != 0
                 && init.owned.as_ref().is_some_and(|owned| {
                     init.count.checked_mul(2) == Some(owned.len())
-                        && fp16_bytes_max_abs_bits(owned) <= 0x3C00u16
+                        && fp16_host_bytes_max_abs_bits(owned).is_some_and(|m| m <= 0x3C00u16)
                 })
         })
     } else {
@@ -3937,14 +3941,17 @@ pub(crate) fn qmoe_gather_scales_safe(
                         .and_then(|init| init.owned.as_ref())
                         .filter(|owned| owned.len() == bytes)
                     {
-                        let m = fp16_bytes_max_abs_bits(owned);
-                        if host.count != 0
-                            && scale_ref.is_constant_initializer()
-                            && scale_ref.binary_scale_binding_key().is_some()
-                        {
-                            ctx.remember_nax_prescale_fact(scale_ref, m <= 0x3C00u16);
+                        if let Some(m) = fp16_host_bytes_max_abs_bits(owned) {
+                            if host.count != 0
+                                && scale_ref.is_constant_initializer()
+                                && scale_ref.binary_scale_binding_key().is_some()
+                            {
+                                ctx.remember_nax_prescale_fact(scale_ref, m <= 0x3C00u16);
+                            }
+                            m
+                        } else {
+                            u16::MAX
                         }
-                        m
                     } else {
                         let slice =
                             unsafe { std::slice::from_raw_parts(host.data.cast::<u8>(), bytes) };
@@ -5877,6 +5884,59 @@ mod compile_shape_safety_tests {
         // Second call hits Plan::nax_prescale_facts memo.
         assert_eq!(ctx.nax_prescale_fact(&safe_ref), Some(true));
         assert!(nax_fp16_scales_prescale_safe(&mut ctx, &safe_ref).unwrap());
+
+        // Mapped file-backed HostBytes spanning >64 KiB (pread path in fold_chunks) must detect
+        // safe <= 1.0 values and reject a single >1.0 or NaN element in a later chunk.
+        let mut mapped_bytes = Vec::with_capacity(80_000 * 2);
+        for _ in 0..80_000 {
+            mapped_bytes.extend_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        let pid = std::process::id();
+        let safe_path = std::env::temp_dir().join(format!("ort-mlx-quant-safe-{pid}.bin"));
+        std::fs::write(&safe_path, &mapped_bytes).unwrap();
+        let mapped_safe =
+            crate::host_bytes::map_file_range(&safe_path, 0, mapped_bytes.len(), false)
+                .unwrap()
+                .unwrap();
+        let mapped_safe_ref = TensorRef {
+            name: "mapped_safe".to_string(),
+            source: Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: false,
+            init: Some(InitData {
+                data: mapped_safe.as_ptr().cast(),
+                shape: vec![80_000],
+                dtype: FLOAT16,
+                count: 80_000,
+                owned: Some(mapped_safe),
+            }),
+        };
+        assert!(nax_fp16_scales_prescale_safe(&mut ctx, &mapped_safe_ref).unwrap());
+        std::fs::remove_file(&safe_path).unwrap();
+
+        mapped_bytes[70_000 * 2..70_000 * 2 + 2].copy_from_slice(&0x3c01u16.to_le_bytes());
+        let bad_path = std::env::temp_dir().join(format!("ort-mlx-quant-bad-{pid}.bin"));
+        std::fs::write(&bad_path, &mapped_bytes).unwrap();
+        let mapped_bad = crate::host_bytes::map_file_range(&bad_path, 0, mapped_bytes.len(), false)
+            .unwrap()
+            .unwrap();
+        let mapped_bad_ref = TensorRef {
+            name: "mapped_bad".to_string(),
+            source: Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: false,
+            init: Some(InitData {
+                data: mapped_bad.as_ptr().cast(),
+                shape: vec![80_000],
+                dtype: FLOAT16,
+                count: 80_000,
+                owned: Some(mapped_bad),
+            }),
+        };
+        assert!(!nax_fp16_scales_prescale_safe(&mut ctx, &mapped_bad_ref).unwrap());
+        std::fs::remove_file(&bad_path).unwrap();
 
         // Unsafe values just above 1.0, large cancellation scale, +/-Inf, NaN.
         for (label, bad_bits) in [

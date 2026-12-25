@@ -2662,7 +2662,11 @@ struct Qwen4SparseAttnParams {
 // Grid: {2 (kh), nq (row), partitions (part)}, TG: {256, 1, 1} (8 simdgroups = 8 Q heads per KV head).
 // All 8 query heads sharing kh cooperatively load 4 tokens of K & V into 4 KB threadgroup memory
 // via coalesced 128-bit half4 loads -> 8x less KV DRAM traffic than per-head sparse_qwen4.
-kernel void ort_qwen4_sparse_attn_gqa8_partials(
+// PRESCALE=true pre-multiplies Q by (scale * log2(e)) once before the loop so the hot finite path
+// uses single-cycle fast::exp2 with zero per-key scale multiply, while the cold !isfinite(score)
+// branch preserves exact IEEE-754 NaN / +Inf / -Inf propagation under -fno-fast-math.
+template <bool PRESCALE>
+kernel void ort_qwen4_sparse_attn_gqa8_partials_impl(
     device const half* query [[buffer(0)]],
     device const half* k_cache [[buffer(1)]],
     device const half* v_cache [[buffer(2)]],
@@ -2680,6 +2684,7 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
+    constexpr float kLog2E = 1.4426950408889634f;
     const uint kh = tgid.x;
     const uint row = tgid.y;
     const uint part = tgid.z;
@@ -2692,8 +2697,13 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
 
     const device half4* q4 = reinterpret_cast<const device half4*>(query)
         + size_t(h) * p.q_head_stride4 + size_t(row) * p.q_row_stride4;
-    const float4 q0 = float4(q4[lane]);
-    const float4 q1 = float4(q4[lane + 32u]);
+    float4 q0 = float4(q4[lane]);
+    float4 q1 = float4(q4[lane + 32u]);
+    if (PRESCALE) {
+        const float q_scale = p.scale * kLog2E;
+        q0 *= q_scale;
+        q1 *= q_scale;
+    }
 
     const device half4* kc4 = reinterpret_cast<const device half4*>(k_cache);
     const device half4* vc4 = reinterpret_cast<const device half4*>(v_cache);
@@ -2716,11 +2726,11 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
     const uint bshift = ctz(p.block_size);
 
     bool saw_valid = false;
-    bool has_finite = false;
     float maximum = -INFINITY;
     float sum = 0.0f;
     float4 o0 = float4(0.0f);
     float4 o1 = float4(0.0f);
+    float score_acc = 0.0f;
 
     for (uint o_idx = o_start; o_idx < o_end; ++o_idx) {
         #pragma unroll
@@ -2749,42 +2759,128 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        #pragma unroll
-        for (uint t = 0u; t < 8u; ++t) {
-            if (!smem_valid[t]) continue;
-            saw_valid = true;
-            float score = dot(q0, float4(smem_k[t][lane]))
-                        + dot(q1, float4(smem_k[t][lane + 32u]));
-            score = simd_sum(score) * p.scale;
-            if (isnan(score) || score == INFINITY || isnan(maximum)) {
-                has_finite = true;
-                maximum = NAN;
-                sum = NAN;
-                o0 = float4(NAN);
-                o1 = float4(NAN);
-            } else if (score == -INFINITY) {
-                o0 += 0.0f * float4(smem_v[t][lane]);
-                o1 += 0.0f * float4(smem_v[t][lane + 32u]);
-            } else if (!has_finite) {
-                has_finite = true;
-                maximum = score;
-                sum = 1.0f;
-                o0 += float4(smem_v[t][lane]);
-                o1 += float4(smem_v[t][lane + 32u]);
-            } else if (score > maximum) {
-                const float factor = fast::exp(maximum - score);
-                maximum = score;
-                sum = sum * factor + 1.0f;
-                o0 = o0 * factor + float4(smem_v[t][lane]);
-                o1 = o1 * factor + float4(smem_v[t][lane + 32u]);
-            } else {
-                const float weight = fast::exp(score - maximum);
-                sum += weight;
-                o0 += weight * float4(smem_v[t][lane]);
-                o1 += weight * float4(smem_v[t][lane + 32u]);
+        if (PRESCALE) {
+            // Under -fno-fast-math and |scale| <= 1e12, finite FP16 Q/K scores satisfy
+            // |score| <= 1.6e24, so score_acc remains finite iff every valid score was
+            // finite. Any +/-Inf or NaN score makes score_acc non-finite and triggers
+            // the barrier-free exact IEEE-754 replay below.
+            #pragma unroll
+            for (uint t = 0u; t < 8u; ++t) {
+                if (!smem_valid[t]) continue;
+                const float score = simd_sum(
+                    dot(q0, float4(smem_k[t][lane])) + dot(q1, float4(smem_k[t][lane + 32u])));
+                score_acc += score;
+                if (score > maximum) {
+                    const float factor = (sum > 0.0f) ? fast::exp2(maximum - score) : 0.0f;
+                    maximum = score;
+                    sum = sum * factor + 1.0f;
+                    o0 = o0 * factor + float4(smem_v[t][lane]);
+                    o1 = o1 * factor + float4(smem_v[t][lane + 32u]);
+                } else {
+                    const float weight = fast::exp2(score - maximum);
+                    sum += weight;
+                    o0 += weight * float4(smem_v[t][lane]);
+                    o1 += weight * float4(smem_v[t][lane + 32u]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint t = 0u; t < 8u; ++t) {
+                if (!smem_valid[t]) continue;
+                saw_valid = true;
+                float score = dot(q0, float4(smem_k[t][lane]))
+                            + dot(q1, float4(smem_k[t][lane + 32u]));
+                score = (simd_sum(score) * p.scale) * kLog2E;
+                const float4 v0 = float4(smem_v[t][lane]);
+                const float4 v1 = float4(smem_v[t][lane + 32u]);
+                if (isfinite(score)) {
+                    if (score > maximum) {
+                        const float factor = (sum > 0.0f) ? fast::exp2(maximum - score) : 0.0f;
+                        maximum = score;
+                        sum = sum * factor + 1.0f;
+                        o0 = o0 * factor + v0;
+                        o1 = o1 * factor + v1;
+                    } else {
+                        const float weight = fast::exp2(score - maximum);
+                        sum += weight;
+                        o0 += weight * v0;
+                        o1 += weight * v1;
+                    }
+                } else if (score == -INFINITY) {
+                    o0 += 0.0f * v0;
+                    o1 += 0.0f * v1;
+                } else {
+                    maximum = NAN;
+                    sum = NAN;
+                    o0 = float4(NAN);
+                    o1 = float4(NAN);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (PRESCALE) {
+        if (__builtin_expect(isfinite(score_acc), 1)) {
+            saw_valid = (sum > 0.0f);
+        } else {
+            saw_valid = false;
+            maximum = -INFINITY;
+            sum = 0.0f;
+            o0 = float4(0.0f);
+            o1 = float4(0.0f);
+            const uint idx_start = o_start * 8u;
+            const uint idx_end = min(o_end * 8u, uentries);
+            for (uint idx = idx_start; idx < idx_end; ++idx) {
+                const int tok = row_ids[idx];
+                if (tok < 0 || tok >= visible) continue;
+                saw_valid = true;
+                float4 k0, k1, v0, v1;
+                if (tok < past) {
+                    const uint utok = uint(tok);
+                    const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+                    const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+                    const uint page = uint(table[blk]);
+                    const size_t slot = size_t(page) * p.block_size + rem;
+                    const size_t base4 = (slot * 2u + kh) * 64u;
+                    k0 = float4(kc4[base4 + lane]);
+                    k1 = float4(kc4[base4 + lane + 32u]);
+                    v0 = float4(vc4[base4 + lane]);
+                    v1 = float4(vc4[base4 + lane + 32u]);
+                } else {
+                    const size_t t_rel = uint(tok - past);
+                    const size_t kbase = size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4;
+                    const size_t vbase = size_t(kh) * p.v_head_stride4 + t_rel * p.v_row_stride4;
+                    k0 = float4(nk4[kbase + lane]);
+                    k1 = float4(nk4[kbase + lane + 32u]);
+                    v0 = float4(nv4[vbase + lane]);
+                    v1 = float4(nv4[vbase + lane + 32u]);
+                }
+                const float score = simd_sum(dot(q0, k0) + dot(q1, k1));
+                if (isfinite(score)) {
+                    if (score > maximum) {
+                        const float factor = (sum > 0.0f) ? fast::exp2(maximum - score) : 0.0f;
+                        maximum = score;
+                        sum = sum * factor + 1.0f;
+                        o0 = o0 * factor + v0;
+                        o1 = o1 * factor + v1;
+                    } else {
+                        const float weight = fast::exp2(score - maximum);
+                        sum += weight;
+                        o0 += weight * v0;
+                        o1 += weight * v1;
+                    }
+                } else if (score == -INFINITY) {
+                    o0 += 0.0f * v0;
+                    o1 += 0.0f * v1;
+                } else {
+                    maximum = NAN;
+                    sum = NAN;
+                    o0 = float4(NAN);
+                    o1 = float4(NAN);
+                }
+            }
+        }
     }
 
     if (p.partitions == 1u) {
@@ -2793,7 +2889,7 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
         if (!saw_valid) {
             dst4[lane] = half4(0.0h);
             dst4[lane + 32u] = half4(0.0h);
-        } else if (!has_finite) {
+        } else if (sum == 0.0f) {
             dst4[lane] = half4(NAN);
             dst4[lane + 32u] = half4(NAN);
         } else {
@@ -2815,6 +2911,20 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
     dst_p4[lane] = o0;
     dst_p4[lane + 32u] = o1;
 }
+
+template [[host_name("ort_qwen4_sparse_attn_gqa8_partials")]]
+kernel void ort_qwen4_sparse_attn_gqa8_partials_impl<false>(
+    device const half*, device const half*, device const half*, device const int*,
+    device const half*, device const half*, device const int*, device const int*,
+    device float*, device float*, device float*, device half*,
+    constant Qwen4SparseAttnParams&, uint3, uint, uint, uint);
+
+template [[host_name("ort_qwen4_sparse_attn_gqa8_partials_prescale")]]
+kernel void ort_qwen4_sparse_attn_gqa8_partials_impl<true>(
+    device const half*, device const half*, device const half*, device const int*,
+    device const half*, device const half*, device const int*, device const int*,
+    device float*, device float*, device float*, device half*,
+    constant Qwen4SparseAttnParams&, uint3, uint, uint, uint);
 
 // Stage 2: Merge partitions and write directly in [nq, 16 * 256] FP16 layout (zero transpose).
 // Grid: {16 (h), nq (row), 1}, TG: {64, 1, 1}
@@ -2873,7 +2983,7 @@ kernel void ort_qwen4_sparse_attn_gqa8_reduce(
             continue;
         }
         const float m = partial_maxima[base + i];
-        const float f = (m == peak && isfinite(m)) ? 1.0f : fast::exp(m - peak);
+        const float f = (m == peak && isfinite(m)) ? 1.0f : fast::exp2(m - peak);
         mass += ps * f;
         acc += f * p4[(base + i) * 64u + tid];
     }
@@ -3341,6 +3451,398 @@ kernel void ort_qwen4_qsa_topk_expand(
         const uint t = i - selected_tokens;
         row_ids[i] = (t < tail_cnt) ? int(vis * 4u + t) : -1;
     }
+}
+
+// Consumer-aware variant for internal PackedSparseAttentionIndexer -> SparsePagedAttention edges:
+// emits the exact same top-K block set (with identical tie-breaking by smallest block index) in
+// strictly ascending block order. Eliminates 8 KiB smem_sel_u/b (2x threadgroup occupancy) and the
+// 1024-element bitonic sort, while turning SparsePagedAttention's KV page gathers into sequential
+// DRAM/L2 streams.
+kernel void ort_qwen4_qsa_topk_expand_asc(
+    device const float* scores [[buffer(0)]],
+    device int* ids [[buffer(1)]],
+    device int* counts [[buffer(2)]],
+    constant Qwen4QsaIndexerParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint r_chunk = tgid.x;
+    if (r_chunk >= p.chunk_rows) return;
+    const uint gr = p.row_offset + r_chunk;
+    const uint end = p.old_len + gr + 1u;
+    const uint vis = end >> 2u;
+    const uint tail_cnt = end & 3u;
+    const uint K = p.budget_blocks;
+    const uint selected_blocks = min(vis, K);
+    const uint selected_tokens = selected_blocks * 4u;
+    const uint total_count = selected_tokens + tail_cnt;
+
+    if (tid == 0u) {
+        counts[gr] = int(total_count);
+    }
+
+    device int* row_ids = ids + size_t(gr) * p.width;
+    if (vis <= K) {
+        for (uint i = tid; i < p.width; i += 256u) {
+            row_ids[i] = (i < total_count) ? int(i) : -1;
+        }
+        return;
+    }
+
+    const device float* row_scores = scores + size_t(r_chunk) * p.blocks;
+    threadgroup atomic_uint hist[2048];
+    threadgroup uint smem_prefix;
+    threadgroup uint smem_rem;
+    threadgroup uint smem_out_pos;
+    threadgroup uint smem_eq_left;
+    threadgroup uint smem_win_sg;
+    threadgroup uint smem_win_base;
+    threadgroup uint smem_sg_eq[8];
+    threadgroup uint smem_sg_take[8];
+
+    // Pass 1: top 11 bits (31..21)
+    for (uint i = tid; i < 2048u; i += 256u) {
+        atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = tid; b < vis; b += 256u) {
+        const uint u = qsa_score_to_u32(row_scores[b]);
+        atomic_fetch_add_explicit(&hist[u >> 21u], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qsa_find_desc_bin(hist, 2048u, K, 0u, 0u, tid, sg, lane,
+                      smem_sg_eq, smem_win_sg, smem_win_base, smem_prefix, smem_rem);
+    const uint hi_bin = smem_prefix;
+
+    // Pass 2: middle 11 bits (20..10)
+    for (uint i = tid; i < 2048u; i += 256u) {
+        atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = tid; b < vis; b += 256u) {
+        const uint u = qsa_score_to_u32(row_scores[b]);
+        if ((u >> 21u) == hi_bin) {
+            atomic_fetch_add_explicit(&hist[(u >> 10u) & 0x7FFu], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qsa_find_desc_bin(hist, 2048u, smem_rem, 11u, hi_bin, tid, sg, lane,
+                      smem_sg_eq, smem_win_sg, smem_win_base, smem_prefix, smem_rem);
+    const uint prefix22 = smem_prefix;
+
+    // Pass 3: bottom 10 bits (9..0)
+    for (uint i = tid; i < 1024u; i += 256u) {
+        atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = tid; b < vis; b += 256u) {
+        const uint u = qsa_score_to_u32(row_scores[b]);
+        if ((u >> 10u) == prefix22) {
+            atomic_fetch_add_explicit(&hist[u & 0x3FFu], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qsa_find_desc_bin(hist, 1024u, smem_rem, 10u, prefix22, tid, sg, lane,
+                      smem_sg_eq, smem_win_sg, smem_win_base, smem_prefix, smem_rem);
+    if (tid == 0u) {
+        smem_eq_left = smem_rem;
+        smem_out_pos = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint thresh_u = smem_prefix;
+
+    // Pass 4: stream all (u > thresh_u) and first eq_quota (u == thresh_u) directly to row_ids
+    // in strictly ascending block order.
+    for (uint base = 0u; base < vis; base += 256u) {
+        const uint cur_out = smem_out_pos;
+        const uint cur_eq_left = smem_eq_left;
+        const uint b = base + tid;
+        const uint u = (b < vis) ? qsa_score_to_u32(row_scores[b]) : 0u;
+        const uint is_gt = (b < vis && u > thresh_u) ? 1u : 0u;
+        const uint is_eq = (b < vis && u == thresh_u) ? 1u : 0u;
+
+        const uint eq_lane_rank = simd_prefix_exclusive_sum(is_eq);
+        const uint eq_sg_sum = simd_sum(is_eq);
+        if (lane == 0u) smem_sg_eq[sg] = eq_sg_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint eq_sg_off = 0u;
+        for (uint s = 0u; s < sg; ++s) eq_sg_off += smem_sg_eq[s];
+        const uint eq_rank = eq_sg_off + eq_lane_rank;
+        const uint take_eq = (is_eq != 0u && eq_rank < cur_eq_left) ? 1u : 0u;
+        const uint take = is_gt | take_eq;
+
+        const uint take_lane_rank = simd_prefix_exclusive_sum(take);
+        const uint take_sg_sum = simd_sum(take);
+        if (lane == 0u) smem_sg_take[sg] = take_sg_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint take_sg_off = 0u;
+        for (uint s = 0u; s < sg; ++s) take_sg_off += smem_sg_take[s];
+        if (take != 0u) {
+            const uint slot = cur_out + take_sg_off + take_lane_rank;
+            const uint tok0 = b * 4u;
+            row_ids[slot * 4u + 0u] = int(tok0 + 0u);
+            row_ids[slot * 4u + 1u] = int(tok0 + 1u);
+            row_ids[slot * 4u + 2u] = int(tok0 + 2u);
+            row_ids[slot * 4u + 3u] = int(tok0 + 3u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint chunk_eq = 0u;
+            uint chunk_take = 0u;
+            for (uint s = 0u; s < 8u; ++s) {
+                chunk_eq += smem_sg_eq[s];
+                chunk_take += smem_sg_take[s];
+            }
+            smem_out_pos = cur_out + chunk_take;
+            smem_eq_left = (chunk_eq >= cur_eq_left) ? 0u : (cur_eq_left - chunk_eq);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (smem_out_pos >= K) break;
+    }
+
+    for (uint i = selected_tokens + tid; i < p.width; i += 256u) {
+        const uint t = i - selected_tokens;
+        row_ids[i] = (t < tail_cnt) ? int(vis * 4u + t) : -1;
+    }
+}
+
+// ============================================================================
+// Zero-sync IEEE-safe FlashAttention helpers for sparse_safe_paged_sdpa (FP32):
+//   1) ort_sparse_sdpa_sanitize_init + ort_sparse_sdpa_sanitize:
+//      Scans Q, K, V, mask in a single bandwidth pass, produces sanitized k_clean / v_clean
+//      (non-finite -> 0.0f) so MLX FlashAttention runs at full speed, and records bad_flag[0] = 1
+//      if any element of Q, K, V, scale is non-finite or any mask entry is NaN/+Inf.
+//   2) ort_sparse_sdpa_nonfin_fixup:
+//      When bad_flag[0] == 0 (all finite inputs), streams fast_o -> out in a single coalesced pass.
+//      When bad_flag[0] != 0, recomputes exact 2-pass IEEE-754 masked softmax over allowed keys
+//      (mask > -INFINITY) directly from raw Q, K, V, mask to preserve masked NaN/+-Inf isolation
+//      and selected NaN / +Inf / -Inf / (+Inf + -Inf = NaN) / (0 * +-Inf = NaN) semantics.
+// ============================================================================
+
+struct SparseSdpaSanitizeParams {
+    uint q_n;
+    uint kv_n;
+    uint m_n;
+    uint init_flag;
+};
+
+struct SparseSdpaFixupParams {
+    uint num_heads;
+    uint kh_heads;
+    uint nq;
+    uint s_len;
+    uint head_dim;
+    float scale;
+};
+
+kernel void ort_sparse_sdpa_sanitize_init(
+    device uint* bad_flag [[buffer(0)]],
+    constant SparseSdpaSanitizeParams& p [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]) {
+    if (tid == 0u) {
+        bad_flag[0] = p.init_flag;
+    }
+}
+
+template <typename T>
+inline void ort_sparse_sdpa_sanitize_impl(
+    device const T* q,
+    device const T* k,
+    device const T* v,
+    device const T* mask,
+    device T* k_clean,
+    device T* v_clean,
+    device atomic_uint* bad_flag,
+    constant SparseSdpaSanitizeParams& p,
+    uint gid,
+    uint lane) {
+    uint bad = 0u;
+    if (gid < p.kv_n) {
+        const T kv_raw = k[gid];
+        const T vv_raw = v[gid];
+        const bool kf = isfinite(float(kv_raw));
+        const bool vf = isfinite(float(vv_raw));
+        k_clean[gid] = kf ? kv_raw : T(0.0f);
+        v_clean[gid] = vf ? vv_raw : T(0.0f);
+        bad |= (!kf || !vf) ? 1u : 0u;
+    }
+    if (gid < p.q_n) {
+        if (!isfinite(float(q[gid]))) bad = 1u;
+    }
+    if (gid < p.m_n) {
+        const float mv = float(mask[gid]);
+        if (isnan(mv) || mv == INFINITY) bad = 1u;
+    }
+    if (simd_any(bad != 0u) && lane == 0u) {
+        atomic_store_explicit(bad_flag, 1u, memory_order_relaxed);
+    }
+}
+
+kernel void ort_sparse_sdpa_sanitize_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* mask [[buffer(3)]],
+    device float* k_clean [[buffer(4)]],
+    device float* v_clean [[buffer(5)]],
+    device atomic_uint* bad_flag [[buffer(6)]],
+    constant SparseSdpaSanitizeParams& p [[buffer(7)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ort_sparse_sdpa_sanitize_impl<float>(q, k, v, mask, k_clean, v_clean, bad_flag, p, gid, lane);
+}
+
+kernel void ort_sparse_sdpa_sanitize_f16(
+    device const half* q [[buffer(0)]],
+    device const half* k [[buffer(1)]],
+    device const half* v [[buffer(2)]],
+    device const half* mask [[buffer(3)]],
+    device half* k_clean [[buffer(4)]],
+    device half* v_clean [[buffer(5)]],
+    device atomic_uint* bad_flag [[buffer(6)]],
+    constant SparseSdpaSanitizeParams& p [[buffer(7)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ort_sparse_sdpa_sanitize_impl<half>(q, k, v, mask, k_clean, v_clean, bad_flag, p, gid, lane);
+}
+
+// Grid: {num_heads, nq, 1}, TG: {32, 1, 1} (head_dim <= 512).
+template <typename T>
+inline void ort_sparse_sdpa_nonfin_fixup_impl(
+    device const T* q,
+    device const T* k,
+    device const T* v,
+    device const T* mask,
+    device const T* fast_o,
+    device const uint* bad_flag,
+    device T* out,
+    constant SparseSdpaFixupParams& p,
+    uint3 tgid,
+    uint lane) {
+    const uint h = tgid.x;
+    const uint row = tgid.y;
+    if (h >= p.num_heads || row >= p.nq) return;
+
+    const size_t q_off = (size_t(h) * p.nq + row) * p.head_dim;
+    device T* out_row = out + q_off;
+    if (__builtin_expect(bad_flag[0] == 0u, 1)) {
+        const device T* fast_row = fast_o + q_off;
+        bool row_nonfin = false;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            const T val = fast_row[d];
+            out_row[d] = val;
+            if (!isfinite(float(val))) row_nonfin = true;
+        }
+        if (__builtin_expect(!simd_any(row_nonfin), 1)) {
+            return;
+        }
+    }
+
+    const uint group_size = p.num_heads / p.kh_heads;
+    const uint kh = h / group_size;
+    const device T* q_row = q + q_off;
+    const device T* k_base = k + size_t(kh) * p.s_len * p.head_dim;
+    const device T* v_base = v + size_t(kh) * p.s_len * p.head_dim;
+    const device T* m_row = mask + size_t(row) * p.s_len;
+
+    bool saw_valid = false;
+    bool has_finite = false;
+    bool poison = false;
+    float max_score = -INFINITY;
+
+    // Pass 1: find exact max score across allowed keys (mask > -INFINITY).
+    for (uint s = 0u; s < p.s_len; ++s) {
+        const float m = float(m_row[s]);
+        if (!(m > -INFINITY)) continue;
+        saw_valid = true;
+        const device T* ks = k_base + size_t(s) * p.head_dim;
+        float partial = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            partial += float(q_row[d]) * float(ks[d]);
+        }
+        const float score = simd_sum(partial) * p.scale + m;
+        if (isnan(score) || score == INFINITY) {
+            poison = true;
+        } else if (score > -INFINITY) {
+            has_finite = true;
+            max_score = max(max_score, score);
+        }
+    }
+
+    if (!saw_valid) {
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            out_row[d] = T(0.0f);
+        }
+        return;
+    }
+    if (poison || !has_finite) {
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            out_row[d] = T(NAN);
+        }
+        return;
+    }
+
+    // Pass 2: exact 2-pass IEEE weighted sum over allowed keys (head_dim <= 512 -> <= 16 regs/lane).
+    float acc[16];
+    #pragma unroll
+    for (uint c = 0u; c < 16u; ++c) acc[c] = 0.0f;
+    float sum = 0.0f;
+
+    for (uint s = 0u; s < p.s_len; ++s) {
+        const float m = float(m_row[s]);
+        if (!(m > -INFINITY)) continue;
+        const device T* ks = k_base + size_t(s) * p.head_dim;
+        const device T* vs = v_base + size_t(s) * p.head_dim;
+        float partial = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            partial += float(q_row[d]) * float(ks[d]);
+        }
+        const float score = simd_sum(partial) * p.scale + m;
+        const float w = (score == -INFINITY) ? 0.0f : exp(score - max_score);
+        sum += w;
+        for (uint c = 0u; c < 16u; ++c) {
+            const uint d = lane + c * 32u;
+            if (d >= p.head_dim) break;
+            acc[c] += w * float(vs[d]);
+        }
+    }
+
+    for (uint c = 0u; c < 16u; ++c) {
+        const uint d = lane + c * 32u;
+        if (d >= p.head_dim) break;
+        out_row[d] = T(acc[c] / sum);
+    }
+}
+
+kernel void ort_sparse_sdpa_nonfin_fixup_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* mask [[buffer(3)]],
+    device const float* fast_o [[buffer(4)]],
+    device const uint* bad_flag [[buffer(5)]],
+    device float* out [[buffer(6)]],
+    constant SparseSdpaFixupParams& p [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ort_sparse_sdpa_nonfin_fixup_impl<float>(q, k, v, mask, fast_o, bad_flag, out, p, tgid, lane);
+}
+
+kernel void ort_sparse_sdpa_nonfin_fixup_f16(
+    device const half* q [[buffer(0)]],
+    device const half* k [[buffer(1)]],
+    device const half* v [[buffer(2)]],
+    device const half* mask [[buffer(3)]],
+    device const half* fast_o [[buffer(4)]],
+    device const uint* bad_flag [[buffer(5)]],
+    device half* out [[buffer(6)]],
+    constant SparseSdpaFixupParams& p [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ort_sparse_sdpa_nonfin_fixup_impl<half>(q, k, v, mask, fast_o, bad_flag, out, p, tgid, lane);
 }
 
 // ============================================================================

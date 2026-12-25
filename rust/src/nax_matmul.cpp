@@ -211,13 +211,21 @@ struct NaxQMoEPipelines {
 };
 
 struct NaxQwen4SparsePipelines {
-  // GQA-8 SparsePagedAttention and fused QSA PackedSparseAttentionIndexer.
+  // GQA-8 SparsePagedAttention, fused QSA PackedSparseAttentionIndexer, and
+  // zero-sync FP32 sparse SDPA non-finite sanitize/fixup helpers.
   MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_partials = nullptr;
+  MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_partials_prescale = nullptr;
   MTL::ComputePipelineState* qwen4_sparse_attn_gqa8_reduce = nullptr;
   MTL::ComputePipelineState* qwen4_qsa_prep_keys = nullptr;
   MTL::ComputePipelineState* qwen4_qsa_prep_queries = nullptr;
   MTL::ComputePipelineState* qwen4_qsa_score = nullptr;
   MTL::ComputePipelineState* qwen4_qsa_topk_expand = nullptr;
+  MTL::ComputePipelineState* qwen4_qsa_topk_expand_asc = nullptr;
+  MTL::ComputePipelineState* sparse_sdpa_sanitize_init = nullptr;
+  MTL::ComputePipelineState* sparse_sdpa_sanitize_f32 = nullptr;
+  MTL::ComputePipelineState* sparse_sdpa_sanitize_f16 = nullptr;
+  MTL::ComputePipelineState* sparse_sdpa_nonfin_fixup_f32 = nullptr;
+  MTL::ComputePipelineState* sparse_sdpa_nonfin_fixup_f16 = nullptr;
 };
 
 struct NaxQwen4FusionPipelines {
@@ -337,11 +345,19 @@ const NaxQwen4SparsePipelines& load_nax_qwen4_sparse_pipelines(mx::metal::Device
       return k;
     };
     p.qwen4_sparse_attn_gqa8_partials = req("ort_qwen4_sparse_attn_gqa8_partials");
+    p.qwen4_sparse_attn_gqa8_partials_prescale =
+        req("ort_qwen4_sparse_attn_gqa8_partials_prescale");
     p.qwen4_sparse_attn_gqa8_reduce = req("ort_qwen4_sparse_attn_gqa8_reduce");
     p.qwen4_qsa_prep_keys = req("ort_qwen4_qsa_prep_keys");
     p.qwen4_qsa_prep_queries = req("ort_qwen4_qsa_prep_queries");
     p.qwen4_qsa_score = req("ort_qwen4_qsa_score");
     p.qwen4_qsa_topk_expand = req("ort_qwen4_qsa_topk_expand");
+    p.qwen4_qsa_topk_expand_asc = req("ort_qwen4_qsa_topk_expand_asc");
+    p.sparse_sdpa_sanitize_init = req("ort_sparse_sdpa_sanitize_init");
+    p.sparse_sdpa_sanitize_f32 = req("ort_sparse_sdpa_sanitize_f32");
+    p.sparse_sdpa_sanitize_f16 = req("ort_sparse_sdpa_sanitize_f16");
+    p.sparse_sdpa_nonfin_fixup_f32 = req("ort_sparse_sdpa_nonfin_fixup_f32");
+    p.sparse_sdpa_nonfin_fixup_f16 = req("ort_sparse_sdpa_nonfin_fixup_f16");
     return p;
   }();
   return pipelines;
@@ -1713,8 +1729,16 @@ class Qwen4SparseAttnGqa8Prim : public mx::Primitive {
     p.v_head_stride4 = static_cast<uint32_t>(nv_in.strides(1) / 4);
     p.v_row_stride4 = static_cast<uint32_t>(nv_in.strides(2) / 4);
 
+    // Only prescale q by scale * log2(e) when scale is finite and moderate so
+    // q_prescaled and accumulated finite scores (score_acc) cannot overflow/underflow FP32.
+    const bool use_prescale =
+        std::isfinite(scale_) && std::fabs(scale_) >= 1e-12f && std::fabs(scale_) <= 1e12f;
+    auto* partials_pso = use_prescale
+        ? sparse_pipelines.qwen4_sparse_attn_gqa8_partials_prescale
+        : sparse_pipelines.qwen4_sparse_attn_gqa8_partials;
+
     if (partitions == 1u) {
-      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_sparse_attn_gqa8_partials);
+      encoder.set_compute_pipeline_state(partials_pso);
       encoder.set_input_array(q_in, 0);
       encoder.set_input_array(kc, 1);
       encoder.set_input_array(vc, 2);
@@ -1745,7 +1769,7 @@ class Qwen4SparseAttnGqa8Prim : public mx::Primitive {
     scratch.set_data(mx::allocator::malloc(total_bytes));
     encoder.add_temporary(scratch);
 
-    encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_sparse_attn_gqa8_partials);
+    encoder.set_compute_pipeline_state(partials_pso);
     encoder.set_input_array(q_in, 0);
     encoder.set_input_array(kc, 1);
     encoder.set_input_array(vc, 2);
@@ -1802,8 +1826,8 @@ struct Qwen4QsaIndexerParams {
 
 class Qwen4QsaIndexerPrim final : public mx::Primitive {
  public:
-  Qwen4QsaIndexerPrim(mx::Stream stream, Qwen4QsaIndexerParams params)
-      : mx::Primitive(stream), params_(params) {}
+  Qwen4QsaIndexerPrim(mx::Stream stream, Qwen4QsaIndexerParams params, bool sort_descending)
+      : mx::Primitive(stream), params_(params), sort_descending_(sort_descending) {}
 
   const char* name() const override { return "OrtMlxQwen4QsaIndexer"; }
 
@@ -1820,6 +1844,7 @@ class Qwen4QsaIndexerPrim final : public mx::Primitive {
   bool is_equivalent(const mx::Primitive& other) const override {
     const auto* o = dynamic_cast<const Qwen4QsaIndexerPrim*>(&other);
     return o != nullptr &&
+           sort_descending_ == o->sort_descending_ &&
            params_.rows == o->params_.rows &&
            params_.old_len == o->params_.old_len &&
            params_.blocks == o->params_.blocks &&
@@ -1900,11 +1925,15 @@ class Qwen4QsaIndexerPrim final : public mx::Primitive {
     encoder.dispatch_threadgroups({p.closed + 1u, 1u, 1u}, {32u, 1u, 1u});
 
     const uint32_t max_visible = (p.old_len + p.rows) >> 2u;
-    const bool need_score = (p.blocks > 0u) && (max_visible > 0u);
+    auto* topk_pso = sort_descending_
+        ? sparse_pipelines.qwen4_qsa_topk_expand
+        : sparse_pipelines.qwen4_qsa_topk_expand_asc;
+    const bool need_score =
+        (p.blocks > 0u) && (max_visible > 0u) && (sort_descending_ || max_visible > p.budget_blocks);
     if (!need_score) {
       p.row_offset = 0u;
       p.chunk_rows = p.rows;
-      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_topk_expand);
+      encoder.set_compute_pipeline_state(topk_pso);
       encoder.set_input_array(new_pending, 0);
       encoder.set_output_array(ids, 1);
       encoder.set_output_array(counts, 2);
@@ -1957,7 +1986,7 @@ class Qwen4QsaIndexerPrim final : public mx::Primitive {
       encoder.dispatch_threadgroups({block_tgs, (r_cnt + 7u) / 8u, 1u}, {256u, 1u, 1u});
       encoder.barrier();
 
-      encoder.set_compute_pipeline_state(sparse_pipelines.qwen4_qsa_topk_expand);
+      encoder.set_compute_pipeline_state(topk_pso);
       encoder.set_input_array(scratch, 0, off_scores);
       encoder.set_output_array(ids, 1);
       encoder.set_output_array(counts, 2);
@@ -1971,6 +2000,169 @@ class Qwen4QsaIndexerPrim final : public mx::Primitive {
 
  private:
   Qwen4QsaIndexerParams params_;
+  bool sort_descending_;
+};
+
+struct SparseSdpaSanitizeParams {
+  uint32_t q_n;
+  uint32_t kv_n;
+  uint32_t m_n;
+  uint32_t init_flag;
+};
+
+struct SparseSdpaFixupParams {
+  uint32_t num_heads;
+  uint32_t kh_heads;
+  uint32_t nq;
+  uint32_t s_len;
+  uint32_t head_dim;
+  float scale;
+};
+
+class SparseSdpaSanitizePrim final : public mx::Primitive {
+ public:
+  SparseSdpaSanitizePrim(mx::Stream stream, SparseSdpaSanitizeParams params)
+      : mx::Primitive(stream), params_(params) {}
+
+  const char* name() const override { return "OrtMlxSparseSdpaSanitize"; }
+
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {inputs[1].shape(), inputs[2].shape(), mx::Shape{1}};
+  }
+
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* o = dynamic_cast<const SparseSdpaSanitizePrim*>(&other);
+    return o != nullptr &&
+           params_.q_n == o->params_.q_n &&
+           params_.kv_n == o->params_.kv_n &&
+           params_.m_n == o->params_.m_n &&
+           params_.init_flag == o->params_.init_flag;
+  }
+
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("SparseSdpaSanitize is Metal GPU-only");
+  }
+
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override {
+    auto& k_clean = outputs[0];
+    auto& v_clean = outputs[1];
+    auto& bad_flag = outputs[2];
+    k_clean.set_data(mx::allocator::malloc(k_clean.nbytes()));
+    v_clean.set_data(mx::allocator::malloc(v_clean.nbytes()));
+    bad_flag.set_data(mx::allocator::malloc(bad_flag.nbytes()));
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    auto* copy_pso = load_nax_copy_bytes_pso(device);
+    const auto& sparse_pipelines = load_nax_qwen4_sparse_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    const bool is_f16 = (inputs[0].dtype() == mx::float16);
+    const size_t align_bytes = is_f16 ? 2u : 4u;
+    bool c0 = false, c1 = false, c2 = false, c3 = false;
+    auto q_al = materialize_aligned(encoder, copy_pso, inputs[0], align_bytes, c0);
+    auto k_al = materialize_aligned(encoder, copy_pso, inputs[1], align_bytes, c1);
+    auto v_al = materialize_aligned(encoder, copy_pso, inputs[2], align_bytes, c2);
+    auto m_al = materialize_aligned(encoder, copy_pso, inputs[3], align_bytes, c3);
+    if (c0 || c1 || c2 || c3) {
+      encoder.barrier();
+    }
+
+    encoder.set_compute_pipeline_state(sparse_pipelines.sparse_sdpa_sanitize_init);
+    encoder.set_output_array(bad_flag, 0);
+    encoder.set_bytes(params_, 1);
+    encoder.dispatch_threadgroups({1u, 1u, 1u}, {1u, 1u, 1u});
+    encoder.barrier();
+
+    const uint32_t max_n = std::max(std::max(params_.q_n, params_.kv_n), params_.m_n);
+    const size_t tgs = (static_cast<size_t>(max_n) + 255u) / 256u;
+    encoder.set_compute_pipeline_state(
+        is_f16 ? sparse_pipelines.sparse_sdpa_sanitize_f16
+               : sparse_pipelines.sparse_sdpa_sanitize_f32);
+    encoder.set_input_array(q_al, 0);
+    encoder.set_input_array(k_al, 1);
+    encoder.set_input_array(v_al, 2);
+    encoder.set_input_array(m_al, 3);
+    encoder.set_output_array(k_clean, 4);
+    encoder.set_output_array(v_clean, 5);
+    encoder.set_output_array(bad_flag, 6);
+    encoder.set_bytes(params_, 7);
+    encoder.dispatch_threadgroups({tgs, 1u, 1u}, {256u, 1u, 1u});
+  }
+
+ private:
+  SparseSdpaSanitizeParams params_;
+};
+
+class SparseSdpaFixupPrim final : public mx::Primitive {
+ public:
+  SparseSdpaFixupPrim(mx::Stream stream, SparseSdpaFixupParams params)
+      : mx::Primitive(stream), params_(params) {}
+
+  const char* name() const override { return "OrtMlxSparseSdpaNonfinFixup"; }
+
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    return {inputs[4].shape()};
+  }
+
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* o = dynamic_cast<const SparseSdpaFixupPrim*>(&other);
+    return o != nullptr &&
+           params_.num_heads == o->params_.num_heads &&
+           params_.kh_heads == o->params_.kh_heads &&
+           params_.nq == o->params_.nq &&
+           params_.s_len == o->params_.s_len &&
+           params_.head_dim == o->params_.head_dim &&
+           params_.scale == o->params_.scale;
+  }
+
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("SparseSdpaNonfinFixup is Metal GPU-only");
+  }
+
+  void eval_gpu(
+      const std::vector<mx::array>& inputs,
+      std::vector<mx::array>& outputs) override {
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+
+    const auto& s = stream();
+    auto& device = mx::metal::device(s.device);
+    auto* copy_pso = load_nax_copy_bytes_pso(device);
+    const auto& sparse_pipelines = load_nax_qwen4_sparse_pipelines(device);
+    auto& encoder = mx::metal::get_command_encoder(s);
+
+    const bool is_f16 = (inputs[0].dtype() == mx::float16);
+    const size_t align_bytes = is_f16 ? 2u : 4u;
+    bool c0 = false, c1 = false, c2 = false, c3 = false, c4 = false, c5 = false;
+    auto q_al = materialize_aligned(encoder, copy_pso, inputs[0], align_bytes, c0);
+    auto k_al = materialize_aligned(encoder, copy_pso, inputs[1], align_bytes, c1);
+    auto v_al = materialize_aligned(encoder, copy_pso, inputs[2], align_bytes, c2);
+    auto m_al = materialize_aligned(encoder, copy_pso, inputs[3], align_bytes, c3);
+    auto fo_al = materialize_aligned(encoder, copy_pso, inputs[4], align_bytes, c4);
+    auto bf_al = materialize_aligned(encoder, copy_pso, inputs[5], 4, c5);
+    if (c0 || c1 || c2 || c3 || c4 || c5) {
+      encoder.barrier();
+    }
+
+    encoder.set_compute_pipeline_state(
+        is_f16 ? sparse_pipelines.sparse_sdpa_nonfin_fixup_f16
+               : sparse_pipelines.sparse_sdpa_nonfin_fixup_f32);
+    encoder.set_input_array(q_al, 0);
+    encoder.set_input_array(k_al, 1);
+    encoder.set_input_array(v_al, 2);
+    encoder.set_input_array(m_al, 3);
+    encoder.set_input_array(fo_al, 4);
+    encoder.set_input_array(bf_al, 5);
+    encoder.set_output_array(out, 6);
+    encoder.set_bytes(params_, 7);
+    encoder.dispatch_threadgroups({params_.num_heads, params_.nq, 1u}, {32u, 1u, 1u});
+  }
+
+ private:
+  SparseSdpaFixupParams params_;
 };
 
 #endif  // ORT_MLX_HAS_METAL4_NAX
@@ -2918,6 +3110,7 @@ extern "C" int onnxrt_mlx_qwen4_qsa_indexer(
     uint32_t capture_count,
     float epsilon,
     float scale,
+    uint32_t sort_descending,
     mlx_stream stream,
     char* error,
     size_t error_len) {
@@ -2999,7 +3192,7 @@ extern "C" int onnxrt_mlx_qwen4_qsa_indexer(
             mx::Shape{1, static_cast<int>(capture), 128},
         },
         {mx::int32, mx::int32, mx::float16, mx::float16, mx::float16},
-        std::make_shared<Qwen4QsaIndexerPrim>(execution, params),
+        std::make_shared<Qwen4QsaIndexerPrim>(execution, params, sort_descending != 0u),
         {
             std::move(query),
             std::move(key),
@@ -3025,8 +3218,140 @@ extern "C" int onnxrt_mlx_qwen4_qsa_indexer(
   (void)query_in; (void)key_in; (void)q_norm_in; (void)k_norm_in; (void)cos_in; (void)sin_in;
   (void)state_in; (void)pending_in; (void)rows; (void)old_len; (void)positions;
   (void)budget_blocks; (void)width; (void)capture; (void)capture_count;
-  (void)epsilon; (void)scale; (void)stream;
+  (void)epsilon; (void)scale; (void)sort_descending; (void)stream;
   write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_sparse_sdpa_sanitize(
+    mlx_array* out_k_clean,
+    mlx_array* out_v_clean,
+    mlx_array* out_bad_flag,
+    mlx_array q_in,
+    mlx_array k_in,
+    mlx_array v_in,
+    mlx_array mask_in,
+    float scale,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "SparseSdpaSanitize");
+    auto& device = mx::metal::device(execution.device);
+    (void)load_nax_copy_bytes_pso(device);
+    (void)load_nax_qwen4_sparse_pipelines(device);
+    auto q = mx::contiguous(*static_cast<const mx::array*>(q_in.ctx), false, execution);
+    auto k = mx::contiguous(*static_cast<const mx::array*>(k_in.ctx), false, execution);
+    auto v = mx::contiguous(*static_cast<const mx::array*>(v_in.ctx), false, execution);
+    auto mask = mx::contiguous(*static_cast<const mx::array*>(mask_in.ctx), false, execution);
+    const auto dt = q.dtype();
+    if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || mask.ndim() != 4 ||
+        (dt != mx::float32 && dt != mx::float16) || k.dtype() != dt || v.dtype() != dt ||
+        mask.dtype() != dt || q.shape(0) != 1 || k.shape(0) != 1 || v.shape(0) != 1 ||
+        mask.shape(0) != 1 || mask.shape(1) != 1 || k.shape() != v.shape() ||
+        q.shape(2) != mask.shape(2) || k.shape(2) != mask.shape(3) ||
+        q.shape(3) != k.shape(3) || q.size() == 0 || k.size() == 0 || mask.size() == 0 ||
+        q.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
+        k.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) ||
+        mask.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+      throw std::invalid_argument("SparseSdpaSanitize: invalid input tensor contract");
+    }
+    SparseSdpaSanitizeParams params{
+        static_cast<uint32_t>(q.size()),
+        static_cast<uint32_t>(k.size()),
+        static_cast<uint32_t>(mask.size()),
+        std::isfinite(scale) ? 0u : 1u,
+    };
+    const auto kv_shape = k.shape();
+    auto outs = mx::array::make_arrays(
+        {kv_shape, kv_shape, mx::Shape{1}},
+        {dt, dt, mx::uint32},
+        std::make_shared<SparseSdpaSanitizePrim>(execution, params),
+        {std::move(q), std::move(k), std::move(v), std::move(mask)});
+    store_mlx_array(out_k_clean, std::move(outs[0]));
+    store_mlx_array(out_v_clean, std::move(outs[1]));
+    store_mlx_array(out_bad_flag, std::move(outs[2]));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)out_k_clean; (void)out_v_clean; (void)out_bad_flag;
+  (void)q_in; (void)k_in; (void)v_in; (void)mask_in; (void)scale; (void)stream;
+  write_error(error, error_len, "Sparse SDPA Metal kernels not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_sparse_sdpa_nonfin_fixup(
+    mlx_array* out_result,
+    mlx_array q_in,
+    mlx_array k_in,
+    mlx_array v_in,
+    mlx_array mask_in,
+    mlx_array fast_o_in,
+    mlx_array bad_flag_in,
+    float scale,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    require_gpu_stream(execution, "SparseSdpaNonfinFixup");
+    auto& device = mx::metal::device(execution.device);
+    (void)load_nax_copy_bytes_pso(device);
+    (void)load_nax_qwen4_sparse_pipelines(device);
+    auto q = mx::contiguous(*static_cast<const mx::array*>(q_in.ctx), false, execution);
+    auto k = mx::contiguous(*static_cast<const mx::array*>(k_in.ctx), false, execution);
+    auto v = mx::contiguous(*static_cast<const mx::array*>(v_in.ctx), false, execution);
+    auto mask = mx::contiguous(*static_cast<const mx::array*>(mask_in.ctx), false, execution);
+    auto fast_o = mx::contiguous(*static_cast<const mx::array*>(fast_o_in.ctx), false, execution);
+    auto bad_flag =
+        mx::contiguous(*static_cast<const mx::array*>(bad_flag_in.ctx), false, execution);
+    const auto dt = q.dtype();
+    if (q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || mask.ndim() != 4 ||
+        fast_o.ndim() != 4 || bad_flag.ndim() != 1 || bad_flag.size() != 1 ||
+        (dt != mx::float32 && dt != mx::float16) || k.dtype() != dt || v.dtype() != dt ||
+        mask.dtype() != dt || fast_o.dtype() != dt ||
+        bad_flag.dtype() != mx::uint32 || q.shape(0) != 1 || k.shape(0) != 1 ||
+        v.shape(0) != 1 || mask.shape(0) != 1 || mask.shape(1) != 1 ||
+        k.shape() != v.shape() || fast_o.shape() != q.shape() ||
+        q.shape(2) != mask.shape(2) || k.shape(2) != mask.shape(3) ||
+        q.shape(3) != k.shape(3) || k.shape(1) <= 0 || q.shape(1) <= 0 ||
+        (q.shape(1) % k.shape(1)) != 0 || q.shape(2) <= 0 || k.shape(2) <= 0 ||
+        q.shape(3) <= 0 || q.shape(3) > 512) {
+      throw std::invalid_argument("SparseSdpaNonfinFixup: invalid input tensor contract");
+    }
+    SparseSdpaFixupParams params{
+        static_cast<uint32_t>(q.shape(1)),
+        static_cast<uint32_t>(k.shape(1)),
+        static_cast<uint32_t>(q.shape(2)),
+        static_cast<uint32_t>(k.shape(2)),
+        static_cast<uint32_t>(q.shape(3)),
+        scale,
+    };
+    const auto out_shape = fast_o.shape();
+    mx::array out(
+        out_shape,
+        dt,
+        std::make_shared<SparseSdpaFixupPrim>(execution, params),
+        {std::move(q), std::move(k), std::move(v), std::move(mask), std::move(fast_o),
+         std::move(bad_flag)});
+    store_mlx_array(out_result, std::move(out));
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)out_result; (void)q_in; (void)k_in; (void)v_in; (void)mask_in; (void)fast_o_in;
+  (void)bad_flag_in; (void)scale; (void)stream;
+  write_error(error, error_len, "Sparse SDPA Metal kernels not compiled into this build");
   return 1;
 #endif
 }
