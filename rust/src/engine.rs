@@ -1682,6 +1682,11 @@ impl<'a> TranslationContext<'a> {
         self.path_mark.take()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_trace_enabled_for_test(&mut self, enabled: bool) {
+        self.trace_enabled = enabled;
+    }
+
     #[inline]
     #[allow(dead_code)]
     pub fn stream(&self) -> mlxsys::mlx_stream {

@@ -3839,9 +3839,14 @@ fn fp16_bytes_max_abs_bits(bytes: &[u8]) -> u16 {
 }
 
 /// Returns `true` iff `scale_ref` is an immutable constant FP16 scale tensor whose every element
-/// satisfies `isfinite(s) && |s| <= 1.0`, allowing NAX kernels to fold the scale into the FP16
-/// dequantized weights before `multiply_accumulate` without FP16 overflow or large-scale
-/// cancellation. Result is memoized on `Plan::nax_prescale_facts` with zero GPU sync.
+/// satisfies `isfinite(s) && |s| <= 1.0`, allowing NAX kernels to dequantize weights into FP16
+/// `half((q - 8) * s)` before `multiply_accumulate` and accumulate directly across K-groups in
+/// FP32. This matches the FP16-weight-dequantization + direct-FP32-K-accumulation contract
+/// already used by MLX `quantized_matmul` / `gather_qmm`, guarantees zero FP16 overflow
+/// (`|(-8) * s| <= 8.0`), and keeps weight rounding bounded (`<= 0.5 ULP_fp16(7 * |s|)`).
+/// Dynamic, unowned, non-finite, or `|s| > 1.0` scale tensors return `false` and use per-group
+/// FP32 post-group scaling (`PRESCALE=false`). Result is memoized on `Plan::nax_prescale_facts`
+/// with zero GPU sync.
 pub(crate) fn nax_fp16_scales_prescale_safe(
     ctx: &mut TranslationContext,
     scale_ref: &crate::engine::TensorRef,
@@ -4827,25 +4832,10 @@ pub(crate) fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             && ctx.shape_of(fc2_s_raw) == [256, 2048, 16]
             && ctx.dtype_of(fc1_s_raw) == comp_dt
             && ctx.dtype_of(fc2_s_raw) == comp_dt
-            && qmoe_gather_scales_safe(
-                ctx,
-                &n.inputs[QMOE_IN_FC1_S],
-                bits1,
-                block_size,
-                hidden as i32,
-                65504.0,
-                "fp16",
-            )?
-            && qmoe_gather_scales_safe(
-                ctx,
-                &n.inputs[QMOE_IN_FC2_S],
-                bits2,
-                block_size,
-                inter as i32,
-                65504.0,
-                "fp16",
-            )?
         {
+            // NAX QMoE does not form FP16 `-8 * scale` affine biases; scales outside `|s| <= 1.0`
+            // (including dynamic, `|s| > 8188.0`, or non-finite scales) run exact per-group FP32
+            // post-group scaling (`prescale = false`).
             let fc1_prescale = nax_fp16_scales_prescale_safe(ctx, &n.inputs[QMOE_IN_FC1_S])?;
             let fc2_prescale = nax_fp16_scales_prescale_safe(ctx, &n.inputs[QMOE_IN_FC2_S])?;
             let xc = ctx.astype(x, comp_dt)?;
@@ -6020,5 +6010,270 @@ mod compile_shape_safety_tests {
             !qmoe_gather_scales_safe(&mut ctx, &inf, 4, 32, 2048, f32::INFINITY, "fp16").unwrap()
         );
         assert_eq!(ctx.nax_prescale_fact(&inf), Some(false));
+    }
+
+    #[test]
+    fn qmoe_op_nax_postscale_handles_large_dynamic_and_inf_scales() {
+        use super::{NodeDesc, Src, TranslationContext, mlx, qmoe_op};
+        use crate::engine::{InitData, OutRef, Plan, TensorRef};
+        use crate::host_bytes::HostBytes;
+        use crate::mlx::{Array, Stream};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        const FLOAT16: ort::ONNXTensorElementDataType =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+            return;
+        }
+        ctx.set_trace_enabled_for_test(true);
+
+        let out_ref = |name: &str| OutRef {
+            name: name.to_string(),
+            external: false,
+            ctx_index: 0,
+            otype: FLOAT16,
+        };
+
+        // x: [1, 2048] FP16 with x[0]=0.0625, x[2]=0.03125 so expert 0 produces
+        // inter[0] = silu(0.0625)*0.0625 ≈ 0.002014, inter[1] = silu(0.0625)*0.03125 ≈ 0.001007.
+        let mut x_bits = vec![0u16; 2048];
+        x_bits[0] = half::f16::from_f32(0.0625).to_bits();
+        x_bits[2] = half::f16::from_f32(0.03125).to_bits();
+        let x_arr = ctx.keep(Array::from_data(
+            x_bits.as_ptr().cast(),
+            &[1, 2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        ctx.bind(&out_ref("x"), x_arr);
+
+        // router: [1, 256] FP16 strongly selecting expert 0 (softmax weight ≈ 1.0).
+        let mut r_bits = vec![half::f16::from_f32(-20.0).to_bits(); 256];
+        r_bits[0] = half::f16::from_f32(10.0).to_bits();
+        let r_arr = ctx.keep(Array::from_data(
+            r_bits.as_ptr().cast(),
+            &[1, 256],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        ctx.bind(&out_ref("router"), r_arr);
+
+        // fc1_w: [256, 1024, 1024] uint8 (0x88 => q=8 => 0). Expert 0:
+        //   row 0 (gate[0]): byte 0 = 0x89 (+1 on k=0)
+        //   row 1 (up[0]):   byte 0 = 0x89 (+1 on k=0)
+        //   row 2 (gate[1]): byte 0 = 0x89 (+1 on k=0)
+        //   row 3 (up[1]):   byte 1 = 0x89 (+1 on k=2)
+        let mut fc1_w_bytes = vec![0x88u8; 256 * 1024 * 1024];
+        fc1_w_bytes[0] = 0x89;
+        fc1_w_bytes[1024] = 0x89;
+        fc1_w_bytes[2 * 1024] = 0x89;
+        fc1_w_bytes[3 * 1024 + 1] = 0x89;
+        let fc1_w_arr = ctx.keep(Array::from_data(
+            fc1_w_bytes.as_ptr().cast(),
+            &[256, 1024, 1024],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        ctx.bind(&out_ref("fc1_w"), fc1_w_arr);
+
+        let fc1_s_bits = vec![half::f16::from_f32(1.0).to_bits(); 256 * 1024 * 64];
+        let fc1_s_arr = ctx.keep(Array::from_data(
+            fc1_s_bits.as_ptr().cast(),
+            &[256, 1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        ctx.bind(&out_ref("fc1_s"), fc1_s_arr);
+
+        // fc2_w: [256, 2048, 256] uint8. Expert 0 row 0 byte 0 = 0x79 (+1 on inter[0], -1 on inter[1])
+        // so group 0 has mixed-sign codes with strictly positive dot (inter[0] - inter[1] ≈ 0.001007).
+        let mut fc2_w_bytes = vec![0x88u8; 256 * 2048 * 256];
+        fc2_w_bytes[0] = 0x79;
+        let fc2_w_arr = ctx.keep(Array::from_data(
+            fc2_w_bytes.as_ptr().cast(),
+            &[256, 2048, 256],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        ctx.bind(&out_ref("fc2_w"), fc2_w_arr);
+
+        let inter_ref = |name: &str| TensorRef {
+            name: name.to_string(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let absent_ref = || TensorRef {
+            name: String::new(),
+            source: Src::Absent,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let owned_fc2_s_ref = |name: &str, fill_bits: u16| -> TensorRef {
+            let count = 256 * 2048 * 16;
+            let mut raw = Vec::with_capacity(count * 2);
+            let b = fill_bits.to_ne_bytes();
+            for _ in 0..count {
+                raw.extend_from_slice(&b);
+            }
+            let owned = Arc::new(HostBytes::from(raw));
+            let data = owned.as_ptr().cast();
+            TensorRef {
+                name: name.to_string(),
+                source: Src::Initializer,
+                ctx_index: 0,
+                constant: true,
+                shape_const: false,
+                init: Some(InitData {
+                    data,
+                    shape: vec![256, 2048, 16],
+                    dtype: FLOAT16,
+                    count,
+                    owned: Some(owned),
+                }),
+            }
+        };
+
+        let make_node = |fc2_s_ref: TensorRef, out_name: &str| -> NodeDesc {
+            let mut ints = HashMap::new();
+            ints.insert("k".to_string(), 8);
+            ints.insert("expert_weight_bits".to_string(), 4);
+            ints.insert("block_size".to_string(), 32);
+            ints.insert("swiglu_fusion".to_string(), 1);
+            let mut floats = HashMap::new();
+            floats.insert("activation_alpha".to_string(), 1.0);
+            floats.insert("activation_beta".to_string(), 0.0);
+            let mut strings = HashMap::new();
+            strings.insert("activation_type".to_string(), "swiglu".to_string());
+            NodeDesc {
+                node_id: 0,
+                name: out_name.to_string(),
+                op_type: "QMoE".to_string(),
+                domain: "com.microsoft".to_string(),
+                since_version: 1,
+                compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
+                ints,
+                floats,
+                int_arrays: HashMap::new(),
+                float_arrays: HashMap::new(),
+                strings,
+                string_arrays: HashMap::new(),
+                tensors: HashMap::new(),
+                inputs: vec![
+                    inter_ref("x"),
+                    inter_ref("router"),
+                    inter_ref("fc1_w"),
+                    inter_ref("fc1_s"),
+                    absent_ref(),
+                    inter_ref("fc2_w"),
+                    fc2_s_ref,
+                    absent_ref(),
+                ],
+                outputs: vec![out_ref(out_name)],
+                subgraphs: Vec::new(),
+                qdq: None,
+                lut4: None,
+                packed_weight: None,
+                gdn_updates_cols: None,
+            }
+        };
+
+        let eval_out0 = |ctx: &mut TranslationContext, out_name: &str| -> f32 {
+            let out = ctx.resolve(&inter_ref(out_name)).unwrap();
+            let out_f32 = ctx.astype(out, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+            unsafe {
+                assert_eq!(mlx::mlx_array_eval(out_f32), 0);
+                let ptr = mlx::mlx_array_data_float32(out_f32);
+                assert!(!ptr.is_null());
+                *ptr
+            }
+        };
+
+        let g = 0.0625f32;
+        let silu_g = g / (1.0 + (-g).exp());
+        let expected_dot = silu_g * (0.0625 - 0.03125); // ≈ 0.001007
+
+        // Case 1: constant FP16 scale 12000.0 (> 8188.0) -> still dispatches NAX QMoE postscale.
+        let node_large = make_node(
+            owned_fc2_s_ref("fc2_s_large", half::f16::from_f32(12000.0).to_bits()),
+            "out_large",
+        );
+        qmoe_op(&mut ctx, &node_large).unwrap();
+        assert!(matches!(
+            ctx.take_path_mark(),
+            Some(crate::trace::PathMark::Fast("mlx_nax_qwen4_qmoe"))
+        ));
+        let v_large = eval_out0(&mut ctx, "out_large");
+        assert!(
+            v_large.is_finite() && (v_large - expected_dot * 12000.0).abs() < 0.25,
+            "large scale 12000.0: got {v_large}, expected ≈ {}",
+            expected_dot * 12000.0
+        );
+
+        // Case 2: dynamic non-constant fc2_s (Src::Intermediate) -> still dispatches NAX QMoE postscale.
+        let dyn_s_bits = vec![half::f16::from_f32(1.0).to_bits(); 256 * 2048 * 16];
+        let dyn_s_arr = ctx.keep(Array::from_data(
+            dyn_s_bits.as_ptr().cast(),
+            &[256, 2048, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        ctx.bind(&out_ref("fc2_s_dyn"), dyn_s_arr);
+        let node_dyn = make_node(inter_ref("fc2_s_dyn"), "out_dyn");
+        qmoe_op(&mut ctx, &node_dyn).unwrap();
+        assert!(matches!(
+            ctx.take_path_mark(),
+            Some(crate::trace::PathMark::Fast("mlx_nax_qwen4_qmoe"))
+        ));
+        let v_dyn = eval_out0(&mut ctx, "out_dyn");
+        assert!(
+            (v_dyn - expected_dot).abs() < 1e-4,
+            "dynamic scale 1.0: got {v_dyn}, expected ≈ {expected_dot}"
+        );
+
+        // Case 3: +Inf scale on group 0 (finite 1.0 on groups 1..15 so zero-dot groups stay 0)
+        // with mixed-sign codes (+1, -1) and positive dot -> exact FP32 post-group scaling yields
+        // +Inf (NOT NaN, which dequant-then-matmul or prescale would produce via +Inf + -Inf).
+        let mut inf_raw = Vec::with_capacity(256 * 2048 * 16 * 2);
+        let one_b = half::f16::from_f32(1.0).to_bits().to_ne_bytes();
+        for _ in 0..(256 * 2048 * 16) {
+            inf_raw.extend_from_slice(&one_b);
+        }
+        inf_raw[0..2].copy_from_slice(&0x7c00u16.to_ne_bytes());
+        let inf_owned = Arc::new(HostBytes::from(inf_raw));
+        let inf_ref = TensorRef {
+            name: "fc2_s_inf".to_string(),
+            source: Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: false,
+            init: Some(InitData {
+                data: inf_owned.as_ptr().cast(),
+                shape: vec![256, 2048, 16],
+                dtype: FLOAT16,
+                count: 256 * 2048 * 16,
+                owned: Some(inf_owned),
+            }),
+        };
+        let node_inf = make_node(inf_ref, "out_inf");
+        qmoe_op(&mut ctx, &node_inf).unwrap();
+        assert!(matches!(
+            ctx.take_path_mark(),
+            Some(crate::trace::PathMark::Fast("mlx_nax_qwen4_qmoe"))
+        ));
+        let v_inf = eval_out0(&mut ctx, "out_inf");
+        assert!(
+            v_inf.is_infinite() && v_inf.is_sign_positive(),
+            "+Inf scale with positive mixed-sign dot must yield +Inf, got {v_inf}"
+        );
     }
 }
