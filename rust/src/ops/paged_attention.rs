@@ -327,8 +327,6 @@ fn vector_with_gqa4_d128(
         && matches!(heads / kv_heads, 4 | 8)
         && (4..=16).contains(&queries)
         && effective_len <= 4096
-        && scale.is_finite()
-        && scale.abs() <= 1e6
         && [arrays[0], arrays[1], arrays[2], arrays[4], arrays[5]]
             .iter()
             .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)
@@ -365,6 +363,7 @@ fn vector_with_gqa4_d128(
         maximum[g] = -INFINITY;
         sum[g] = 0.0f;
     }
+    bool had_nonfin_v = false;
     for (int i = start + int(partition); i < total; i += PARTITIONS) {
         size_t offset = 0;
         int slot = -1;
@@ -385,6 +384,7 @@ fn vector_with_gqa4_d128(
             !patched ? (keys + offset) : (new_key + n_off)));
         const float4 kv_v = float4(*reinterpret_cast<const device half4*>(
             !patched ? (values + offset) : (new_value + n_off)));
+        if (!all(isfinite(kv_v))) had_nonfin_v = true;
 #pragma unroll
         for (int g = 0; g < H_GROUP; ++g) {
             const float score = simd_sum(dot(q[g], kv_k));
@@ -411,7 +411,14 @@ fn vector_with_gqa4_d128(
         }
     }
     threadgroup float4 states[PARTITIONS][32];
-    threadgroup float maxima[PARTITIONS], sums[PARTITIONS], factors[PARTITIONS], mass;
+    threadgroup float maxima[PARTITIONS], sums[PARTITIONS], factors[PARTITIONS], mass, peak_tg;
+    threadgroup uint nonfin_v_part[PARTITIONS];
+    if (lane == 0) nonfin_v_part[partition] = 0u;
+    if (simd_any(had_nonfin_v) && lane == 0) nonfin_v_part[partition] = 1u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool row_has_nonfin_v =
+        (nonfin_v_part[0] | nonfin_v_part[1] | nonfin_v_part[2] | nonfin_v_part[3] |
+         nonfin_v_part[4] | nonfin_v_part[5] | nonfin_v_part[6] | nonfin_v_part[7]) != 0u;
 #pragma unroll
     for (int g = 0; g < H_GROUP; ++g) {
         if (g > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -429,9 +436,46 @@ fn vector_with_gqa4_d128(
             const float factor = active ? fast::exp(part_max - peak) : 0.0f;
             const float total_s = simd_sum(active ? sums[lane] * factor : 0.0f);
             if (lane < PARTITIONS) factors[lane] = factor;
-            if (lane == 0) mass = total_s;
+            if (lane == 0) {
+                mass = total_s;
+                peak_tg = peak;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (row_has_nonfin_v) {
+            // Replay PV directly against the global peak so chained online rescalings cannot
+            // preserve an Inf whose final FP32 softmax weight underflows to 0.0f (0 * Inf = NaN).
+            const float pk = peak_tg;
+            float4 o_exact = float4(0.0f);
+            for (int i = start + int(partition); i < total; i += PARTITIONS) {
+                size_t offset = 0;
+                int slot = -1;
+                if (i < past) {
+                    int physical = table[batch * max_blocks + i / BLOCK];
+                    slot = physical * BLOCK + i % BLOCK;
+                    offset = (size_t(slot) * KV + kh) * 128 + d;
+                }
+                int source_row = i - past;
+                if (i < past && has_patches) {
+                    for (int j = 0; j < n_patches; ++j) {
+                        if (patch_slots[j] >= 0 && slot == patch_slots[j]) source_row = j;
+                    }
+                }
+                const bool patched = source_row >= 0;
+                const size_t n_off = patched ? ((kh * nq + source_row) * 128 + d) : 0;
+                const float4 kv_k = float4(*reinterpret_cast<const device half4*>(
+                    !patched ? (keys + offset) : (new_key + n_off)));
+                const float4 kv_v = float4(*reinterpret_cast<const device half4*>(
+                    !patched ? (values + offset) : (new_value + n_off)));
+                const float score = simd_sum(dot(q[g], kv_k));
+                const float w = (isnan(score) || isnan(pk)) ? NAN
+                    : (score == -INFINITY ? 0.0f : fast::exp(score - pk));
+                o_exact += w * kv_v;
+            }
+            states[partition][d >> 2] = o_exact;
+            if (partition == 0 && lane < PARTITIONS) factors[lane] = 1.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (partition < 4) {
             const uint col = partition * 32 + lane;
             float value = 0.0f;
@@ -10217,6 +10261,138 @@ mod tests {
                                 "causal={causal} h={h} r={r} d={d_i}: expected 0.0 for finite V, got {}",
                                 got[idx]
                             );
+                            assert_eq!(got[idx], got_def[idx]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_gqa4_d128_chained_rescale_underflow_zero_times_inf_matches_default() {
+        let Some(stream) = GpuStream::new() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = make_gpu_ctx(&mut plan, &stream);
+        if !super::gpu_stream(&ctx).unwrap() {
+            return;
+        }
+        let heads = 16i32;
+        let kv_heads = 4i32;
+        let head = 128i32;
+        let block = 16i32;
+        let num_pages = 2i32;
+        let past = 16i32;
+        let nq = 4i32;
+        let max_blocks = 2i32;
+        let scale = 1.0_f32;
+
+        // Partition 0 visits tokens 0 (-120), 8 (-60), 16 (0). Each online rescale factor
+        // exp(-60) is nonzero in FP32, but the final weight exp(-120) underflows to 0.0,
+        // so V[token 0, d=0] = +Inf must yield NaN (0 * Inf = NaN), not +Inf.
+        let mut q_host = vec![0.0_f32; (heads * nq * head) as usize];
+        for h in 0..heads as usize {
+            for r in 0..nq as usize {
+                q_host[(h * nq as usize + r) * head as usize] = 1.0;
+            }
+        }
+        let k_shape = [num_pages, block, kv_heads, head];
+        let mut k_host = vec![0.0_f32; k_shape.iter().map(|&x| x as usize).product()];
+        for t in 0..past as usize {
+            let val = if t == 8 { -60.0_f32 } else { -120.0_f32 };
+            for kh in 0..kv_heads as usize {
+                k_host[(t * kv_heads as usize + kh) * head as usize] = val;
+            }
+        }
+        let nk_host = vec![0.0_f32; (kv_heads * nq * head) as usize];
+
+        let mut v_host = vec![0.0_f32; k_shape.iter().map(|&x| x as usize).product()];
+        for kh in 0..kv_heads as usize {
+            v_host[kh * head as usize] = f32::INFINITY;
+        }
+        let nv_host = vec![0.0_f32; (kv_heads * nq * head) as usize];
+
+        let to_f16 = |ctx: &mut TranslationContext, data: &[f32], shape: &[i32]| {
+            let a = f32_array(ctx, data, shape);
+            ctx.astype(a, mlx::mlx_dtype__MLX_FLOAT16).unwrap()
+        };
+        let query = to_f16(&mut ctx, &q_host, &[1, heads, nq, head]);
+        let keys = to_f16(&mut ctx, &k_host, &k_shape);
+        let values = to_f16(&mut ctx, &v_host, &k_shape);
+        let new_key = to_f16(&mut ctx, &nk_host, &[1, kv_heads, nq, head]);
+        let new_value = to_f16(&mut ctx, &nv_host, &[1, kv_heads, nq, head]);
+        let table = i32_array(&mut ctx, &[0, 1], &[1, max_blocks]);
+        let mut pos = vec![past, nq, max_blocks, 0, 0];
+        pos.extend(std::iter::repeat_n(-1, nq as usize));
+        let position = i32_array(&mut ctx, &pos, &[pos.len() as i32]);
+        let arrays = [query, keys, values, table, new_key, new_value, position];
+
+        for &causal in &[false, true] {
+            let out_fused = super::vector_with_gqa4_d128(
+                &mut ctx,
+                &arrays,
+                heads,
+                kv_heads,
+                head,
+                block,
+                max_blocks,
+                0,
+                nq,
+                past + nq,
+                causal,
+                -1,
+                scale,
+                true,
+            )
+            .unwrap();
+            let out_default = super::vector_with_gqa4_d128(
+                &mut ctx,
+                &arrays,
+                heads,
+                kv_heads,
+                head,
+                block,
+                max_blocks,
+                0,
+                nq,
+                past + nq,
+                causal,
+                -1,
+                scale,
+                false,
+            )
+            .unwrap();
+            let fused_cast = ctx.astype(out_fused, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+            let fused_f32 = ctx.contiguous(fused_cast).unwrap();
+            let def_cast = ctx
+                .astype(out_default, mlx::mlx_dtype__MLX_FLOAT32)
+                .unwrap();
+            let def_f32 = ctx.contiguous(def_cast).unwrap();
+            let mut all = VectorArray::new();
+            all.append(fused_f32);
+            all.append(def_f32);
+            crate::mlx::eval(&all).unwrap();
+
+            let len = (heads * nq * head) as usize;
+            let got =
+                unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(fused_f32), len) };
+            let got_def =
+                unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(def_f32), len) };
+            for h in 0..heads as usize {
+                for r in 0..nq as usize {
+                    for d_i in 0..head as usize {
+                        let idx = (h * nq as usize + r) * head as usize + d_i;
+                        if d_i == 0 {
+                            assert!(
+                                got[idx].is_nan() && got_def[idx].is_nan(),
+                                "causal={causal} h={h} r={r} d=0: expected NaN for underflowed 0 * Inf, got fused={} default={}",
+                                got[idx],
+                                got_def[idx]
+                            );
+                        } else {
+                            assert_eq!(got[idx], 0.0);
                             assert_eq!(got[idx], got_def[idx]);
                         }
                     }
