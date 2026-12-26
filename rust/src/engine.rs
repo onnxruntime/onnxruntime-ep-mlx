@@ -15,9 +15,9 @@ fn parse_stream_qmoe_every(raw: Option<&str>) -> usize {
 
 /// Returns the number of `QMoE` nodes between mid-partition asynchronous MLX flushes during
 /// full-partition eager decode (`0` disables streaming). Defaults to `20`, keeping peak memory
-/// bounded on large unsplit `QMoE` clusters (for example, 20-22 layer MoE decoders below the
-/// automatic layer-partition threshold or runs with `ONNXRUNTIME_EP_MLX_LAYER_PARTITIONS=0`).
-fn stream_qmoe_every() -> usize {
+/// bounded on large unsplit `QMoE` clusters without introducing ORT host synchronization barriers
+/// between layer partitions.
+pub(crate) fn stream_qmoe_every() -> usize {
     static STREAM_QMOE_EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *STREAM_QMOE_EVERY.get_or_init(|| {
         parse_stream_qmoe_every(

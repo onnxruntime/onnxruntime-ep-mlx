@@ -417,11 +417,26 @@ pub(crate) unsafe fn get_capability(
                 Err(st) => return st,
             }
         };
+        let stream_qmoe_every = crate::engine::stream_qmoe_every();
+        let supported_qmoe_nodes = node_order
+            .iter()
+            .zip(&supported)
+            .filter(|&(&node, &is_supported)| {
+                is_supported
+                    && snapshot
+                        .nodes
+                        .get(&node)
+                        .is_some_and(|m| m.domain == "com.microsoft" && m.op_type == "QMoE")
+            })
+            .count();
+        let qmoe_streaming_active =
+            stream_qmoe_every > 0 && supported_qmoe_nodes >= stream_qmoe_every;
         let layer_partition_span = select_layer_partition_span(
             std::env::var("ONNXRUNTIME_EP_MLX_LAYER_PARTITIONS")
                 .ok()
                 .as_deref(),
             layer_boundary_outputs.len(),
+            qmoe_streaming_active,
         );
         clusters = match layer_partition_span {
             Some(span) => split_annotated_layer_clusters(
@@ -700,12 +715,15 @@ fn packed_ssm_partition_class(
     }
 }
 
-fn select_layer_partition_span(value: Option<&str>, layer_count: usize) -> Option<usize> {
+fn select_layer_partition_span(
+    value: Option<&str>,
+    layer_count: usize,
+    qmoe_streaming_active: bool,
+) -> Option<usize> {
     match value.map(str::trim) {
         Some("0" | "off" | "false") => None,
-        Some("" | "auto") | None => {
-            (layer_count >= 23).then(|| layer_count.div_ceil(7).clamp(4, 8))
-        }
+        Some("" | "auto") | None => (!qmoe_streaming_active && layer_count >= 23)
+            .then(|| layer_count.div_ceil(7).clamp(4, 8)),
         Some(value) => value.parse::<usize>().ok().filter(|&span| span > 0),
     }
 }
@@ -978,18 +996,29 @@ mod tests {
 
     #[test]
     fn auto_layer_partition_span_scales_with_decoder_size() {
-        assert_eq!(select_layer_partition_span(None, 16), None);
-        assert_eq!(select_layer_partition_span(None, 23), Some(4));
-        assert_eq!(select_layer_partition_span(None, 24), Some(4));
-        assert_eq!(select_layer_partition_span(None, 52), Some(8));
-        assert_eq!(select_layer_partition_span(Some("auto"), 80), Some(8));
+        assert_eq!(select_layer_partition_span(None, 16, false), None);
+        assert_eq!(select_layer_partition_span(None, 23, false), Some(4));
+        assert_eq!(select_layer_partition_span(None, 24, false), Some(4));
+        assert_eq!(select_layer_partition_span(None, 52, false), Some(8));
+        assert_eq!(
+            select_layer_partition_span(Some("auto"), 80, false),
+            Some(8)
+        );
+        // When mid-partition QMoE streaming is active, auto mode keeps the decoder
+        // unsplit to avoid ORT host sync barriers between partitions.
+        assert_eq!(select_layer_partition_span(None, 40, true), None);
+        assert_eq!(select_layer_partition_span(Some("auto"), 52, true), None);
     }
 
     #[test]
     fn layer_partition_span_accepts_overrides() {
-        assert_eq!(select_layer_partition_span(Some("0"), 52), None);
-        assert_eq!(select_layer_partition_span(Some("off"), 52), None);
-        assert_eq!(select_layer_partition_span(Some("5"), 52), Some(5));
-        assert_eq!(select_layer_partition_span(Some("invalid"), 52), None);
+        assert_eq!(select_layer_partition_span(Some("0"), 52, false), None);
+        assert_eq!(select_layer_partition_span(Some("off"), 52, false), None);
+        assert_eq!(select_layer_partition_span(Some("5"), 52, false), Some(5));
+        assert_eq!(select_layer_partition_span(Some("5"), 40, true), Some(5));
+        assert_eq!(
+            select_layer_partition_span(Some("invalid"), 52, false),
+            None
+        );
     }
 }

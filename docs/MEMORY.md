@@ -138,12 +138,13 @@ or the need for a device-appropriate residency budget.
 
 Large mixture-of-experts models can accumulate many live intermediate tensors
 across consecutive `QMoE` layers during full-partition eager decode. By default
-the EP asynchronously flushes and prunes completed intermediates every `20`
+the EP keeps `QMoE` decoders unsplit (deferring automatic layer partitioning)
+and asynchronously flushes and prunes completed intermediates every `20`
 `QMoE` nodes during full-partition eager decode when a single partition holds at
-least 128 nodes and at least `20` `QMoE` nodes with more than 32 nodes remaining
-(for example, 20-22 layer MoE decoders below the automatic layer-partition
-threshold, or larger models run with `ONNXRUNTIME_EP_MLX_LAYER_PARTITIONS=0`).
-Set `ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY=<N>` to override the cadence (`0`
-disables streaming). Streaming is skipped during compiled-closure tracing and
-partial regional-schedule slices so mid-translation flushes cannot interfere
-with capture or aliasing.
+least 128 nodes and at least `20` `QMoE` nodes with more than 32 nodes remaining,
+bounding peak memory without introducing ORT host synchronization barriers
+between partitions. Set `ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY=<N>` to override
+the cadence (`0` disables streaming and re-enables automatic layer partitioning).
+Streaming is skipped during compiled-closure tracing and partial
+regional-schedule slices so mid-translation flushes cannot interfere with
+capture or aliasing.
