@@ -64,12 +64,14 @@ For non-streaming decoders with at least 23 layers, the EP chooses groups of 4-8
 layers, targeting about seven partitions, and keeps trailing post-layer nodes
 (such as the final `RMSNorm` and `lm_head`) inside the last partition rather
 than splitting off a tiny tail partition when the boundary count is a multiple
-of the group size. When mid-partition `QMoE` streaming is active
-(`ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY`, default `20`, with at least as many
-supported `QMoE` nodes), automatic layer partitioning is skipped so eager decode
-stays in one partition without ORT host synchronization barriers. Override the
-group size explicitly with `ONNXRUNTIME_EP_MLX_LAYER_PARTITIONS=<layers>`; use
-`0` or `off` to disable partitioning.
+of the group size. When mid-partition `QMoE` streaming is eligible for an eager
+cluster (`ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY`, default `20`, at least 128
+nodes in the cluster, and the `N`-th supported `QMoE` node leaving more than 32
+trailing nodes), automatic layer partitioning is skipped for that cluster so
+eager execution stays in one partition without ORT host synchronization
+barriers. Override the group size explicitly with
+`ONNXRUNTIME_EP_MLX_LAYER_PARTITIONS=<layers>`; use `0` or `off` to disable
+partitioning.
 
 For fully claimed decoders with at least eight singleton-padded
 `GroupQueryAttention` nodes and no other eager boundaries, the EP also compares

@@ -137,14 +137,14 @@ or the need for a device-appropriate residency budget.
 ## Streaming `QMoE` layer evaluation
 
 Large mixture-of-experts models can accumulate many live intermediate tensors
-across consecutive `QMoE` layers during full-partition eager decode. By default
-the EP keeps `QMoE` decoders unsplit (deferring automatic layer partitioning)
-and asynchronously flushes and prunes completed intermediates every `20`
-`QMoE` nodes during full-partition eager decode when a single partition holds at
-least 128 nodes and at least `20` `QMoE` nodes with more than 32 nodes remaining,
-bounding peak memory without introducing ORT host synchronization barriers
-between partitions. Set `ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY=<N>` to override
-the cadence (`0` disables streaming and re-enables automatic layer partitioning).
-Streaming is skipped during compiled-closure tracing and partial
-regional-schedule slices so mid-translation flushes cannot interfere with
-capture or aliasing.
+across consecutive `QMoE` layers during full-partition eager execution. By
+default the EP keeps eligible eager `QMoE` clusters unsplit (deferring
+automatic layer partitioning per cluster) and asynchronously flushes and prunes
+completed intermediates every `20` `QMoE` nodes during full-partition eager
+decode and prefill when a single partition holds at least 128 nodes and the
+`20`-th `QMoE` node leaves more than 32 trailing nodes, bounding peak memory
+without introducing ORT host synchronization barriers between partitions. Set
+`ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY=<N>` to override the cadence per session
+(`0` disables streaming and re-enables automatic layer partitioning). Streaming
+is skipped during compiled-closure tracing and partial regional-schedule slices
+so mid-translation flushes cannot interfere with capture or aliasing.
