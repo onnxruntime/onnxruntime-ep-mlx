@@ -10814,7 +10814,8 @@ mod tests {
         let kv = INT8_KV_HEADS as usize;
         let d = INT8_HEAD as usize;
 
-        // Real Qwen3.8 layer-63 KV scale envelope: k_scale <= 0.18061, v_scale <= 0.91289.
+        // Real Qwen3.8 layer-63 KV scale envelope: k_scale <= 0.18061, v_scale <= 0.91289,
+        // and realistic QK-normed query magnitudes (l1_score_bound ~ 450, well above 163.84).
         for (label, nq, past, is_prefill) in [
             ("qwen38_max_vscale_dec", 8, 256, false),
             ("qwen38_max_vscale_pref", 16, 2048, true),
@@ -10823,6 +10824,9 @@ mod tests {
             let mut ctx = make_gpu_ctx(&mut plan, &stream);
             let mut case = Int8Case::new(nq, past, 1905);
             case.scale = 0.0625;
+            for q in &mut case.query_f32 {
+                *q *= 4.0;
+            }
             for kh in 0..kv {
                 for c in 0..d {
                     let frac = (c as f32) / ((d - 1) as f32);
@@ -10859,8 +10863,8 @@ mod tests {
             );
             let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
             let expected = case.reference_fp64();
-            // Output is FP16; at magnitude ~17.4, 0.5 ULP_f16 is 0.0078125.
-            assert_matches_oracle(&actual, &expected, 8e-3, label);
+            // Output is FP16; at magnitude ~32.2, 0.5 ULP_f16 is 0.015625.
+            assert_matches_oracle(&actual, &expected, 1.6e-2, label);
         }
     }
 }

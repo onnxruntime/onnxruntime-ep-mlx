@@ -2698,11 +2698,11 @@ void ort_mlx_int8_dec_prescale_q_fast(
     q_err_l1 += fabs(lo_active ? fma(-float(ql), lo_amax_p2, rems[i]) : rems[i]);
   }
   const float q_err_sum = simd_sum(q_err_l1);
-  // Include both 2-plane quantization error and worst-case FP32 dot-product rounding
-  // across the 8 K=32 NAX tiles (2^-22 * l1_score_bound).
+  // Include both 2-plane quantization error and worst-case FP32 partial-sum rounding
+  // (<= 0.5 * ulp(0.5 * l1_score_bound) = 2^-25 * l1_score_bound) scaled by value range.
   const float qk_err_bound =
-      128.0f * fabs(params.scale) * q_err_sum + 2.3841858e-7f * l1_score_bound;
-  if (!isfinite(qk_err_bound) || (qk_err_bound * 128.0f * max(vs_hi, 1.0f) > 5e-3f)) {
+      128.0f * fabs(params.scale) * q_err_sum + 2.9802322e-8f * l1_score_bound;
+  if (!isfinite(qk_err_bound) || (qk_err_bound * 128.0f * vs_hi > 5e-3f)) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int d = int(lane) + i * 32;
@@ -2804,6 +2804,8 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
   threadgroup float peak_tg[M];
   threadgroup float sum_tg[M];
   threadgroup float lost_tg[M];
+  threadgroup float tile_rem_tg[M];
+  threadgroup float tile_lost_tg[M];
   threadgroup uchar rescale_sg[NSG];
   threadgroup uchar prob_lo_sg[NSG];
 
@@ -2951,6 +2953,7 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
       }
       if (lane == 0) carry_tg[r] = c;
       float lsum = 0.0f;
+      float lrem = 0.0f;
       float llost = 0.0f;
       #pragma unroll
       for (int b = 0; b < BKS; ++b) {
@@ -2962,23 +2965,31 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
         const half ph = half(p);
         const float p_rem = p - float(ph);
         const half pl = half(p_rem);
-        if (pl != half(0)) local_prob_lo = true;
         lsum += p;
+        lrem += fabs(p_rem);
         llost += fabs(p_rem - float(pl));
         sp_tg.prob[r * (2 * BK) + col] = ph;
         sp_tg.prob[r * (2 * BK) + BK + col] = pl;
       }
       const float row_sum = simd_sum(lsum);
+      const float row_rem = simd_sum(lrem);
       const float row_lost = simd_sum(llost);
       if (lane == 0) {
-        sum_tg[r] += row_sum;
-        lost_tg[r] += row_lost;
+        const float new_sum = sum_tg[r] + row_sum;
+        sum_tg[r] = new_sum;
+        tile_rem_tg[r] = row_rem;
+        tile_lost_tg[r] = row_lost;
+        // vs_hi <= 1.0f is enforced by prescale; only run the 2nd PV plane when
+        // skipping prob_lo would push the cumulative row error above 1.5e-3.
+        if (row_rem > 0.0f
+            && ((lost_tg[r] + row_rem) * 128.0f > 1.5e-3f * max(new_sum, 1.0f))) {
+          local_prob_lo = true;
+        }
       }
     }
-    const uint sg_prob_lo = simd_or(local_prob_lo ? 1u : 0u);
     if (lane == 0) {
       rescale_sg[simd] = local_rescale ? uchar(1) : uchar(0);
-      prob_lo_sg[simd] = (sg_prob_lo != 0u) ? uchar(1) : uchar(0);
+      prob_lo_sg[simd] = local_prob_lo ? uchar(1) : uchar(0);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2986,6 +2997,9 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
         | rescale_sg[4] | rescale_sg[5] | rescale_sg[6] | rescale_sg[7]) != uchar(0));
     const bool any_prob_lo = ((prob_lo_sg[0] | prob_lo_sg[1] | prob_lo_sg[2] | prob_lo_sg[3]
         | prob_lo_sg[4] | prob_lo_sg[5] | prob_lo_sg[6] | prob_lo_sg[7]) != uchar(0));
+    if (tid < M) {
+      lost_tg[tid] += any_prob_lo ? tile_lost_tg[tid] : tile_rem_tg[tid];
+    }
     if (any_rescale) {
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
@@ -3019,8 +3033,11 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
               const int8_t v = tok < past
                   ? values[(size_t(row_table[tok / PAGE]) * PAGE + (tok % PAGE)) * KV * D + channel + d]
                   : new_value[size_t(tok - past) * KV * D + channel + d];
-              acc += (float(sp_tg.prob[r * (2 * BK) + k])
-                  + float(sp_tg.prob[r * (2 * BK) + BK + k])) * float(v);
+              const float prob = any_prob_lo
+                  ? (float(sp_tg.prob[r * (2 * BK) + k])
+                      + float(sp_tg.prob[r * (2 * BK) + BK + k]))
+                  : float(sp_tg.prob[r * (2 * BK) + k]);
+              acc += prob * float(v);
             }
             out[i] = acc;
           }
@@ -3307,11 +3324,11 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
     q_err_l1 += fabs(lo_active ? fma(-float(ql), lo_amax_p2, rems[i]) : rems[i]);
   }
   const float q_err_sum = simd_sum(q_err_l1);
-  // Include both 2-plane quantization error and worst-case FP32 dot-product rounding
-  // across the 8 K=32 NAX tiles (2^-22 * l1_score_bound).
+  // Include both 2-plane quantization error and worst-case FP32 partial-sum rounding
+  // (<= 0.5 * ulp(0.5 * l1_score_bound) = 2^-25 * l1_score_bound) scaled by value range.
   const float qk_err_bound =
-      128.0f * fabs(params.scale) * q_err_sum + 2.3841858e-7f * l1_score_bound;
-  if (!isfinite(qk_err_bound) || (qk_err_bound * 128.0f * max(vs_hi, 1.0f) > 5e-3f)) {
+      128.0f * fabs(params.scale) * q_err_sum + 2.9802322e-8f * l1_score_bound;
+  if (!isfinite(qk_err_bound) || (qk_err_bound * 128.0f * vs_hi > 5e-3f)) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int d = int(lane) + i * 32;
@@ -3391,6 +3408,8 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
   threadgroup float peak_tg[BQ];
   threadgroup float sum_tg[BQ];
   threadgroup float lost_tg[BQ];
+  threadgroup float tile_rem_tg[BQ];
+  threadgroup float tile_lost_tg[BQ];
   threadgroup float vs_sg[NSG];
   threadgroup uchar rescale_sg[NSG];
   threadgroup uchar prob_lo_sg[NSG];
@@ -3552,13 +3571,20 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
         const half4 ph4 = half4(pv4);
         const float4 prem4 = pv4 - float4(ph4);
         const half4 pl4 = half4(prem4);
-        if (any(pl4 != half4(0))) local_prob_lo = true;
+        const float4 rem4 = fabs(prem4);
         const float4 err4 = fabs(prem4 - float4(pl4));
         const float row_sum = simd_sum((pv4.x + pv4.y) + (pv4.z + pv4.w));
+        const float row_rem = simd_sum((rem4.x + rem4.y) + (rem4.z + rem4.w));
         const float row_lost = simd_sum((err4.x + err4.y) + (err4.z + err4.w));
         if (lane == 0) {
-          sum_tg[r] += row_sum;
-          lost_tg[r] += row_lost;
+          const float new_sum = sum_tg[r] + row_sum;
+          sum_tg[r] = new_sum;
+          tile_rem_tg[r] = row_rem;
+          tile_lost_tg[r] = row_lost;
+          if (row_rem > 0.0f
+              && ((lost_tg[r] + row_rem) * 128.0f * vs_hi > 1.5e-3f * max(new_sum, 1.0f))) {
+            local_prob_lo = true;
+          }
         }
         reinterpret_cast<threadgroup half4*>(sp_tg.prob + r * 256)[lane] = ph4;
         reinterpret_cast<threadgroup half4*>(sp_tg.prob + r * 256 + BK)[lane] = pl4;
@@ -3595,6 +3621,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
         }
         if (lane == 0) carry_tg[r] = c;
         float lsum = 0.0f;
+        float lrem = 0.0f;
         float llost = 0.0f;
         #pragma unroll
         for (int b = 0; b < BKS; ++b) {
@@ -3606,24 +3633,30 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
           const half ph = half(p);
           const float p_rem = p - float(ph);
           const half pl = half(p_rem);
-          if (pl != half(0)) local_prob_lo = true;
           lsum += p;
+          lrem += fabs(p_rem);
           llost += fabs(p_rem - float(pl));
           sp_tg.prob[r * (2 * BK) + col] = ph;
           sp_tg.prob[r * (2 * BK) + BK + col] = pl;
         }
         const float row_sum = simd_sum(lsum);
+        const float row_rem = simd_sum(lrem);
         const float row_lost = simd_sum(llost);
         if (lane == 0) {
-          sum_tg[r] += row_sum;
-          lost_tg[r] += row_lost;
+          const float new_sum = sum_tg[r] + row_sum;
+          sum_tg[r] = new_sum;
+          tile_rem_tg[r] = row_rem;
+          tile_lost_tg[r] = row_lost;
+          if (row_rem > 0.0f
+              && ((lost_tg[r] + row_rem) * 128.0f * vs_hi > 1.5e-3f * max(new_sum, 1.0f))) {
+            local_prob_lo = true;
+          }
         }
       }
     }
-    const uint sg_prob_lo = simd_or(local_prob_lo ? 1u : 0u);
     if (lane == 0) {
       rescale_sg[simd] = local_rescale ? uchar(1) : uchar(0);
-      prob_lo_sg[simd] = (sg_prob_lo != 0u) ? uchar(1) : uchar(0);
+      prob_lo_sg[simd] = local_prob_lo ? uchar(1) : uchar(0);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3631,6 +3664,9 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
         | rescale_sg[4] | rescale_sg[5] | rescale_sg[6] | rescale_sg[7]) != uchar(0));
     const bool any_prob_lo = ((prob_lo_sg[0] | prob_lo_sg[1] | prob_lo_sg[2] | prob_lo_sg[3]
         | prob_lo_sg[4] | prob_lo_sg[5] | prob_lo_sg[6] | prob_lo_sg[7]) != uchar(0));
+    if (tid < BQ) {
+      lost_tg[tid] += any_prob_lo ? tile_lost_tg[tid] : tile_rem_tg[tid];
+    }
     if (any_rescale) {
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
@@ -3664,8 +3700,11 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
               const int8_t v = tok < past
                   ? values[(size_t(row_table[tok / PAGE]) * PAGE + (tok % PAGE)) * KV * D + channel + d]
                   : new_value[size_t(tok - past) * KV * D + channel + d];
-              acc += (float(sp_tg.prob[r * (2 * BK) + k])
-                  + float(sp_tg.prob[r * (2 * BK) + BK + k])) * float(v);
+              const float prob = any_prob_lo
+                  ? (float(sp_tg.prob[r * (2 * BK) + k])
+                      + float(sp_tg.prob[r * (2 * BK) + BK + k]))
+                  : float(sp_tg.prob[r * (2 * BK) + k]);
+              acc += prob * float(v);
             }
             out[i] = acc;
           }
