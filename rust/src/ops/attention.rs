@@ -4264,6 +4264,18 @@ fn sparse_safe_paged_sdpa_chunk(
     ctx.where_(sees_nan, nan_f, o)
 }
 
+/// Matches MLX 0.32.4 `ScaledDotProductAttention::use_fallback` for `has_arr_mask=true` on NAX
+/// GPUs, selecting only shapes that execute the fused Steel `sdpa_full` kernel (post-dot FP32
+/// scaling and O(nq * head_dim) tiled FlashAttention memory). Vector (`nq <= 8`) and unfused
+/// fallback shapes pre-scale Q before `Q @ K^T` and/or materialize O(H * nq * s_len) score buffers,
+/// so they route directly to the exact FP32 post-dot chunked path.
+fn sparse_sdpa_uses_fused_steel(nq: i32, k_head: i32, q_dt: mlx::mlx_dtype) -> bool {
+    let f16t = mlx::mlx_dtype__MLX_FLOAT16;
+    nq > 8
+        && (matches!(k_head, 64 | 72 | 80 | 96 | 128)
+            || (k_head == 256 && nq >= 1024 && q_dt == f16t))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sparse_safe_paged_sdpa(
     ctx: &mut TranslationContext,
@@ -4278,6 +4290,65 @@ fn sparse_safe_paged_sdpa(
     nq: i32,
     v_head: i32,
 ) -> Result<mlx::mlx_array, MlxError> {
+    let qs = ctx.shape_of(q);
+    let ks = ctx.shape_of(k);
+    let vs = ctx.shape_of(v);
+    let ms = ctx.shape_of(mask);
+    let kh_heads = ks[1];
+    let s_len = ks[2];
+    let k_head = ks[3];
+    let q_dt = ctx.dtype_of(q);
+    let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+    let f16t = mlx::mlx_dtype__MLX_FLOAT16;
+    let fits_u32 = |dims: &[i32]| -> bool {
+        dims.iter()
+            .try_fold(1u64, |acc, &d| {
+                u64::try_from(d).ok().and_then(|v| acc.checked_mul(v))
+            })
+            .is_some_and(|n| n > 0 && n <= u32::MAX as u64)
+    };
+    if head_sink.is_none()
+        && softcap == 0.0
+        && qs.len() == 4
+        && ks.len() == 4
+        && vs.len() == 4
+        && ms.len() == 4
+        && qs[0] == 1
+        && ks[0] == 1
+        && vs[0] == 1
+        && ms[0] == 1
+        && qs[1] == num_heads
+        && qs[2] == nq
+        && qs[3] == k_head
+        && vs == ks
+        && ms[1] == 1
+        && ms[2] == nq
+        && ms[3] == s_len
+        && nq > 0
+        && s_len > 0
+        && k_head == v_head
+        && k_head > 0
+        && k_head <= 512
+        && kh_heads > 0
+        && num_heads % kh_heads == 0
+        && fits_u32(&qs)
+        && fits_u32(&ks)
+        && fits_u32(&ms)
+        && (q_dt == f32t || q_dt == f16t)
+        && ctx.dtype_of(k) == q_dt
+        && ctx.dtype_of(v) == q_dt
+        && ctx.dtype_of(mask) == q_dt
+        && crate::ops::packed_matmul::supports_nax_matmul(ctx)
+        && sparse_sdpa_uses_fused_steel(nq, k_head, q_dt)
+    {
+        let [k_clean, v_clean, bad_flag] =
+            super::paged_attention::sparse_sdpa_sanitize(ctx, q, k, v, mask, scale)?;
+        let fast_o = paged_sdpa(ctx, q, k_clean, v_clean, scale, Some(mask), None, 0.0)?;
+        return super::paged_attention::sparse_sdpa_nonfin_fixup(
+            ctx, q, k, v, mask, fast_o, bad_flag, scale,
+        );
+    }
+
     let neg_inf_s = ctx.scalar_f32(f32::NEG_INFINITY);
     let neg_inf = ctx.astype(neg_inf_s, ctx.dtype_of(mask))?;
     let allowed = ctx.binary(mlx::mlx_greater, mask, neg_inf)?;
@@ -6555,6 +6626,71 @@ mod tests {
         assert!(
             max_err <= 1e-3,
             "non-causal FP16 Steel SDPA drifted from FP32 reference: max_err={max_err}"
+        );
+    }
+
+    #[test]
+    fn sparse_sdpa_uses_fused_steel_matches_mlx_dispatch_and_preserves_post_dot_d192() {
+        let f16 = mlx::mlx_dtype__MLX_FLOAT16;
+        let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+        assert!(super::sparse_sdpa_uses_fused_steel(4096, 128, f16));
+        assert!(super::sparse_sdpa_uses_fused_steel(4096, 256, f16));
+        assert!(!super::sparse_sdpa_uses_fused_steel(8, 128, f16));
+        assert!(!super::sparse_sdpa_uses_fused_steel(512, 256, f16));
+        assert!(!super::sparse_sdpa_uses_fused_steel(2048, 192, f16));
+        assert!(!super::sparse_sdpa_uses_fused_steel(2048, 256, f32t));
+
+        // Regression: D=192 with nq=16 falls back to MLX's unfused Q-prescaling path if sent
+        // through `paged_sdpa`, turning exact dot(Q, K0) = 0 into non-zero error and yielding
+        // 1.0 instead of 1.5. Routing non-Steel shapes to `sparse_safe_paged_sdpa_chunk` keeps
+        // exact FP32 post-dot scaling.
+        crate::mlx::install_error_handler();
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let (h, nq, kv, d) = (1i32, 16i32, 2i32, 192i32);
+        let mut q_v = vec![0.0f32; (h * nq * d) as usize];
+        for r in 0..nq as usize {
+            q_v[r * d as usize] = 48000.0;
+            q_v[r * d as usize + 1] = 16000.0;
+        }
+        let mut k_v = vec![0.0f32; (h * kv * d) as usize];
+        k_v[0] = 16384.0;
+        k_v[1] = -49152.0;
+        let mut v_v = vec![0.0f32; (h * kv * d) as usize];
+        v_v[0] = 1.0;
+        v_v[d as usize] = 2.0;
+        let mask_v = vec![0.0f32; (nq * kv) as usize];
+        let to_f16 = |c: &mut TranslationContext, data: &[f32], shape: &[i32]| {
+            let a = c.keep(Array::from_data(
+                data.as_ptr().cast(),
+                shape,
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            c.astype(a, f16).unwrap()
+        };
+        let q = to_f16(&mut ctx, &q_v, &[1, h, nq, d]);
+        let k = to_f16(&mut ctx, &k_v, &[1, h, kv, d]);
+        let v = to_f16(&mut ctx, &v_v, &[1, h, kv, d]);
+        let mask = to_f16(&mut ctx, &mask_v, &[1, 1, nq, kv]);
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let out =
+            super::sparse_safe_paged_sdpa(&mut ctx, q, k, v, scale, mask, None, 0.0, h, nq, d)
+                .unwrap();
+        let out_f32 = ctx.astype(out, f32t).unwrap();
+        let mut arrs = crate::mlx::VectorArray::new();
+        arrs.append(out_f32);
+        crate::mlx::eval(&arrs).unwrap();
+        let got = unsafe { *mlx::mlx_array_data_float32(out_f32) };
+        assert!(
+            (got - 1.5).abs() < 1e-2,
+            "D=192 post-dot scaling must preserve exact cancellation (expected 1.5, got {got})"
         );
     }
 }

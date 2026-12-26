@@ -94,7 +94,7 @@ inline half4 unpack_packed_int3_u16(ushort nib, half sc) {
 //     on wide shapes (N >= 32768, e.g., gate/up and lm_head).
 // ============================================================================
 
-template <uint KS, uint K_BLK, bool VEC2, bool M_GT_8, bool ALIGNED_N = true>
+template <uint KS, uint K_BLK, bool VEC2, bool M_GT_8, bool ALIGNED_N = true, bool PRESCALE = false>
 kernel void ort_mlx_nax_std_int4_coop(
     const device half* a [[buffer(0)]],
     const device uint* w [[buffer(1)]],
@@ -218,60 +218,98 @@ kernel void ort_mlx_nax_std_int4_coop(
                     ? *reinterpret_cast<const device half4*>(a_hi + k_off + 16u)
                     : half4(0);
 
-                auto tmp0 = op.template get_destination_cooperative_tensor<
-                    metal::remove_addrspace_t<decltype(aa)>,
-                    metal::remove_addrspace_t<decltype(bb)>,
-                    float>();
-#pragma unroll
-                for (uint i = 0; i < 16; ++i) {
-                    tmp0[i] = 0.0f;
-                }
-
-#pragma unroll
-                for (uint i = 0; i < 4; ++i) {
-                    aa[i] = a0[i];
-                    aa[i + 4] = a0_hi[i];
-                }
-#pragma unroll
-                for (uint part = 0; part < 4; ++part) {
-                    const uint r_idx = part * 8u + row;
-                    const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
+                if constexpr (PRESCALE) {
 #pragma unroll
                     for (uint i = 0; i < 4; ++i) {
-                        bb[part * 4 + i] = q[i];
+                        aa[i] = a0[i];
+                        aa[i + 4] = a0_hi[i];
                     }
-                }
-                op.run(aa, bb, tmp0);
+                    half sc_cache[4];
+#pragma unroll
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half sc = smem.stage.s[buf][gg][r_idx];
+                        sc_cache[part] = sc;
+                        const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + k4], sc);
+#pragma unroll
+                        for (uint i = 0; i < 4; ++i) {
+                            bb[part * 4 + i] = q[i];
+                        }
+                    }
+                    op.run(aa, bb, cc0);
 
-#pragma unroll
-                for (uint i = 0; i < 4; ++i) {
-                    aa[i] = a1[i];
-                    aa[i + 4] = a1_hi[i];
-                }
-#pragma unroll
-                for (uint part = 0; part < 4; ++part) {
-                    const uint r_idx = part * 8u + row;
-                    const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
 #pragma unroll
                     for (uint i = 0; i < 4; ++i) {
-                        bb[part * 4 + i] = q[i];
+                        aa[i] = a1[i];
+                        aa[i + 4] = a1_hi[i];
                     }
-                }
-                op.run(aa, bb, tmp0);
-
-                // Post-group FP32 scaling avoids FP16 rounding of `(q - 8) * sc` before
-                // dot-product cancellation.
-                const float4 s_lo = float4(
-                    *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol]));
-                const float4 s_hi = float4(
-                    *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol + 16u]));
 #pragma unroll
-                for (uint i = 0; i < 4; ++i) {
-                    cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
-                    cc0[i + 8] = fma(tmp0[i + 8], s_hi[i], cc0[i + 8]);
-                    if (M_GT_8) {
-                        cc0[i + 4] = fma(tmp0[i + 4], s_lo[i], cc0[i + 4]);
-                        cc0[i + 12] = fma(tmp0[i + 12], s_hi[i], cc0[i + 12]);
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half4 q =
+                            unpack_std_int4_u16(w_u16[r_idx * 8u + 4u + k4], sc_cache[part]);
+#pragma unroll
+                        for (uint i = 0; i < 4; ++i) {
+                            bb[part * 4 + i] = q[i];
+                        }
+                    }
+                    op.run(aa, bb, cc0);
+                } else {
+                    auto tmp0 = op.template get_destination_cooperative_tensor<
+                        metal::remove_addrspace_t<decltype(aa)>,
+                        metal::remove_addrspace_t<decltype(bb)>,
+                        float>();
+#pragma unroll
+                    for (uint i = 0; i < 16; ++i) {
+                        tmp0[i] = 0.0f;
+                    }
+
+#pragma unroll
+                    for (uint i = 0; i < 4; ++i) {
+                        aa[i] = a0[i];
+                        aa[i + 4] = a0_hi[i];
+                    }
+#pragma unroll
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
+#pragma unroll
+                        for (uint i = 0; i < 4; ++i) {
+                            bb[part * 4 + i] = q[i];
+                        }
+                    }
+                    op.run(aa, bb, tmp0);
+
+#pragma unroll
+                    for (uint i = 0; i < 4; ++i) {
+                        aa[i] = a1[i];
+                        aa[i + 4] = a1_hi[i];
+                    }
+#pragma unroll
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
+#pragma unroll
+                        for (uint i = 0; i < 4; ++i) {
+                            bb[part * 4 + i] = q[i];
+                        }
+                    }
+                    op.run(aa, bb, tmp0);
+
+                    // Post-group FP32 scaling avoids FP16 rounding of `(q - 8) * sc` before
+                    // dot-product cancellation.
+                    const float4 s_lo = float4(
+                        *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol]));
+                    const float4 s_hi = float4(*reinterpret_cast<const threadgroup half4*>(
+                        &smem.stage.s[buf][gg][xcol + 16u]));
+#pragma unroll
+                    for (uint i = 0; i < 4; ++i) {
+                        cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
+                        cc0[i + 8] = fma(tmp0[i + 8], s_hi[i], cc0[i + 8]);
+                        if (M_GT_8) {
+                            cc0[i + 4] = fma(tmp0[i + 4], s_lo[i], cc0[i + 4]);
+                            cc0[i + 12] = fma(tmp0[i + 12], s_hi[i], cc0[i + 12]);
+                        }
                     }
                 }
             }
@@ -341,7 +379,11 @@ kernel void ort_mlx_nax_std_int4_coop(
 
 #define INSTANTIATE_COOP_STD_INT4(KS, K_BLK, VEC2, M_GT_8, ALIGNED_N, SUFFIX)                 \
     template [[host_name("ort_mlx_nax_std_int4_coop_" #SUFFIX)]]                              \
-    kernel void ort_mlx_nax_std_int4_coop<KS, K_BLK, VEC2, M_GT_8, ALIGNED_N>(                \
+    kernel void ort_mlx_nax_std_int4_coop<KS, K_BLK, VEC2, M_GT_8, ALIGNED_N, false>(         \
+        const device half*, const device uint*, const device half*, device half*,             \
+        constant NaxMatMulParams&, uint, uint, uint2);                                        \
+    template [[host_name("ort_mlx_nax_std_int4_coop_" #SUFFIX "_prescale")]]                  \
+    kernel void ort_mlx_nax_std_int4_coop<KS, K_BLK, VEC2, M_GT_8, ALIGNED_N, true>(          \
         const device half*, const device uint*, const device half*, device half*,             \
         constant NaxMatMulParams&, uint, uint, uint2)
 
@@ -869,7 +911,7 @@ kernel void ort_qwen4_qmoe_build_tiles(
     }
 }
 
-template <uint BM>
+template <uint BM, bool PRESCALE = false>
 kernel void ort_qwen4_qmoe_nax_fc1_swiglu(
     const device half* a [[buffer(0)]],
     const device uint* w [[buffer(1)]],
@@ -978,105 +1020,182 @@ kernel void ort_qwen4_qmoe_nax_fc1_swiglu(
             reinterpret_cast<const threadgroup ushort*>(&smem.stage.w[buf][gg][0]);
         const size_t k_off = size_t(g + gg) * 32u;
 
-        // Accumulate unscaled integer codes per 32-element group, then scale in FP32 to avoid
-        // FP16 weight-rounding cancellation errors.
-        auto tmp0 = op.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(aa)>,
-            metal::remove_addrspace_t<decltype(bb)>,
-            float>();
-        auto tmp1 = op.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(aa)>,
-            metal::remove_addrspace_t<decltype(bb)>,
-            float>();
+        if constexpr (PRESCALE) {
+            half sc_cache[4];
 #pragma unroll
-        for (uint i = 0u; i < 16u; ++i) {
-            tmp0[i] = 0.0f;
+            for (uint part = 0u; part < 4u; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half sc = smem.stage.s[buf][gg][r_idx];
+                sc_cache[part] = sc;
+                const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + k4], sc);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    bb[part * 4u + i] = q[i];
+                }
+            }
+            {
+                const half4 a0 =
+                    ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off) : half4(0);
+                const half4 a1 =
+                    ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a0[i];
+                    aa[i + 4u] = a1[i];
+                }
+                op.run(aa, bb, cc0);
+            }
             if (has_hi) {
-                tmp1[i] = 0.0f;
+                const half4 a2v =
+                    ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off) : half4(0);
+                const half4 a3v =
+                    ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a2v[i];
+                    aa[i + 4u] = a3v[i];
+                }
+                op.run(aa, bb, cc1);
             }
-        }
 
-        // First 16 elements of the 32-element quantization group.
 #pragma unroll
-        for (uint part = 0u; part < 4u; ++part) {
-            const uint r_idx = part * 8u + row;
-            const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
+            for (uint part = 0u; part < 4u; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + 4u + k4], sc_cache[part]);
 #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                bb[part * 4u + i] = q[i];
+                for (uint i = 0u; i < 4u; ++i) {
+                    bb[part * 4u + i] = q[i];
+                }
             }
-        }
-        {
-            const half4 a0 = ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off) : half4(0);
-            const half4 a1 = ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off) : half4(0);
+            {
+                const half4 a0 =
+                    ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off + 16u) : half4(0);
+                const half4 a1 =
+                    ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off + 16u) : half4(0);
 #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                aa[i] = a0[i];
-                aa[i + 4u] = a1[i];
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a0[i];
+                    aa[i + 4u] = a1[i];
+                }
+                op.run(aa, bb, cc0);
             }
-            op.run(aa, bb, tmp0);
-        }
-        if (has_hi) {
-            const half4 a2v = ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off) : half4(0);
-            const half4 a3v = ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off) : half4(0);
-#pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                aa[i] = a2v[i];
-                aa[i + 4u] = a3v[i];
-            }
-            op.run(aa, bb, tmp1);
-        }
-
-        // Second 16 elements of the 32-element quantization group.
-#pragma unroll
-        for (uint part = 0u; part < 4u; ++part) {
-            const uint r_idx = part * 8u + row;
-            const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
-#pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                bb[part * 4u + i] = q[i];
-            }
-        }
-        {
-            const half4 a0 =
-                ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off + 16u) : half4(0);
-            const half4 a1 =
-                ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off + 16u) : half4(0);
-#pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                aa[i] = a0[i];
-                aa[i + 4u] = a1[i];
-            }
-            op.run(aa, bb, tmp0);
-        }
-        if (has_hi) {
-            const half4 a2v =
-                ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off + 16u) : half4(0);
-            const half4 a3v =
-                ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off + 16u) : half4(0);
-#pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                aa[i] = a2v[i];
-                aa[i + 4u] = a3v[i];
-            }
-            op.run(aa, bb, tmp1);
-        }
-
-        const float4 s_lo = float4(
-            *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol]));
-        const float4 s_hi = float4(
-            *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol + 16u]));
-#pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
-            cc0[i + 4u] = fma(tmp0[i + 4u], s_lo[i], cc0[i + 4u]);
-            cc0[i + 8u] = fma(tmp0[i + 8u], s_hi[i], cc0[i + 8u]);
-            cc0[i + 12u] = fma(tmp0[i + 12u], s_hi[i], cc0[i + 12u]);
             if (has_hi) {
-                cc1[i] = fma(tmp1[i], s_lo[i], cc1[i]);
-                cc1[i + 4u] = fma(tmp1[i + 4u], s_lo[i], cc1[i + 4u]);
-                cc1[i + 8u] = fma(tmp1[i + 8u], s_hi[i], cc1[i + 8u]);
-                cc1[i + 12u] = fma(tmp1[i + 12u], s_hi[i], cc1[i + 12u]);
+                const half4 a2v =
+                    ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off + 16u) : half4(0);
+                const half4 a3v =
+                    ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off + 16u) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a2v[i];
+                    aa[i + 4u] = a3v[i];
+                }
+                op.run(aa, bb, cc1);
+            }
+        } else {
+            // Accumulate unscaled integer codes per 32-element group, then scale in FP32 to avoid
+            // FP16 weight-rounding cancellation errors.
+            auto tmp0 = op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(aa)>,
+                metal::remove_addrspace_t<decltype(bb)>,
+                float>();
+            auto tmp1 = op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(aa)>,
+                metal::remove_addrspace_t<decltype(bb)>,
+                float>();
+#pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {
+                tmp0[i] = 0.0f;
+                if (has_hi) {
+                    tmp1[i] = 0.0f;
+                }
+            }
+
+            // First 16 elements of the 32-element quantization group.
+#pragma unroll
+            for (uint part = 0u; part < 4u; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    bb[part * 4u + i] = q[i];
+                }
+            }
+            {
+                const half4 a0 =
+                    ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off) : half4(0);
+                const half4 a1 =
+                    ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a0[i];
+                    aa[i + 4u] = a1[i];
+                }
+                op.run(aa, bb, tmp0);
+            }
+            if (has_hi) {
+                const half4 a2v =
+                    ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off) : half4(0);
+                const half4 a3v =
+                    ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a2v[i];
+                    aa[i + 4u] = a3v[i];
+                }
+                op.run(aa, bb, tmp1);
+            }
+
+            // Second 16 elements of the 32-element quantization group.
+#pragma unroll
+            for (uint part = 0u; part < 4u; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    bb[part * 4u + i] = q[i];
+                }
+            }
+            {
+                const half4 a0 =
+                    ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off + 16u) : half4(0);
+                const half4 a1 =
+                    ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off + 16u) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a0[i];
+                    aa[i + 4u] = a1[i];
+                }
+                op.run(aa, bb, tmp0);
+            }
+            if (has_hi) {
+                const half4 a2v =
+                    ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off + 16u) : half4(0);
+                const half4 a3v =
+                    ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off + 16u) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a2v[i];
+                    aa[i + 4u] = a3v[i];
+                }
+                op.run(aa, bb, tmp1);
+            }
+
+            const float4 s_lo = float4(
+                *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol]));
+            const float4 s_hi = float4(
+                *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol + 16u]));
+#pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
+                cc0[i + 4u] = fma(tmp0[i + 4u], s_lo[i], cc0[i + 4u]);
+                cc0[i + 8u] = fma(tmp0[i + 8u], s_hi[i], cc0[i + 8u]);
+                cc0[i + 12u] = fma(tmp0[i + 12u], s_hi[i], cc0[i + 12u]);
+                if (has_hi) {
+                    cc1[i] = fma(tmp1[i], s_lo[i], cc1[i]);
+                    cc1[i + 4u] = fma(tmp1[i + 4u], s_lo[i], cc1[i + 4u]);
+                    cc1[i + 8u] = fma(tmp1[i + 8u], s_hi[i], cc1[i + 8u]);
+                    cc1[i + 12u] = fma(tmp1[i + 12u], s_hi[i], cc1[i + 12u]);
+                }
             }
         }
 
@@ -1172,7 +1291,7 @@ kernel void ort_qwen4_qmoe_nax_fc1_swiglu(
     }
 }
 
-template <uint BM>
+template <uint BM, bool PRESCALE = false>
 kernel void ort_qwen4_qmoe_nax_fc2_weighted(
     const device half* a2 [[buffer(0)]],
     const device uint* w [[buffer(1)]],
@@ -1278,101 +1397,178 @@ kernel void ort_qwen4_qmoe_nax_fc2_weighted(
             reinterpret_cast<const threadgroup ushort*>(&smem.stage.w[buf][gg][0]);
         const size_t k_off = size_t(g + gg) * 32u;
 
-        auto tmp0 = op.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(aa)>,
-            metal::remove_addrspace_t<decltype(bb)>,
-            float>();
-        auto tmp1 = op.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(aa)>,
-            metal::remove_addrspace_t<decltype(bb)>,
-            float>();
+        if constexpr (PRESCALE) {
+            half sc_cache[4];
 #pragma unroll
-        for (uint i = 0u; i < 16u; ++i) {
-            tmp0[i] = 0.0f;
+            for (uint part = 0u; part < 4u; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half sc = smem.stage.s[buf][gg][r_idx];
+                sc_cache[part] = sc;
+                const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + k4], sc);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    bb[part * 4u + i] = q[i];
+                }
+            }
+            {
+                const half4 a0 =
+                    ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off) : half4(0);
+                const half4 a1 =
+                    ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a0[i];
+                    aa[i + 4u] = a1[i];
+                }
+                op.run(aa, bb, cc0);
+            }
             if (has_hi) {
-                tmp1[i] = 0.0f;
+                const half4 a2v =
+                    ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off) : half4(0);
+                const half4 a3v =
+                    ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a2v[i];
+                    aa[i + 4u] = a3v[i];
+                }
+                op.run(aa, bb, cc1);
             }
-        }
 
 #pragma unroll
-        for (uint part = 0u; part < 4u; ++part) {
-            const uint r_idx = part * 8u + row;
-            const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
+            for (uint part = 0u; part < 4u; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + 4u + k4], sc_cache[part]);
 #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                bb[part * 4u + i] = q[i];
+                for (uint i = 0u; i < 4u; ++i) {
+                    bb[part * 4u + i] = q[i];
+                }
             }
-        }
-        {
-            const half4 a0 = ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off) : half4(0);
-            const half4 a1 = ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off) : half4(0);
+            {
+                const half4 a0 =
+                    ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off + 16u) : half4(0);
+                const half4 a1 =
+                    ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off + 16u) : half4(0);
 #pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                aa[i] = a0[i];
-                aa[i + 4u] = a1[i];
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a0[i];
+                    aa[i + 4u] = a1[i];
+                }
+                op.run(aa, bb, cc0);
             }
-            op.run(aa, bb, tmp0);
-        }
-        if (has_hi) {
-            const half4 a2v = ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off) : half4(0);
-            const half4 a3v = ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off) : half4(0);
-#pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                aa[i] = a2v[i];
-                aa[i + 4u] = a3v[i];
-            }
-            op.run(aa, bb, tmp1);
-        }
-
-#pragma unroll
-        for (uint part = 0u; part < 4u; ++part) {
-            const uint r_idx = part * 8u + row;
-            const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
-#pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                bb[part * 4u + i] = q[i];
-            }
-        }
-        {
-            const half4 a0 =
-                ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off + 16u) : half4(0);
-            const half4 a1 =
-                ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off + 16u) : half4(0);
-#pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                aa[i] = a0[i];
-                aa[i + 4u] = a1[i];
-            }
-            op.run(aa, bb, tmp0);
-        }
-        if (has_hi) {
-            const half4 a2v =
-                ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off + 16u) : half4(0);
-            const half4 a3v =
-                ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off + 16u) : half4(0);
-#pragma unroll
-            for (uint i = 0u; i < 4u; ++i) {
-                aa[i] = a2v[i];
-                aa[i + 4u] = a3v[i];
-            }
-            op.run(aa, bb, tmp1);
-        }
-
-        const float4 s_lo = float4(
-            *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol]));
-        const float4 s_hi = float4(
-            *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol + 16u]));
-#pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
-            cc0[i + 4u] = fma(tmp0[i + 4u], s_lo[i], cc0[i + 4u]);
-            cc0[i + 8u] = fma(tmp0[i + 8u], s_hi[i], cc0[i + 8u]);
-            cc0[i + 12u] = fma(tmp0[i + 12u], s_hi[i], cc0[i + 12u]);
             if (has_hi) {
-                cc1[i] = fma(tmp1[i], s_lo[i], cc1[i]);
-                cc1[i + 4u] = fma(tmp1[i + 4u], s_lo[i], cc1[i + 4u]);
-                cc1[i + 8u] = fma(tmp1[i + 8u], s_hi[i], cc1[i + 8u]);
-                cc1[i + 12u] = fma(tmp1[i + 12u], s_hi[i], cc1[i + 12u]);
+                const half4 a2v =
+                    ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off + 16u) : half4(0);
+                const half4 a3v =
+                    ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off + 16u) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a2v[i];
+                    aa[i + 4u] = a3v[i];
+                }
+                op.run(aa, bb, cc1);
+            }
+        } else {
+            auto tmp0 = op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(aa)>,
+                metal::remove_addrspace_t<decltype(bb)>,
+                float>();
+            auto tmp1 = op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(aa)>,
+                metal::remove_addrspace_t<decltype(bb)>,
+                float>();
+#pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {
+                tmp0[i] = 0.0f;
+                if (has_hi) {
+                    tmp1[i] = 0.0f;
+                }
+            }
+
+#pragma unroll
+            for (uint part = 0u; part < 4u; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    bb[part * 4u + i] = q[i];
+                }
+            }
+            {
+                const half4 a0 =
+                    ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off) : half4(0);
+                const half4 a1 =
+                    ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a0[i];
+                    aa[i + 4u] = a1[i];
+                }
+                op.run(aa, bb, tmp0);
+            }
+            if (has_hi) {
+                const half4 a2v =
+                    ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off) : half4(0);
+                const half4 a3v =
+                    ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a2v[i];
+                    aa[i + 4u] = a3v[i];
+                }
+                op.run(aa, bb, tmp1);
+            }
+
+#pragma unroll
+            for (uint part = 0u; part < 4u; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    bb[part * 4u + i] = q[i];
+                }
+            }
+            {
+                const half4 a0 =
+                    ok0 ? *reinterpret_cast<const device half4*>(a0_p + k_off + 16u) : half4(0);
+                const half4 a1 =
+                    ok1 ? *reinterpret_cast<const device half4*>(a1_p + k_off + 16u) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a0[i];
+                    aa[i + 4u] = a1[i];
+                }
+                op.run(aa, bb, tmp0);
+            }
+            if (has_hi) {
+                const half4 a2v =
+                    ok2 ? *reinterpret_cast<const device half4*>(a2_p + k_off + 16u) : half4(0);
+                const half4 a3v =
+                    ok3 ? *reinterpret_cast<const device half4*>(a3_p + k_off + 16u) : half4(0);
+#pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    aa[i] = a2v[i];
+                    aa[i + 4u] = a3v[i];
+                }
+                op.run(aa, bb, tmp1);
+            }
+
+            const float4 s_lo = float4(
+                *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol]));
+            const float4 s_hi = float4(
+                *reinterpret_cast<const threadgroup half4*>(&smem.stage.s[buf][gg][xcol + 16u]));
+#pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
+                cc0[i + 4u] = fma(tmp0[i + 4u], s_lo[i], cc0[i + 4u]);
+                cc0[i + 8u] = fma(tmp0[i + 8u], s_hi[i], cc0[i + 8u]);
+                cc0[i + 12u] = fma(tmp0[i + 12u], s_hi[i], cc0[i + 12u]);
+                if (has_hi) {
+                    cc1[i] = fma(tmp1[i], s_lo[i], cc1[i]);
+                    cc1[i + 4u] = fma(tmp1[i + 4u], s_lo[i], cc1[i + 4u]);
+                    cc1[i + 8u] = fma(tmp1[i + 8u], s_hi[i], cc1[i + 8u]);
+                    cc1[i + 12u] = fma(tmp1[i + 12u], s_hi[i], cc1[i + 12u]);
+                }
             }
         }
 
@@ -1493,11 +1689,20 @@ kernel void ort_qwen4_qmoe_reduce8(
 
 #define INSTANTIATE_QWEN4_QMOE_NAX(BM, SUFFIX)                                                \
     template [[host_name("ort_qwen4_qmoe_nax_fc1_swiglu_" #SUFFIX)]]                          \
-    kernel void ort_qwen4_qmoe_nax_fc1_swiglu<BM>(                                            \
+    kernel void ort_qwen4_qmoe_nax_fc1_swiglu<BM, false>(                                     \
+        const device half*, const device uint*, const device half*, const device uint*,       \
+        const device uint4*, const device uint*, device half*, uint, uint, uint2);            \
+    template [[host_name("ort_qwen4_qmoe_nax_fc1_swiglu_" #SUFFIX "_prescale")]]              \
+    kernel void ort_qwen4_qmoe_nax_fc1_swiglu<BM, true>(                                      \
         const device half*, const device uint*, const device half*, const device uint*,       \
         const device uint4*, const device uint*, device half*, uint, uint, uint2);            \
     template [[host_name("ort_qwen4_qmoe_nax_fc2_weighted_" #SUFFIX)]]                        \
-    kernel void ort_qwen4_qmoe_nax_fc2_weighted<BM>(                                          \
+    kernel void ort_qwen4_qmoe_nax_fc2_weighted<BM, false>(                                   \
+        const device half*, const device uint*, const device half*, const device uint*,       \
+        const device uint4*, const device uint*, const device half*, device half*, uint,      \
+        uint, uint2);                                                                         \
+    template [[host_name("ort_qwen4_qmoe_nax_fc2_weighted_" #SUFFIX "_prescale")]]            \
+    kernel void ort_qwen4_qmoe_nax_fc2_weighted<BM, true>(                                    \
         const device half*, const device uint*, const device half*, const device uint*,       \
         const device uint4*, const device uint*, const device half*, device half*, uint,      \
         uint, uint2)
@@ -2455,9 +2660,14 @@ struct Qwen4SparseAttnParams {
 
 // Stage 1 (and complete kernel when partitions == 1):
 // Grid: {2 (kh), nq (row), partitions (part)}, TG: {256, 1, 1} (8 simdgroups = 8 Q heads per KV head).
-// All 8 query heads sharing kh cooperatively load 4 tokens of K & V into 4 KB threadgroup memory
+// All 8 query heads sharing kh cooperatively load 8 tokens of K & V into 8 KB threadgroup memory
 // via coalesced 128-bit half4 loads -> 8x less KV DRAM traffic than per-head sparse_qwen4.
-kernel void ort_qwen4_sparse_attn_gqa8_partials(
+// Computes exact post-dot scores in natural-log units (avoiding Q-prescale precision loss and
+// log2(e) overflow on large scales) and converts only score differences to base 2 for exp2.
+// FAST_SCORE=true tracks score finiteness via branchless score_acc; any non-finite score, sum,
+// or V triggers an exact order-invariant 3-pass normalized-weight IEEE-754 replay.
+template <bool FAST_SCORE>
+kernel void ort_qwen4_sparse_attn_gqa8_partials_impl(
     device const half* query [[buffer(0)]],
     device const half* k_cache [[buffer(1)]],
     device const half* v_cache [[buffer(2)]],
@@ -2475,6 +2685,7 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
+    constexpr float kLog2E = 1.4426950408889634f;
     const uint kh = tgid.x;
     const uint row = tgid.y;
     const uint part = tgid.z;
@@ -2510,12 +2721,12 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
     const bool pow2 = (p.block_size & bmask) == 0u;
     const uint bshift = ctz(p.block_size);
 
-    bool saw_valid = false;
-    bool has_finite = false;
     float maximum = -INFINITY;
     float sum = 0.0f;
     float4 o0 = float4(0.0f);
     float4 o1 = float4(0.0f);
+    float score_acc = 0.0f;
+    bool saw_nonfin_score = false;
 
     for (uint o_idx = o_start; o_idx < o_end; ++o_idx) {
         #pragma unroll
@@ -2544,36 +2755,29 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        // Under -fno-fast-math and |scale| <= 1e12, finite FP16 Q/K scores satisfy
+        // |score| <= 1.1e24, so score_acc remains finite iff every valid score was
+        // finite. Any +/-Inf or NaN score or V makes lane_bad true and triggers the
+        // exact order-invariant 3-pass normalized-weight IEEE-754 replay.
         #pragma unroll
         for (uint t = 0u; t < 8u; ++t) {
             if (!smem_valid[t]) continue;
-            saw_valid = true;
-            float score = dot(q0, float4(smem_k[t][lane]))
-                        + dot(q1, float4(smem_k[t][lane + 32u]));
-            score = simd_sum(score) * p.scale;
-            if (isnan(score) || score == INFINITY || isnan(maximum)) {
-                has_finite = true;
-                maximum = NAN;
-                sum = NAN;
-                o0 = float4(NAN);
-                o1 = float4(NAN);
-            } else if (score == -INFINITY) {
-                o0 += 0.0f * float4(smem_v[t][lane]);
-                o1 += 0.0f * float4(smem_v[t][lane + 32u]);
-            } else if (!has_finite) {
-                has_finite = true;
-                maximum = score;
-                sum = 1.0f;
-                o0 += float4(smem_v[t][lane]);
-                o1 += float4(smem_v[t][lane + 32u]);
-            } else if (score > maximum) {
-                const float factor = fast::exp(maximum - score);
+            const float score = simd_sum(
+                dot(q0, float4(smem_k[t][lane])) + dot(q1, float4(smem_k[t][lane + 32u]))) * p.scale;
+            if (FAST_SCORE) {
+                score_acc += score;
+            } else if (!isfinite(score)) {
+                saw_nonfin_score = true;
+                continue;
+            }
+            if (score > maximum) {
+                const float factor = (sum > 0.0f) ? exp2((maximum - score) * kLog2E) : 0.0f;
                 maximum = score;
                 sum = sum * factor + 1.0f;
                 o0 = o0 * factor + float4(smem_v[t][lane]);
                 o1 = o1 * factor + float4(smem_v[t][lane + 32u]);
             } else {
-                const float weight = fast::exp(score - maximum);
+                const float weight = exp2((score - maximum) * kLog2E);
                 sum += weight;
                 o0 += weight * float4(smem_v[t][lane]);
                 o1 += weight * float4(smem_v[t][lane + 32u]);
@@ -2582,34 +2786,160 @@ kernel void ort_qwen4_sparse_attn_gqa8_partials(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    const bool lane_bad =
+        !isfinite(score_acc) || saw_nonfin_score || !isfinite(sum) ||
+        !isfinite(o0.x) || !isfinite(o0.y) || !isfinite(o0.z) || !isfinite(o0.w) ||
+        !isfinite(o1.x) || !isfinite(o1.y) || !isfinite(o1.z) || !isfinite(o1.w);
+    const bool any_bad = simd_any(lane_bad);
+
     if (p.partitions == 1u) {
         device half4* dst4 = reinterpret_cast<device half4*>(direct_out)
             + (size_t(row) * 16u + h) * 64u;
+        if (__builtin_expect(!any_bad, 1)) {
+            if (sum == 0.0f) {
+                dst4[lane] = half4(0.0h);
+                dst4[lane + 32u] = half4(0.0h);
+            } else {
+                const float inv = 1.0f / sum;
+                dst4[lane] = half4(o0 * inv);
+                dst4[lane + 32u] = half4(o1 * inv);
+            }
+            return;
+        }
+
+        // Cold exact order-invariant 3-pass normalized-weight IEEE-754 replay.
+        bool saw_valid = false;
+        bool has_finite = false;
+        bool poison = false;
+        float max_score = -INFINITY;
+        for (uint idx = 0u; idx < uentries; ++idx) {
+            const int tok = row_ids[idx];
+            if (tok < 0 || tok >= visible) continue;
+            saw_valid = true;
+            float4 k0, k1;
+            if (tok < past) {
+                const uint utok = uint(tok);
+                const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+                const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+                const uint page = uint(table[blk]);
+                const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+                k0 = float4(kc4[base4 + lane]);
+                k1 = float4(kc4[base4 + lane + 32u]);
+            } else {
+                const size_t t_rel = uint(tok - past);
+                const size_t kbase = size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4;
+                k0 = float4(nk4[kbase + lane]);
+                k1 = float4(nk4[kbase + lane + 32u]);
+            }
+            const float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * p.scale;
+            if (isnan(score) || score == INFINITY) {
+                poison = true;
+            } else if (score > -INFINITY) {
+                has_finite = true;
+                max_score = max(max_score, score);
+            }
+        }
         if (!saw_valid) {
             dst4[lane] = half4(0.0h);
             dst4[lane + 32u] = half4(0.0h);
-        } else if (!has_finite) {
+            return;
+        }
+        if (poison || !has_finite) {
             dst4[lane] = half4(NAN);
             dst4[lane + 32u] = half4(NAN);
-        } else {
-            const float inv = 1.0f / sum;
-            dst4[lane] = half4(o0 * inv);
-            dst4[lane + 32u] = half4(o1 * inv);
+            return;
         }
+
+        float exact_sum = 0.0f;
+        for (uint idx = 0u; idx < uentries; ++idx) {
+            const int tok = row_ids[idx];
+            if (tok < 0 || tok >= visible) continue;
+            float4 k0, k1;
+            if (tok < past) {
+                const uint utok = uint(tok);
+                const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+                const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+                const uint page = uint(table[blk]);
+                const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+                k0 = float4(kc4[base4 + lane]);
+                k1 = float4(kc4[base4 + lane + 32u]);
+            } else {
+                const size_t t_rel = uint(tok - past);
+                const size_t kbase = size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4;
+                k0 = float4(nk4[kbase + lane]);
+                k1 = float4(nk4[kbase + lane + 32u]);
+            }
+            const float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * p.scale;
+            exact_sum += (score == -INFINITY) ? 0.0f : exp(score - max_score);
+        }
+
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        for (uint idx = 0u; idx < uentries; ++idx) {
+            const int tok = row_ids[idx];
+            if (tok < 0 || tok >= visible) continue;
+            float4 k0, k1, v0, v1;
+            if (tok < past) {
+                const uint utok = uint(tok);
+                const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+                const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+                const uint page = uint(table[blk]);
+                const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+                k0 = float4(kc4[base4 + lane]);
+                k1 = float4(kc4[base4 + lane + 32u]);
+                v0 = float4(vc4[base4 + lane]);
+                v1 = float4(vc4[base4 + lane + 32u]);
+            } else {
+                const size_t t_rel = uint(tok - past);
+                const size_t kbase = size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4;
+                const size_t vbase = size_t(kh) * p.v_head_stride4 + t_rel * p.v_row_stride4;
+                k0 = float4(nk4[kbase + lane]);
+                k1 = float4(nk4[kbase + lane + 32u]);
+                v0 = float4(nv4[vbase + lane]);
+                v1 = float4(nv4[vbase + lane + 32u]);
+            }
+            const float score = simd_sum(dot(q0, k0) + dot(q1, k1)) * p.scale;
+            const float prob = ((score == -INFINITY) ? 0.0f : exp(score - max_score)) / exact_sum;
+            acc0 += prob * v0;
+            acc1 += prob * v1;
+        }
+        dst4[lane] = half4(acc0);
+        dst4[lane + 32u] = half4(acc1);
         return;
     }
 
     const size_t p_idx = (size_t(h) * p.nq + row) * p.partitions + part;
+    if (__builtin_expect(any_bad, 0)) {
+        if (lane == 0u) {
+            // NaN sentinel tells reduce to execute exact order-invariant 3-pass IEEE replay.
+            partial_sums[p_idx] = NAN;
+            partial_maxima[p_idx] = NAN;
+        }
+        return;
+    }
     if (lane == 0u) {
-        // Negative sentinel (-1.0f) encodes an empty partition; 0.0f encodes a nonempty
-        // partition whose selected logits were all -INFINITY (with 0 * V accumulated in partials).
-        partial_sums[p_idx] = saw_valid ? sum : -1.0f;
+        // Negative sentinel (-1.0f) encodes an empty partition.
+        partial_sums[p_idx] = (sum > 0.0f) ? sum : -1.0f;
         partial_maxima[p_idx] = maximum;
     }
     device float4* dst_p4 = reinterpret_cast<device float4*>(partials) + p_idx * 64u;
     dst_p4[lane] = o0;
     dst_p4[lane + 32u] = o1;
 }
+
+template [[host_name("ort_qwen4_sparse_attn_gqa8_partials")]]
+kernel void ort_qwen4_sparse_attn_gqa8_partials_impl<false>(
+    device const half*, device const half*, device const half*, device const int*,
+    device const half*, device const half*, device const int*, device const int*,
+    device float*, device float*, device float*, device half*,
+    constant Qwen4SparseAttnParams&, uint3, uint, uint, uint);
+
+template [[host_name("ort_qwen4_sparse_attn_gqa8_partials_fast")]]
+kernel void ort_qwen4_sparse_attn_gqa8_partials_impl<true>(
+    device const half*, device const half*, device const half*, device const int*,
+    device const half*, device const half*, device const int*, device const int*,
+    device float*, device float*, device float*, device half*,
+    constant Qwen4SparseAttnParams&, uint3, uint, uint, uint);
 
 // Stage 2: Merge partitions and write directly in [nq, 16 * 256] FP16 layout (zero transpose).
 // Grid: {16 (h), nq (row), 1}, TG: {64, 1, 1}
@@ -2619,8 +2949,17 @@ kernel void ort_qwen4_sparse_attn_gqa8_reduce(
     device const float* partial_maxima [[buffer(2)]],
     device half* out [[buffer(3)]],
     constant Qwen4SparseAttnParams& p [[buffer(4)]],
+    device const half* query [[buffer(5)]],
+    device const half* k_cache [[buffer(6)]],
+    device const half* v_cache [[buffer(7)]],
+    device const int* table [[buffer(8)]],
+    device const half* new_k [[buffer(9)]],
+    device const half* new_v [[buffer(10)]],
+    device const int* ids [[buffer(11)]],
+    device const int* counts [[buffer(12)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
+    constexpr float kLog2E = 1.4426950408889634f;
     const uint h = tgid.x;
     const uint row = tgid.y;
     if (h >= 16u || row >= p.nq || tid >= 64u) return;
@@ -2628,51 +2967,169 @@ kernel void ort_qwen4_sparse_attn_gqa8_reduce(
     const size_t base = (size_t(h) * p.nq + row) * p.partitions;
     float peak = -INFINITY;
     bool any_selected = false;
-    bool any_mass = false;
+    bool any_nonfin = false;
     for (uint i = 0u; i < p.partitions; ++i) {
         const float ps = partial_sums[base + i];
+        if (isnan(ps)) {
+            any_nonfin = true;
+            break;
+        }
         if (!(ps < 0.0f)) {
             any_selected = true;
-            if (!(ps <= 0.0f)) {
-                const float pm = partial_maxima[base + i];
-                if (!any_mass) {
-                    peak = pm;
-                } else if (isnan(peak) || isnan(pm)) {
-                    peak = NAN;
-                } else {
-                    peak = max(peak, pm);
-                }
-                any_mass = true;
-            }
+            peak = max(peak, partial_maxima[base + i]);
         }
     }
     device half4* dst4 = reinterpret_cast<device half4*>(out)
         + (size_t(row) * 16u + h) * 64u;
-    if (!any_selected) {
+    if (__builtin_expect(!any_nonfin, 1)) {
+        if (!any_selected) {
+            dst4[tid] = half4(0.0h);
+            return;
+        }
+        float mass = 0.0f;
+        float4 acc = float4(0.0f);
+        const device float4* p4 = reinterpret_cast<const device float4*>(partials);
+        for (uint i = 0u; i < p.partitions; ++i) {
+            const float ps = partial_sums[base + i];
+            if (ps < 0.0f) continue;
+            const float m = partial_maxima[base + i];
+            const float f = (m == peak) ? 1.0f : exp2((m - peak) * kLog2E);
+            mass += ps * f;
+            acc += f * p4[(base + i) * 64u + tid];
+        }
+        if (__builtin_expect(isfinite(mass) && mass > 0.0f, 1)) {
+            dst4[tid] = half4(acc / mass);
+            return;
+        }
+    }
+
+    // Cold exact order-invariant 3-pass normalized-weight IEEE-754 replay across all 0..uentries.
+    const uint kh = h >> 3u;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const int past = p.past;
+    const int visible = past + int(row) + 1;
+    const uint uentries = uint(clamp(counts[row], 0, int(p.capacity)));
+    const uint bmask = p.block_size - 1u;
+    const bool pow2 = (p.block_size & bmask) == 0u;
+    const uint bshift = ctz(p.block_size);
+
+    const device half4* q4 = reinterpret_cast<const device half4*>(query)
+        + size_t(h) * p.q_head_stride4 + size_t(row) * p.q_row_stride4;
+    const float4 qv = float4(q4[tid]);
+    const device half4* kc4 = reinterpret_cast<const device half4*>(k_cache);
+    const device half4* vc4 = reinterpret_cast<const device half4*>(v_cache);
+    const device half4* nk4 = reinterpret_cast<const device half4*>(new_k);
+    const device half4* nv4 = reinterpret_cast<const device half4*>(new_v);
+    const device int* row_ids = ids + size_t(row) * p.capacity;
+
+    threadgroup float smem_lane[32];
+    threadgroup float smem_score;
+
+    bool saw_valid = false;
+    bool has_finite = false;
+    bool poison = false;
+    float max_score = -INFINITY;
+    for (uint idx = 0u; idx < uentries; ++idx) {
+        const int tok = row_ids[idx];
+        if (tok < 0 || tok >= visible) continue;
+        saw_valid = true;
+        float4 kv;
+        if (tok < past) {
+            const uint utok = uint(tok);
+            const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+            const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+            const uint page = uint(table[blk]);
+            const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+            kv = float4(kc4[base4 + tid]);
+        } else {
+            const size_t t_rel = uint(tok - past);
+            kv = float4(nk4[size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4 + tid]);
+        }
+        const float lane_dot = dot(qv, kv);
+        if (sg == 1u) smem_lane[lane] = lane_dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float s = simd_sum(lane_dot + smem_lane[lane]) * p.scale;
+            if (lane == 0u) smem_score = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = smem_score;
+        if (isnan(score) || score == INFINITY) {
+            poison = true;
+        } else if (score > -INFINITY) {
+            has_finite = true;
+            max_score = max(max_score, score);
+        }
+    }
+    if (!saw_valid) {
         dst4[tid] = half4(0.0h);
         return;
     }
-    if (!any_mass) {
+    if (poison || !has_finite) {
         dst4[tid] = half4(NAN);
         return;
     }
-    float mass = 0.0f;
-    float4 acc = float4(0.0f);
-    const device float4* p4 = reinterpret_cast<const device float4*>(partials);
-    for (uint i = 0u; i < p.partitions; ++i) {
-        const float ps = partial_sums[base + i];
-        if (ps < 0.0f) continue;
-        if (ps == 0.0f) {
-            // Preserve zero-weight numerator contributions (e.g., 0 * Inf/NaN = NaN).
-            acc += p4[(base + i) * 64u + tid];
-            continue;
+
+    float exact_sum = 0.0f;
+    for (uint idx = 0u; idx < uentries; ++idx) {
+        const int tok = row_ids[idx];
+        if (tok < 0 || tok >= visible) continue;
+        float4 kv;
+        if (tok < past) {
+            const uint utok = uint(tok);
+            const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+            const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+            const uint page = uint(table[blk]);
+            const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+            kv = float4(kc4[base4 + tid]);
+        } else {
+            const size_t t_rel = uint(tok - past);
+            kv = float4(nk4[size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4 + tid]);
         }
-        const float m = partial_maxima[base + i];
-        const float f = (m == peak && isfinite(m)) ? 1.0f : fast::exp(m - peak);
-        mass += ps * f;
-        acc += f * p4[(base + i) * 64u + tid];
+        const float lane_dot = dot(qv, kv);
+        if (sg == 1u) smem_lane[lane] = lane_dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float s = simd_sum(lane_dot + smem_lane[lane]) * p.scale;
+            if (lane == 0u) smem_score = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = smem_score;
+        exact_sum += (score == -INFINITY) ? 0.0f : exp(score - max_score);
     }
-    dst4[tid] = half4(acc / mass);
+
+    float4 acc = float4(0.0f);
+    for (uint idx = 0u; idx < uentries; ++idx) {
+        const int tok = row_ids[idx];
+        if (tok < 0 || tok >= visible) continue;
+        float4 kv, vv;
+        if (tok < past) {
+            const uint utok = uint(tok);
+            const uint blk = pow2 ? (utok >> bshift) : (utok / p.block_size);
+            const uint rem = pow2 ? (utok & bmask) : (utok % p.block_size);
+            const uint page = uint(table[blk]);
+            const size_t base4 = ((size_t(page) * p.block_size + rem) * 2u + kh) * 64u;
+            kv = float4(kc4[base4 + tid]);
+            vv = float4(vc4[base4 + tid]);
+        } else {
+            const size_t t_rel = uint(tok - past);
+            kv = float4(nk4[size_t(kh) * p.k_head_stride4 + t_rel * p.k_row_stride4 + tid]);
+            vv = float4(nv4[size_t(kh) * p.v_head_stride4 + t_rel * p.v_row_stride4 + tid]);
+        }
+        const float lane_dot = dot(qv, kv);
+        if (sg == 1u) smem_lane[lane] = lane_dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const float s = simd_sum(lane_dot + smem_lane[lane]) * p.scale;
+            if (lane == 0u) smem_score = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = smem_score;
+        const float prob = ((score == -INFINITY) ? 0.0f : exp(score - max_score)) / exact_sum;
+        acc += prob * vv;
+    }
+    dst4[tid] = half4(acc);
 }
 
 // ============================================================================
@@ -3138,6 +3595,419 @@ kernel void ort_qwen4_qsa_topk_expand(
     }
 }
 
+// Consumer-aware variant for internal PackedSparseAttentionIndexer -> SparsePagedAttention edges:
+// emits the exact same top-K block set (with identical tie-breaking by smallest block index) in
+// strictly ascending block order. Eliminates 8 KiB smem_sel_u/b (2x threadgroup occupancy) and the
+// 1024-element bitonic sort, while turning SparsePagedAttention's KV page gathers into sequential
+// DRAM/L2 streams.
+kernel void ort_qwen4_qsa_topk_expand_asc(
+    device const float* scores [[buffer(0)]],
+    device int* ids [[buffer(1)]],
+    device int* counts [[buffer(2)]],
+    constant Qwen4QsaIndexerParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint r_chunk = tgid.x;
+    if (r_chunk >= p.chunk_rows) return;
+    const uint gr = p.row_offset + r_chunk;
+    const uint end = p.old_len + gr + 1u;
+    const uint vis = end >> 2u;
+    const uint tail_cnt = end & 3u;
+    const uint K = p.budget_blocks;
+    const uint selected_blocks = min(vis, K);
+    const uint selected_tokens = selected_blocks * 4u;
+    const uint total_count = selected_tokens + tail_cnt;
+
+    if (tid == 0u) {
+        counts[gr] = int(total_count);
+    }
+
+    device int* row_ids = ids + size_t(gr) * p.width;
+    if (vis <= K) {
+        for (uint i = tid; i < p.width; i += 256u) {
+            row_ids[i] = (i < total_count) ? int(i) : -1;
+        }
+        return;
+    }
+
+    const device float* row_scores = scores + size_t(r_chunk) * p.blocks;
+    threadgroup atomic_uint hist[2048];
+    threadgroup uint smem_prefix;
+    threadgroup uint smem_rem;
+    threadgroup uint smem_out_pos;
+    threadgroup uint smem_eq_left;
+    threadgroup uint smem_win_sg;
+    threadgroup uint smem_win_base;
+    threadgroup uint smem_sg_eq[8];
+    threadgroup uint smem_sg_take[8];
+
+    // Pass 1: top 11 bits (31..21)
+    for (uint i = tid; i < 2048u; i += 256u) {
+        atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = tid; b < vis; b += 256u) {
+        const uint u = qsa_score_to_u32(row_scores[b]);
+        atomic_fetch_add_explicit(&hist[u >> 21u], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qsa_find_desc_bin(hist, 2048u, K, 0u, 0u, tid, sg, lane,
+                      smem_sg_eq, smem_win_sg, smem_win_base, smem_prefix, smem_rem);
+    const uint hi_bin = smem_prefix;
+
+    // Pass 2: middle 11 bits (20..10)
+    for (uint i = tid; i < 2048u; i += 256u) {
+        atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = tid; b < vis; b += 256u) {
+        const uint u = qsa_score_to_u32(row_scores[b]);
+        if ((u >> 21u) == hi_bin) {
+            atomic_fetch_add_explicit(&hist[(u >> 10u) & 0x7FFu], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qsa_find_desc_bin(hist, 2048u, smem_rem, 11u, hi_bin, tid, sg, lane,
+                      smem_sg_eq, smem_win_sg, smem_win_base, smem_prefix, smem_rem);
+    const uint prefix22 = smem_prefix;
+
+    // Pass 3: bottom 10 bits (9..0)
+    for (uint i = tid; i < 1024u; i += 256u) {
+        atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = tid; b < vis; b += 256u) {
+        const uint u = qsa_score_to_u32(row_scores[b]);
+        if ((u >> 10u) == prefix22) {
+            atomic_fetch_add_explicit(&hist[u & 0x3FFu], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qsa_find_desc_bin(hist, 1024u, smem_rem, 10u, prefix22, tid, sg, lane,
+                      smem_sg_eq, smem_win_sg, smem_win_base, smem_prefix, smem_rem);
+    if (tid == 0u) {
+        smem_eq_left = smem_rem;
+        smem_out_pos = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint thresh_u = smem_prefix;
+
+    // Pass 4: stream all (u > thresh_u) and first eq_quota (u == thresh_u) directly to row_ids
+    // in strictly ascending block order.
+    for (uint base = 0u; base < vis; base += 256u) {
+        const uint cur_out = smem_out_pos;
+        const uint cur_eq_left = smem_eq_left;
+        const uint b = base + tid;
+        const uint u = (b < vis) ? qsa_score_to_u32(row_scores[b]) : 0u;
+        const uint is_gt = (b < vis && u > thresh_u) ? 1u : 0u;
+        const uint is_eq = (b < vis && u == thresh_u) ? 1u : 0u;
+
+        const uint eq_lane_rank = simd_prefix_exclusive_sum(is_eq);
+        const uint eq_sg_sum = simd_sum(is_eq);
+        if (lane == 0u) smem_sg_eq[sg] = eq_sg_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint eq_sg_off = 0u;
+        for (uint s = 0u; s < sg; ++s) eq_sg_off += smem_sg_eq[s];
+        const uint eq_rank = eq_sg_off + eq_lane_rank;
+        const uint take_eq = (is_eq != 0u && eq_rank < cur_eq_left) ? 1u : 0u;
+        const uint take = is_gt | take_eq;
+
+        const uint take_lane_rank = simd_prefix_exclusive_sum(take);
+        const uint take_sg_sum = simd_sum(take);
+        if (lane == 0u) smem_sg_take[sg] = take_sg_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint take_sg_off = 0u;
+        for (uint s = 0u; s < sg; ++s) take_sg_off += smem_sg_take[s];
+        if (take != 0u) {
+            const uint slot = cur_out + take_sg_off + take_lane_rank;
+            const uint tok0 = b * 4u;
+            row_ids[slot * 4u + 0u] = int(tok0 + 0u);
+            row_ids[slot * 4u + 1u] = int(tok0 + 1u);
+            row_ids[slot * 4u + 2u] = int(tok0 + 2u);
+            row_ids[slot * 4u + 3u] = int(tok0 + 3u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint chunk_eq = 0u;
+            uint chunk_take = 0u;
+            for (uint s = 0u; s < 8u; ++s) {
+                chunk_eq += smem_sg_eq[s];
+                chunk_take += smem_sg_take[s];
+            }
+            smem_out_pos = cur_out + chunk_take;
+            smem_eq_left = (chunk_eq >= cur_eq_left) ? 0u : (cur_eq_left - chunk_eq);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (smem_out_pos >= K) break;
+    }
+
+    for (uint i = selected_tokens + tid; i < p.width; i += 256u) {
+        const uint t = i - selected_tokens;
+        row_ids[i] = (t < tail_cnt) ? int(vis * 4u + t) : -1;
+    }
+}
+
+// ============================================================================
+// Zero-sync IEEE-safe FlashAttention helpers for sparse_safe_paged_sdpa (FP32):
+//   1) ort_sparse_sdpa_sanitize_init + ort_sparse_sdpa_sanitize:
+//      Scans Q, K, V, mask in a single bandwidth pass, produces sanitized k_clean / v_clean
+//      (non-finite -> 0.0f) so MLX FlashAttention runs at full speed, and records bad_flag[0] = 1
+//      if any element of Q, K, V, scale is non-finite or any mask entry is NaN/+Inf.
+//   2) ort_sparse_sdpa_nonfin_fixup:
+//      When bad_flag[0] == 0 (all finite inputs), streams fast_o -> out in a single coalesced pass.
+//      When bad_flag[0] != 0, recomputes exact 2-pass IEEE-754 masked softmax over allowed keys
+//      (mask > -INFINITY) directly from raw Q, K, V, mask to preserve masked NaN/+-Inf isolation
+//      and selected NaN / +Inf / -Inf / (+Inf + -Inf = NaN) / (0 * +-Inf = NaN) semantics.
+// ============================================================================
+
+struct SparseSdpaSanitizeParams {
+    uint q_n;
+    uint kv_n;
+    uint m_n;
+    uint init_flag;
+};
+
+struct SparseSdpaFixupParams {
+    uint num_heads;
+    uint kh_heads;
+    uint nq;
+    uint s_len;
+    uint head_dim;
+    float scale;
+};
+
+kernel void ort_sparse_sdpa_sanitize_init(
+    device uint* bad_flag [[buffer(0)]],
+    constant SparseSdpaSanitizeParams& p [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]) {
+    if (tid == 0u) {
+        bad_flag[0] = p.init_flag;
+    }
+}
+
+template <typename T>
+inline void ort_sparse_sdpa_sanitize_impl(
+    device const T* q,
+    device const T* k,
+    device const T* v,
+    device const T* mask,
+    device T* k_clean,
+    device T* v_clean,
+    device atomic_uint* bad_flag,
+    constant SparseSdpaSanitizeParams& p,
+    uint gid,
+    uint lane) {
+    // Magnitude guards ensure |dot(q, k) * scale + mask| <= 5.2e34 << FLT_MAX
+    // (for head_dim <= 512 and |scale| <= 1e4) and |sum(w * v)| <= 4e35 << FLT_MAX,
+    // so the fast SDPA path cannot silently overflow finite selected scores to -Inf
+    // or overflow unnormalized V sums. Any extreme or non-finite input sets bad_flag
+    // so the cold exact 3-pass normalized-weight IEEE replay handles it.
+    uint bad = 0u;
+    if (gid < p.kv_n) {
+        const T kv_raw = k[gid];
+        const T vv_raw = v[gid];
+        const float kf_val = float(kv_raw);
+        const float vf_val = float(vv_raw);
+        const bool kf = isfinite(kf_val);
+        const bool vf = isfinite(vf_val);
+        k_clean[gid] = kf ? kv_raw : T(0.0f);
+        v_clean[gid] = vf ? vv_raw : T(0.0f);
+        if (!kf || fabs(kf_val) > 1e14f || !vf || fabs(vf_val) > 1e26f) bad = 1u;
+    }
+    if (gid < p.q_n) {
+        const float qf_val = float(q[gid]);
+        if (!isfinite(qf_val) || fabs(qf_val) > 1e14f) bad = 1u;
+    }
+    if (gid < p.m_n) {
+        const float mv = float(mask[gid]);
+        if (isnan(mv) || mv == INFINITY || (mv > -INFINITY && fabs(mv) > 1e30f)) bad = 1u;
+    }
+    if (simd_any(bad != 0u) && lane == 0u) {
+        atomic_store_explicit(bad_flag, 1u, memory_order_relaxed);
+    }
+}
+
+kernel void ort_sparse_sdpa_sanitize_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* mask [[buffer(3)]],
+    device float* k_clean [[buffer(4)]],
+    device float* v_clean [[buffer(5)]],
+    device atomic_uint* bad_flag [[buffer(6)]],
+    constant SparseSdpaSanitizeParams& p [[buffer(7)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ort_sparse_sdpa_sanitize_impl<float>(q, k, v, mask, k_clean, v_clean, bad_flag, p, gid, lane);
+}
+
+kernel void ort_sparse_sdpa_sanitize_f16(
+    device const half* q [[buffer(0)]],
+    device const half* k [[buffer(1)]],
+    device const half* v [[buffer(2)]],
+    device const half* mask [[buffer(3)]],
+    device half* k_clean [[buffer(4)]],
+    device half* v_clean [[buffer(5)]],
+    device atomic_uint* bad_flag [[buffer(6)]],
+    constant SparseSdpaSanitizeParams& p [[buffer(7)]],
+    uint gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ort_sparse_sdpa_sanitize_impl<half>(q, k, v, mask, k_clean, v_clean, bad_flag, p, gid, lane);
+}
+
+// Grid: {num_heads, nq, 1}, TG: {32, 1, 1} (head_dim <= 512).
+template <typename T>
+inline void ort_sparse_sdpa_nonfin_fixup_impl(
+    device const T* q,
+    device const T* k,
+    device const T* v,
+    device const T* mask,
+    device const T* fast_o,
+    device const uint* bad_flag,
+    device T* out,
+    constant SparseSdpaFixupParams& p,
+    uint3 tgid,
+    uint lane) {
+    const uint h = tgid.x;
+    const uint row = tgid.y;
+    if (h >= p.num_heads || row >= p.nq) return;
+
+    const size_t q_off = (size_t(h) * p.nq + row) * p.head_dim;
+    device T* out_row = out + q_off;
+    if (__builtin_expect(bad_flag[0] == 0u, 1)) {
+        const device T* fast_row = fast_o + q_off;
+        bool row_nonfin = false;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            const T val = fast_row[d];
+            out_row[d] = val;
+            if (!isfinite(float(val))) row_nonfin = true;
+        }
+        if (__builtin_expect(!simd_any(row_nonfin), 1)) {
+            return;
+        }
+    }
+
+    const uint group_size = p.num_heads / p.kh_heads;
+    const uint kh = h / group_size;
+    const device T* q_row = q + q_off;
+    const device T* k_base = k + size_t(kh) * p.s_len * p.head_dim;
+    const device T* v_base = v + size_t(kh) * p.s_len * p.head_dim;
+    const device T* m_row = mask + size_t(row) * p.s_len;
+
+    bool saw_valid = false;
+    bool has_finite = false;
+    bool poison = false;
+    float max_score = -INFINITY;
+
+    // Pass 1: find exact max score across allowed keys (mask > -INFINITY).
+    for (uint s = 0u; s < p.s_len; ++s) {
+        const float m = float(m_row[s]);
+        if (!(m > -INFINITY)) continue;
+        saw_valid = true;
+        const device T* ks = k_base + size_t(s) * p.head_dim;
+        float partial = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            partial += float(q_row[d]) * float(ks[d]);
+        }
+        const float score = simd_sum(partial) * p.scale + m;
+        if (isnan(score) || score == INFINITY) {
+            poison = true;
+        } else if (score > -INFINITY) {
+            has_finite = true;
+            max_score = max(max_score, score);
+        }
+    }
+
+    if (!saw_valid) {
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            out_row[d] = T(0.0f);
+        }
+        return;
+    }
+    if (poison || !has_finite) {
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            out_row[d] = T(NAN);
+        }
+        return;
+    }
+
+    // Pass 2: compute exact softmax normalizer sum over allowed keys.
+    float sum = 0.0f;
+    for (uint s = 0u; s < p.s_len; ++s) {
+        const float m = float(m_row[s]);
+        if (!(m > -INFINITY)) continue;
+        const device T* ks = k_base + size_t(s) * p.head_dim;
+        float partial = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            partial += float(q_row[d]) * float(ks[d]);
+        }
+        const float score = simd_sum(partial) * p.scale + m;
+        sum += (score == -INFINITY) ? 0.0f : exp(score - max_score);
+    }
+
+    // Pass 3: accumulate normalized probabilities * V (prevents V-sum overflow and
+    // preserves 0 * Inf = NaN when w / sum underflows to 0).
+    float acc[16];
+    #pragma unroll
+    for (uint c = 0u; c < 16u; ++c) acc[c] = 0.0f;
+
+    for (uint s = 0u; s < p.s_len; ++s) {
+        const float m = float(m_row[s]);
+        if (!(m > -INFINITY)) continue;
+        const device T* ks = k_base + size_t(s) * p.head_dim;
+        const device T* vs = v_base + size_t(s) * p.head_dim;
+        float partial = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            partial += float(q_row[d]) * float(ks[d]);
+        }
+        const float score = simd_sum(partial) * p.scale + m;
+        const float prob = ((score == -INFINITY) ? 0.0f : exp(score - max_score)) / sum;
+        for (uint c = 0u; c < 16u; ++c) {
+            const uint d = lane + c * 32u;
+            if (d >= p.head_dim) break;
+            acc[c] += prob * float(vs[d]);
+        }
+    }
+
+    for (uint c = 0u; c < 16u; ++c) {
+        const uint d = lane + c * 32u;
+        if (d >= p.head_dim) break;
+        out_row[d] = T(acc[c]);
+    }
+}
+
+kernel void ort_sparse_sdpa_nonfin_fixup_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* mask [[buffer(3)]],
+    device const float* fast_o [[buffer(4)]],
+    device const uint* bad_flag [[buffer(5)]],
+    device float* out [[buffer(6)]],
+    constant SparseSdpaFixupParams& p [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ort_sparse_sdpa_nonfin_fixup_impl<float>(q, k, v, mask, fast_o, bad_flag, out, p, tgid, lane);
+}
+
+kernel void ort_sparse_sdpa_nonfin_fixup_f16(
+    device const half* q [[buffer(0)]],
+    device const half* k [[buffer(1)]],
+    device const half* v [[buffer(2)]],
+    device const half* mask [[buffer(3)]],
+    device const half* fast_o [[buffer(4)]],
+    device const uint* bad_flag [[buffer(5)]],
+    device half* out [[buffer(6)]],
+    constant SparseSdpaFixupParams& p [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ort_sparse_sdpa_nonfin_fixup_impl<half>(q, k, v, mask, fast_o, bad_flag, out, p, tgid, lane);
+}
+
 // ============================================================================
 // Wave 2G-3c: Fused Qwen4 mHC Pre-Block (80x/forward)
 //   1) ort_qwen4_mhc_down_act_nax: MatMulNBits(8192->260) + Qwen4HcDownAct
@@ -3146,7 +4016,7 @@ kernel void ort_qwen4_qsa_topk_expand(
 //       eliminates [M,8192] intermediate buffer!)
 // ============================================================================
 
-template <bool M_GT_8>
+template <bool M_GT_8, bool PRESCALE = false>
 kernel void ort_qwen4_mhc_down_act_nax(
     const device half* hc_norm [[buffer(0)]],
     const device uint* w_down [[buffer(1)]],
@@ -3211,62 +4081,103 @@ kernel void ort_qwen4_mhc_down_act_nax(
             : half4(0);
 
         ushort w_hi[4];
-        auto tmp0 = op.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(aa)>,
-            metal::remove_addrspace_t<decltype(bb)>,
-            float>();
+        if constexpr (PRESCALE) {
+            half sc_cache[4];
 #pragma unroll
-        for (uint i = 0; i < 16; ++i) tmp0[i] = 0.0f;
-#pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            aa[i] = a0[i];
-            aa[i + 4] = a0_hi[i];
-        }
-#pragma unroll
-        for (uint part = 0; part < 4; ++part) {
-            const uint row_g = tile0 * 32u + part * 8u + row;
-            ushort wl = 0x8888u, wh = 0x8888u;
-            if (row_g < N) {
-                const size_t g_idx = size_t(row_g) * Groups + g;
-                const device ushort* wr = reinterpret_cast<const device ushort*>(w_u4 + g_idx);
-                wl = wr[k4];
-                wh = wr[4u + k4];
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a0[i];
+                aa[i + 4] = a0_hi[i];
             }
-            w_hi[part] = wh;
-            const half4 q = unpack_q4_noscale(wl);
 #pragma unroll
-            for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-        }
-        op.run(aa, bb, tmp0);
+            for (uint part = 0; part < 4; ++part) {
+                const uint row_g = tile0 * 32u + part * 8u + row;
+                ushort wl = 0x8888u, wh = 0x8888u;
+                half sc = half(0);
+                if (row_g < N) {
+                    const size_t g_idx = size_t(row_g) * Groups + g;
+                    const device ushort* wr = reinterpret_cast<const device ushort*>(w_u4 + g_idx);
+                    wl = wr[k4];
+                    wh = wr[4u + k4];
+                    sc = s_down[g_idx];
+                }
+                w_hi[part] = wh;
+                sc_cache[part] = sc;
+                const half4 q = unpack_std_int4_u16(wl, sc);
+#pragma unroll
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, cc0);
 
 #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            aa[i] = a1[i];
-            aa[i + 4] = a1_hi[i];
-        }
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a1[i];
+                aa[i + 4] = a1_hi[i];
+            }
 #pragma unroll
-        for (uint part = 0; part < 4; ++part) {
-            const half4 q = unpack_q4_noscale(w_hi[part]);
+            for (uint part = 0; part < 4; ++part) {
+                const half4 q = unpack_std_int4_u16(w_hi[part], sc_cache[part]);
 #pragma unroll
-            for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-        }
-        op.run(aa, bb, tmp0);
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, cc0);
+        } else {
+            auto tmp0 = op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(aa)>,
+                metal::remove_addrspace_t<decltype(bb)>,
+                float>();
+#pragma unroll
+            for (uint i = 0; i < 16; ++i) tmp0[i] = 0.0f;
+#pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a0[i];
+                aa[i + 4] = a0_hi[i];
+            }
+#pragma unroll
+            for (uint part = 0; part < 4; ++part) {
+                const uint row_g = tile0 * 32u + part * 8u + row;
+                ushort wl = 0x8888u, wh = 0x8888u;
+                if (row_g < N) {
+                    const size_t g_idx = size_t(row_g) * Groups + g;
+                    const device ushort* wr = reinterpret_cast<const device ushort*>(w_u4 + g_idx);
+                    wl = wr[k4];
+                    wh = wr[4u + k4];
+                }
+                w_hi[part] = wh;
+                const half4 q = unpack_q4_noscale(wl);
+#pragma unroll
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, tmp0);
 
-        float4 s_lo, s_hi;
 #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            const uint c_lo = tile0 * 32u + xcol + i;
-            const uint c_hi = c_lo + 16u;
-            s_lo[i] = c_lo < N ? float(s_down[size_t(c_lo) * Groups + g]) : 0.0f;
-            s_hi[i] = c_hi < N ? float(s_down[size_t(c_hi) * Groups + g]) : 0.0f;
-        }
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a1[i];
+                aa[i + 4] = a1_hi[i];
+            }
 #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
-            cc0[i + 8] = fma(tmp0[i + 8], s_hi[i], cc0[i + 8]);
-            if (M_GT_8) {
-                cc0[i + 4] = fma(tmp0[i + 4], s_lo[i], cc0[i + 4]);
-                cc0[i + 12] = fma(tmp0[i + 12], s_hi[i], cc0[i + 12]);
+            for (uint part = 0; part < 4; ++part) {
+                const half4 q = unpack_q4_noscale(w_hi[part]);
+#pragma unroll
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, tmp0);
+
+            float4 s_lo, s_hi;
+#pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                const uint c_lo = tile0 * 32u + xcol + i;
+                const uint c_hi = c_lo + 16u;
+                s_lo[i] = c_lo < N ? float(s_down[size_t(c_lo) * Groups + g]) : 0.0f;
+                s_hi[i] = c_hi < N ? float(s_down[size_t(c_hi) * Groups + g]) : 0.0f;
+            }
+#pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
+                cc0[i + 8] = fma(tmp0[i + 8], s_hi[i], cc0[i + 8]);
+                if (M_GT_8) {
+                    cc0[i + 4] = fma(tmp0[i + 4], s_lo[i], cc0[i + 4]);
+                    cc0[i + 12] = fma(tmp0[i + 12], s_hi[i], cc0[i + 12]);
+                }
             }
         }
     }
@@ -3316,7 +4227,7 @@ kernel void ort_qwen4_mhc_down_act_nax(
     }
 }
 
-template <bool M_GT_8>
+template <bool M_GT_8, bool PRESCALE = false>
 kernel void ort_qwen4_mhc_up_premix_nax(
     const device half* hc_norm [[buffer(0)]],
     const device float* down_part [[buffer(1)]],
@@ -3418,60 +4329,95 @@ kernel void ort_qwen4_mhc_up_premix_nax(
             : half4(0);
 
         ushort w_hi[4];
-        auto tmp0 = op.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(aa)>,
-            metal::remove_addrspace_t<decltype(bb)>,
-            float>();
+        if constexpr (PRESCALE) {
+            half sc_cache[4];
 #pragma unroll
-        for (uint i = 0; i < 16; ++i) tmp0[i] = 0.0f;
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a0[i];
+                aa[i + 4] = a0_hi[i];
+            }
 #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            aa[i] = a0[i];
-            aa[i + 4] = a0_hi[i];
-        }
+            for (uint part = 0; part < 4; ++part) {
+                const size_t g_idx = size_t(stream_row_base + part * 8u) * 8u + g;
+                const device ushort* wr = reinterpret_cast<const device ushort*>(w_u4 + g_idx);
+                const ushort wl = wr[k4];
+                w_hi[part] = wr[4u + k4];
+                const half sc = s_up[g_idx];
+                sc_cache[part] = sc;
+                const half4 q = unpack_std_int4_u16(wl, sc);
 #pragma unroll
-        for (uint part = 0; part < 4; ++part) {
-            const size_t g_idx = size_t(stream_row_base + part * 8u) * 8u + g;
-            const device ushort* wr = reinterpret_cast<const device ushort*>(w_u4 + g_idx);
-            const ushort wl = wr[k4];
-            w_hi[part] = wr[4u + k4];
-            const half4 q = unpack_q4_noscale(wl);
-#pragma unroll
-            for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-        }
-        op.run(aa, bb, tmp0);
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, cc0);
 
 #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            aa[i] = a1[i];
-            aa[i + 4] = a1_hi[i];
-        }
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a1[i];
+                aa[i + 4] = a1_hi[i];
+            }
 #pragma unroll
-        for (uint part = 0; part < 4; ++part) {
-            const half4 q = unpack_q4_noscale(w_hi[part]);
+            for (uint part = 0; part < 4; ++part) {
+                const half4 q = unpack_std_int4_u16(w_hi[part], sc_cache[part]);
 #pragma unroll
-            for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-        }
-        op.run(aa, bb, tmp0);
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, cc0);
+        } else {
+            auto tmp0 = op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(aa)>,
+                metal::remove_addrspace_t<decltype(bb)>,
+                float>();
+#pragma unroll
+            for (uint i = 0; i < 16; ++i) tmp0[i] = 0.0f;
+#pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a0[i];
+                aa[i + 4] = a0_hi[i];
+            }
+#pragma unroll
+            for (uint part = 0; part < 4; ++part) {
+                const size_t g_idx = size_t(stream_row_base + part * 8u) * 8u + g;
+                const device ushort* wr = reinterpret_cast<const device ushort*>(w_u4 + g_idx);
+                const ushort wl = wr[k4];
+                w_hi[part] = wr[4u + k4];
+                const half4 q = unpack_q4_noscale(wl);
+#pragma unroll
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, tmp0);
 
-        const uint stream_col_base = my_s * 2048u + tile0 * 32u + xcol;
-        const float4 s_lo = float4(
-            float(s_up[size_t(stream_col_base + 0u) * 8u + g]),
-            float(s_up[size_t(stream_col_base + 1u) * 8u + g]),
-            float(s_up[size_t(stream_col_base + 2u) * 8u + g]),
-            float(s_up[size_t(stream_col_base + 3u) * 8u + g]));
-        const float4 s_hi = float4(
-            float(s_up[size_t(stream_col_base + 16u) * 8u + g]),
-            float(s_up[size_t(stream_col_base + 17u) * 8u + g]),
-            float(s_up[size_t(stream_col_base + 18u) * 8u + g]),
-            float(s_up[size_t(stream_col_base + 19u) * 8u + g]));
 #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
-            cc0[i + 8] = fma(tmp0[i + 8], s_hi[i], cc0[i + 8]);
-            if (M_GT_8) {
-                cc0[i + 4] = fma(tmp0[i + 4], s_lo[i], cc0[i + 4]);
-                cc0[i + 12] = fma(tmp0[i + 12], s_hi[i], cc0[i + 12]);
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a1[i];
+                aa[i + 4] = a1_hi[i];
+            }
+#pragma unroll
+            for (uint part = 0; part < 4; ++part) {
+                const half4 q = unpack_q4_noscale(w_hi[part]);
+#pragma unroll
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, tmp0);
+
+            const uint stream_col_base = my_s * 2048u + tile0 * 32u + xcol;
+            const float4 s_lo = float4(
+                float(s_up[size_t(stream_col_base + 0u) * 8u + g]),
+                float(s_up[size_t(stream_col_base + 1u) * 8u + g]),
+                float(s_up[size_t(stream_col_base + 2u) * 8u + g]),
+                float(s_up[size_t(stream_col_base + 3u) * 8u + g]));
+            const float4 s_hi = float4(
+                float(s_up[size_t(stream_col_base + 16u) * 8u + g]),
+                float(s_up[size_t(stream_col_base + 17u) * 8u + g]),
+                float(s_up[size_t(stream_col_base + 18u) * 8u + g]),
+                float(s_up[size_t(stream_col_base + 19u) * 8u + g]));
+#pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
+                cc0[i + 8] = fma(tmp0[i + 8], s_hi[i], cc0[i + 8]);
+                if (M_GT_8) {
+                    cc0[i + 4] = fma(tmp0[i + 4], s_lo[i], cc0[i + 4]);
+                    cc0[i + 12] = fma(tmp0[i + 12], s_hi[i], cc0[i + 12]);
+                }
             }
         }
     }
@@ -3543,19 +4489,35 @@ kernel void ort_qwen4_mhc_up_premix_nax(
 }
 
 template [[host_name("ort_qwen4_mhc_down_act_nax_m8")]]
-kernel void ort_qwen4_mhc_down_act_nax<false>(
+kernel void ort_qwen4_mhc_down_act_nax<false, false>(
+    const device half*, const device uint*, const device half*, device float*,
+    constant NaxMatMulParams&, uint, uint, uint3);
+template [[host_name("ort_qwen4_mhc_down_act_nax_m8_prescale")]]
+kernel void ort_qwen4_mhc_down_act_nax<false, true>(
     const device half*, const device uint*, const device half*, device float*,
     constant NaxMatMulParams&, uint, uint, uint3);
 template [[host_name("ort_qwen4_mhc_down_act_nax_m16")]]
-kernel void ort_qwen4_mhc_down_act_nax<true>(
+kernel void ort_qwen4_mhc_down_act_nax<true, false>(
+    const device half*, const device uint*, const device half*, device float*,
+    constant NaxMatMulParams&, uint, uint, uint3);
+template [[host_name("ort_qwen4_mhc_down_act_nax_m16_prescale")]]
+kernel void ort_qwen4_mhc_down_act_nax<true, true>(
     const device half*, const device uint*, const device half*, device float*,
     constant NaxMatMulParams&, uint, uint, uint3);
 template [[host_name("ort_qwen4_mhc_up_premix_nax_m8")]]
-kernel void ort_qwen4_mhc_up_premix_nax<false>(
+kernel void ort_qwen4_mhc_up_premix_nax<false, false>(
+    const device half*, const device float*, const device uint*, const device half*,
+    device half*, device half*, constant NaxMatMulParams&, uint, uint, uint2);
+template [[host_name("ort_qwen4_mhc_up_premix_nax_m8_prescale")]]
+kernel void ort_qwen4_mhc_up_premix_nax<false, true>(
     const device half*, const device float*, const device uint*, const device half*,
     device half*, device half*, constant NaxMatMulParams&, uint, uint, uint2);
 template [[host_name("ort_qwen4_mhc_up_premix_nax_m16")]]
-kernel void ort_qwen4_mhc_up_premix_nax<true>(
+kernel void ort_qwen4_mhc_up_premix_nax<true, false>(
+    const device half*, const device float*, const device uint*, const device half*,
+    device half*, device half*, constant NaxMatMulParams&, uint, uint, uint2);
+template [[host_name("ort_qwen4_mhc_up_premix_nax_m16_prescale")]]
+kernel void ort_qwen4_mhc_up_premix_nax<true, true>(
     const device half*, const device float*, const device uint*, const device half*,
     device half*, device half*, constant NaxMatMulParams&, uint, uint, uint2);
 
@@ -3571,7 +4533,7 @@ kernel void ort_qwen4_mhc_up_premix_nax<true>(
 //        eliminating 40x qmoe_out [T,2048] buffers + 40x dispatches + 40x barriers.
 // ============================================================================
 
-template <bool M_GT_8>
+template <bool M_GT_8, bool PRESCALE = false>
 kernel void ort_qwen4_moe_pre_nax(
     const device half* x [[buffer(0)]],
     const device uint* sh_gu_w [[buffer(1)]],
@@ -3711,57 +4673,91 @@ kernel void ort_qwen4_moe_pre_nax(
             {
                 const threadgroup ushort* w_u16 =
                     reinterpret_cast<const threadgroup ushort*>(&smem.stage.w[buf][gg][0]);
-                auto tmp0 = op.template get_destination_cooperative_tensor<
-                    metal::remove_addrspace_t<decltype(aa)>,
-                    metal::remove_addrspace_t<decltype(bb)>,
-                    float>();
+                if constexpr (PRESCALE) {
+                    half sc_cache[4];
 #pragma unroll
-                for (uint i = 0; i < 16; ++i) tmp0[i] = 0.0f;
+                    for (uint i = 0; i < 4; ++i) {
+                        aa[i] = a0[i];
+                        aa[i + 4] = a0_hi[i];
+                    }
 #pragma unroll
-                for (uint i = 0; i < 4; ++i) {
-                    aa[i] = a0[i];
-                    aa[i + 4] = a0_hi[i];
-                }
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half sc = smem.stage.s[buf][gg][r_idx];
+                        sc_cache[part] = sc;
+                        const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + k4], sc);
 #pragma unroll
-                for (uint part = 0; part < 4; ++part) {
-                    const uint r_idx = part * 8u + row;
-                    const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
-#pragma unroll
-                    for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-                }
-                op.run(aa, bb, tmp0);
+                        for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+                    }
+                    op.run(aa, bb, cc_g);
 
 #pragma unroll
-                for (uint i = 0; i < 4; ++i) {
-                    aa[i] = a1[i];
-                    aa[i + 4] = a1_hi[i];
-                }
+                    for (uint i = 0; i < 4; ++i) {
+                        aa[i] = a1[i];
+                        aa[i + 4] = a1_hi[i];
+                    }
 #pragma unroll
-                for (uint part = 0; part < 4; ++part) {
-                    const uint r_idx = part * 8u + row;
-                    const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half4 q =
+                            unpack_std_int4_u16(w_u16[r_idx * 8u + 4u + k4], sc_cache[part]);
 #pragma unroll
-                    for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-                }
-                op.run(aa, bb, tmp0);
+                        for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+                    }
+                    op.run(aa, bb, cc_g);
+                } else {
+                    auto tmp0 = op.template get_destination_cooperative_tensor<
+                        metal::remove_addrspace_t<decltype(aa)>,
+                        metal::remove_addrspace_t<decltype(bb)>,
+                        float>();
+#pragma unroll
+                    for (uint i = 0; i < 16; ++i) tmp0[i] = 0.0f;
+#pragma unroll
+                    for (uint i = 0; i < 4; ++i) {
+                        aa[i] = a0[i];
+                        aa[i + 4] = a0_hi[i];
+                    }
+#pragma unroll
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
+#pragma unroll
+                        for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+                    }
+                    op.run(aa, bb, tmp0);
 
-                const float4 s_lo = float4(
-                    float(smem.stage.s[buf][gg][xcol + 0u]),
-                    float(smem.stage.s[buf][gg][xcol + 1u]),
-                    float(smem.stage.s[buf][gg][xcol + 2u]),
-                    float(smem.stage.s[buf][gg][xcol + 3u]));
-                const float4 s_hi = float4(
-                    float(smem.stage.s[buf][gg][xcol + 16u]),
-                    float(smem.stage.s[buf][gg][xcol + 17u]),
-                    float(smem.stage.s[buf][gg][xcol + 18u]),
-                    float(smem.stage.s[buf][gg][xcol + 19u]));
 #pragma unroll
-                for (uint i = 0; i < 4; ++i) {
-                    cc_g[i] = fma(tmp0[i], s_lo[i], cc_g[i]);
-                    cc_g[i + 8] = fma(tmp0[i + 8], s_hi[i], cc_g[i + 8]);
-                    if (M_GT_8) {
-                        cc_g[i + 4] = fma(tmp0[i + 4], s_lo[i], cc_g[i + 4]);
-                        cc_g[i + 12] = fma(tmp0[i + 12], s_hi[i], cc_g[i + 12]);
+                    for (uint i = 0; i < 4; ++i) {
+                        aa[i] = a1[i];
+                        aa[i + 4] = a1_hi[i];
+                    }
+#pragma unroll
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
+#pragma unroll
+                        for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+                    }
+                    op.run(aa, bb, tmp0);
+
+                    const float4 s_lo = float4(
+                        float(smem.stage.s[buf][gg][xcol + 0u]),
+                        float(smem.stage.s[buf][gg][xcol + 1u]),
+                        float(smem.stage.s[buf][gg][xcol + 2u]),
+                        float(smem.stage.s[buf][gg][xcol + 3u]));
+                    const float4 s_hi = float4(
+                        float(smem.stage.s[buf][gg][xcol + 16u]),
+                        float(smem.stage.s[buf][gg][xcol + 17u]),
+                        float(smem.stage.s[buf][gg][xcol + 18u]),
+                        float(smem.stage.s[buf][gg][xcol + 19u]));
+#pragma unroll
+                    for (uint i = 0; i < 4; ++i) {
+                        cc_g[i] = fma(tmp0[i], s_lo[i], cc_g[i]);
+                        cc_g[i + 8] = fma(tmp0[i + 8], s_hi[i], cc_g[i + 8]);
+                        if (M_GT_8) {
+                            cc_g[i + 4] = fma(tmp0[i + 4], s_lo[i], cc_g[i + 4]);
+                            cc_g[i + 12] = fma(tmp0[i + 12], s_hi[i], cc_g[i + 12]);
+                        }
                     }
                 }
             }
@@ -3786,57 +4782,91 @@ kernel void ort_qwen4_moe_pre_nax(
             {
                 const threadgroup ushort* w_u16 =
                     reinterpret_cast<const threadgroup ushort*>(&smem.stage.w[buf][gg][0]);
-                auto tmp0 = op.template get_destination_cooperative_tensor<
-                    metal::remove_addrspace_t<decltype(aa)>,
-                    metal::remove_addrspace_t<decltype(bb)>,
-                    float>();
+                if constexpr (PRESCALE) {
+                    half sc_cache[4];
 #pragma unroll
-                for (uint i = 0; i < 16; ++i) tmp0[i] = 0.0f;
+                    for (uint i = 0; i < 4; ++i) {
+                        aa[i] = a0[i];
+                        aa[i + 4] = a0_hi[i];
+                    }
 #pragma unroll
-                for (uint i = 0; i < 4; ++i) {
-                    aa[i] = a0[i];
-                    aa[i + 4] = a0_hi[i];
-                }
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half sc = smem.stage.s[buf][gg][r_idx];
+                        sc_cache[part] = sc;
+                        const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + k4], sc);
 #pragma unroll
-                for (uint part = 0; part < 4; ++part) {
-                    const uint r_idx = part * 8u + row;
-                    const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
-#pragma unroll
-                    for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-                }
-                op.run(aa, bb, tmp0);
+                        for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+                    }
+                    op.run(aa, bb, cc_u);
 
 #pragma unroll
-                for (uint i = 0; i < 4; ++i) {
-                    aa[i] = a1[i];
-                    aa[i + 4] = a1_hi[i];
-                }
+                    for (uint i = 0; i < 4; ++i) {
+                        aa[i] = a1[i];
+                        aa[i + 4] = a1_hi[i];
+                    }
 #pragma unroll
-                for (uint part = 0; part < 4; ++part) {
-                    const uint r_idx = part * 8u + row;
-                    const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half4 q =
+                            unpack_std_int4_u16(w_u16[r_idx * 8u + 4u + k4], sc_cache[part]);
 #pragma unroll
-                    for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-                }
-                op.run(aa, bb, tmp0);
+                        for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+                    }
+                    op.run(aa, bb, cc_u);
+                } else {
+                    auto tmp0 = op.template get_destination_cooperative_tensor<
+                        metal::remove_addrspace_t<decltype(aa)>,
+                        metal::remove_addrspace_t<decltype(bb)>,
+                        float>();
+#pragma unroll
+                    for (uint i = 0; i < 16; ++i) tmp0[i] = 0.0f;
+#pragma unroll
+                    for (uint i = 0; i < 4; ++i) {
+                        aa[i] = a0[i];
+                        aa[i + 4] = a0_hi[i];
+                    }
+#pragma unroll
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
+#pragma unroll
+                        for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+                    }
+                    op.run(aa, bb, tmp0);
 
-                const float4 s_lo = float4(
-                    float(smem.stage.s[buf][gg][xcol + 0u]),
-                    float(smem.stage.s[buf][gg][xcol + 1u]),
-                    float(smem.stage.s[buf][gg][xcol + 2u]),
-                    float(smem.stage.s[buf][gg][xcol + 3u]));
-                const float4 s_hi = float4(
-                    float(smem.stage.s[buf][gg][xcol + 16u]),
-                    float(smem.stage.s[buf][gg][xcol + 17u]),
-                    float(smem.stage.s[buf][gg][xcol + 18u]),
-                    float(smem.stage.s[buf][gg][xcol + 19u]));
 #pragma unroll
-                for (uint i = 0; i < 4; ++i) {
-                    cc_u[i] = fma(tmp0[i], s_lo[i], cc_u[i]);
-                    cc_u[i + 8] = fma(tmp0[i + 8], s_hi[i], cc_u[i + 8]);
-                    if (M_GT_8) {
-                        cc_u[i + 4] = fma(tmp0[i + 4], s_lo[i], cc_u[i + 4]);
-                        cc_u[i + 12] = fma(tmp0[i + 12], s_hi[i], cc_u[i + 12]);
+                    for (uint i = 0; i < 4; ++i) {
+                        aa[i] = a1[i];
+                        aa[i + 4] = a1_hi[i];
+                    }
+#pragma unroll
+                    for (uint part = 0; part < 4; ++part) {
+                        const uint r_idx = part * 8u + row;
+                        const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
+#pragma unroll
+                        for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+                    }
+                    op.run(aa, bb, tmp0);
+
+                    const float4 s_lo = float4(
+                        float(smem.stage.s[buf][gg][xcol + 0u]),
+                        float(smem.stage.s[buf][gg][xcol + 1u]),
+                        float(smem.stage.s[buf][gg][xcol + 2u]),
+                        float(smem.stage.s[buf][gg][xcol + 3u]));
+                    const float4 s_hi = float4(
+                        float(smem.stage.s[buf][gg][xcol + 16u]),
+                        float(smem.stage.s[buf][gg][xcol + 17u]),
+                        float(smem.stage.s[buf][gg][xcol + 18u]),
+                        float(smem.stage.s[buf][gg][xcol + 19u]));
+#pragma unroll
+                    for (uint i = 0; i < 4; ++i) {
+                        cc_u[i] = fma(tmp0[i], s_lo[i], cc_u[i]);
+                        cc_u[i + 8] = fma(tmp0[i + 8], s_hi[i], cc_u[i + 8]);
+                        if (M_GT_8) {
+                            cc_u[i + 4] = fma(tmp0[i + 4], s_lo[i], cc_u[i + 4]);
+                            cc_u[i + 12] = fma(tmp0[i + 12], s_hi[i], cc_u[i + 12]);
+                        }
                     }
                 }
             }
@@ -3980,57 +5010,90 @@ kernel void ort_qwen4_moe_pre_nax(
             ? *reinterpret_cast<const device half4*>(a_hi + k_off + 16u)
             : half4(0);
 
-        auto tmp0 = op.template get_destination_cooperative_tensor<
-            metal::remove_addrspace_t<decltype(aa)>,
-            metal::remove_addrspace_t<decltype(bb)>,
-            float>();
+        if constexpr (PRESCALE) {
+            half sc_cache[4];
 #pragma unroll
-        for (uint i = 0; i < 16; ++i) tmp0[i] = 0.0f;
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a0[i];
+                aa[i + 4] = a0_hi[i];
+            }
 #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            aa[i] = a0[i];
-            aa[i + 4] = a0_hi[i];
-        }
+            for (uint part = 0; part < 4; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half sc = smem.stage.s[buf][gg][r_idx];
+                sc_cache[part] = sc;
+                const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + k4], sc);
 #pragma unroll
-        for (uint part = 0; part < 4; ++part) {
-            const uint r_idx = part * 8u + row;
-            const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
-#pragma unroll
-            for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-        }
-        op.run(aa, bb, tmp0);
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, cc0);
 
 #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            aa[i] = a1[i];
-            aa[i + 4] = a1_hi[i];
-        }
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a1[i];
+                aa[i + 4] = a1_hi[i];
+            }
 #pragma unroll
-        for (uint part = 0; part < 4; ++part) {
-            const uint r_idx = part * 8u + row;
-            const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
+            for (uint part = 0; part < 4; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + 4u + k4], sc_cache[part]);
 #pragma unroll
-            for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-        }
-        op.run(aa, bb, tmp0);
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, cc0);
+        } else {
+            auto tmp0 = op.template get_destination_cooperative_tensor<
+                metal::remove_addrspace_t<decltype(aa)>,
+                metal::remove_addrspace_t<decltype(bb)>,
+                float>();
+#pragma unroll
+            for (uint i = 0; i < 16; ++i) tmp0[i] = 0.0f;
+#pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a0[i];
+                aa[i + 4] = a0_hi[i];
+            }
+#pragma unroll
+            for (uint part = 0; part < 4; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + k4]);
+#pragma unroll
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, tmp0);
 
-        const float4 s_lo = float4(
-            float(smem.stage.s[buf][gg][xcol + 0u]),
-            float(smem.stage.s[buf][gg][xcol + 1u]),
-            float(smem.stage.s[buf][gg][xcol + 2u]),
-            float(smem.stage.s[buf][gg][xcol + 3u]));
-        const float4 s_hi = float4(
-            float(smem.stage.s[buf][gg][xcol + 16u]),
-            float(smem.stage.s[buf][gg][xcol + 17u]),
-            float(smem.stage.s[buf][gg][xcol + 18u]),
-            float(smem.stage.s[buf][gg][xcol + 19u]));
 #pragma unroll
-        for (uint i = 0; i < 4; ++i) {
-            cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
-            cc0[i + 8] = fma(tmp0[i + 8], s_hi[i], cc0[i + 8]);
-            if (M_GT_8) {
-                cc0[i + 4] = fma(tmp0[i + 4], s_lo[i], cc0[i + 4]);
-                cc0[i + 12] = fma(tmp0[i + 12], s_hi[i], cc0[i + 12]);
+            for (uint i = 0; i < 4; ++i) {
+                aa[i] = a1[i];
+                aa[i + 4] = a1_hi[i];
+            }
+#pragma unroll
+            for (uint part = 0; part < 4; ++part) {
+                const uint r_idx = part * 8u + row;
+                const half4 q = unpack_q4_noscale(w_u16[r_idx * 8u + 4u + k4]);
+#pragma unroll
+                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
+            }
+            op.run(aa, bb, tmp0);
+
+            const float4 s_lo = float4(
+                float(smem.stage.s[buf][gg][xcol + 0u]),
+                float(smem.stage.s[buf][gg][xcol + 1u]),
+                float(smem.stage.s[buf][gg][xcol + 2u]),
+                float(smem.stage.s[buf][gg][xcol + 3u]));
+            const float4 s_hi = float4(
+                float(smem.stage.s[buf][gg][xcol + 16u]),
+                float(smem.stage.s[buf][gg][xcol + 17u]),
+                float(smem.stage.s[buf][gg][xcol + 18u]),
+                float(smem.stage.s[buf][gg][xcol + 19u]));
+#pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                cc0[i] = fma(tmp0[i], s_lo[i], cc0[i]);
+                cc0[i + 8] = fma(tmp0[i + 8], s_hi[i], cc0[i + 8]);
+                if (M_GT_8) {
+                    cc0[i + 4] = fma(tmp0[i + 4], s_lo[i], cc0[i + 4]);
+                    cc0[i + 12] = fma(tmp0[i + 12], s_hi[i], cc0[i + 12]);
+                }
             }
         }
 
@@ -4083,12 +5146,22 @@ kernel void ort_qwen4_moe_pre_nax(
 }
 
 template [[host_name("ort_qwen4_moe_pre_nax_m8")]]
-kernel void ort_qwen4_moe_pre_nax<false>(
+kernel void ort_qwen4_moe_pre_nax<false, false>(
+    const device half*, const device uint*, const device half*,
+    const device uint*, const device half*, const device uint*, const device half*,
+    device half*, device half*, device half*, constant uint&, uint, uint, uint2);
+template [[host_name("ort_qwen4_moe_pre_nax_m8_prescale")]]
+kernel void ort_qwen4_moe_pre_nax<false, true>(
     const device half*, const device uint*, const device half*,
     const device uint*, const device half*, const device uint*, const device half*,
     device half*, device half*, device half*, constant uint&, uint, uint, uint2);
 template [[host_name("ort_qwen4_moe_pre_nax_m16")]]
-kernel void ort_qwen4_moe_pre_nax<true>(
+kernel void ort_qwen4_moe_pre_nax<true, false>(
+    const device half*, const device uint*, const device half*,
+    const device uint*, const device half*, const device uint*, const device half*,
+    device half*, device half*, device half*, constant uint&, uint, uint, uint2);
+template [[host_name("ort_qwen4_moe_pre_nax_m16_prescale")]]
+kernel void ort_qwen4_moe_pre_nax<true, true>(
     const device half*, const device uint*, const device half*,
     const device uint*, const device half*, const device uint*, const device half*,
     device half*, device half*, device half*, constant uint&, uint, uint, uint2);

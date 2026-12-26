@@ -1454,6 +1454,7 @@ fn matmulnbits_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
             && (1..=16).contains(&m)
             && crate::ops::packed_matmul::supports_nax_matmul(ctx);
         if use_nax_std_int4 {
+            let prescale = nax_fp16_scales_prescale_safe(ctx, &n.inputs[2])?;
             let a2 = ctx.reshape(a, &[m, k as i32])?;
             ctx.mark_fast("mlx_nax_std_int4_matmul");
             crate::ops::packed_matmul::nax_std_int4_matmul(
@@ -1463,6 +1464,7 @@ fn matmulnbits_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
                 scales2d,
                 big_n as i32,
                 k as i32,
+                prescale,
             )?
         } else {
             // Computing -zp*scale in fp16/bf16 can erase a large fraction of a
@@ -3809,6 +3811,92 @@ fn qmoe_activation(
     }
 }
 
+fn fp16_limit_bits(limit: f32) -> Option<u16> {
+    if limit.is_nan() || limit < 0.0 {
+        return None;
+    }
+    if limit == 0.0 {
+        return Some(0);
+    }
+    if limit >= 65504.0 {
+        return Some(0x7BFF);
+    }
+    let f = half::f16::from_f32(limit);
+    let bits = f.to_bits() & 0x7FFF;
+    if f.to_f32() > limit {
+        bits.checked_sub(1)
+    } else {
+        Some(bits)
+    }
+}
+
+fn fp16_bytes_max_abs_bits(bytes: &[u8]) -> u16 {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .fold(0u16, |acc, &b| acc.max(u16::from_ne_bytes(b) & 0x7FFFu16))
+}
+
+fn fp16_host_bytes_max_abs_bits(owned: &crate::host_bytes::HostBytes) -> Option<u16> {
+    owned.fold_chunks(0u16, |acc, chunk| acc.max(fp16_bytes_max_abs_bits(chunk)))
+}
+
+/// Returns `true` iff `scale_ref` is an immutable constant FP16 scale tensor whose every element
+/// satisfies `isfinite(s) && |s| <= 1.0`, allowing NAX kernels to dequantize weights into FP16
+/// `half((q - 8) * s)` before `multiply_accumulate` and accumulate directly across K-groups in
+/// FP32. This matches standard FP16-dequantized quantized GEMM (such as MLX's tiled `qmm` and
+/// FP16 `DequantizeLinear + MatMul`), guarantees zero FP16 overflow (`|(-8) * s| <= 8.0`), and
+/// bounds weight rounding to `<= 0.5 ULP_fp16(7 * |s|)` relative to exact per-group FP32
+/// post-group scaling (such as MLX's small-M `qmv` or `PRESCALE=false`). Dynamic, unowned,
+/// non-finite, or `|s| > 1.0` scale tensors return `false` and run exact per-group FP32
+/// post-group scaling (`PRESCALE=false`). Result is memoized on `Plan::nax_prescale_facts` with
+/// zero GPU sync.
+pub(crate) fn nax_fp16_scales_prescale_safe(
+    ctx: &mut TranslationContext,
+    scale_ref: &crate::engine::TensorRef,
+) -> Result<bool, MlxError> {
+    if !scale_ref.is_constant_initializer() {
+        return Ok(false);
+    }
+    if let Some(fact) = ctx.nax_prescale_fact(scale_ref) {
+        return Ok(fact);
+    }
+    // Reject unowned Src::Initializer raw pointers (potential mutable aliases) and any binding
+    // that cannot be keyed immutably for the lifetime of the Plan.
+    if scale_ref.binary_scale_binding_key().is_none() {
+        return Ok(false);
+    }
+    let is_safe = if scale_ref.source == Src::Initializer {
+        scale_ref.init.as_ref().is_some_and(|init| {
+            init.dtype == ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                && init.count != 0
+                && init.owned.as_ref().is_some_and(|owned| {
+                    init.count.checked_mul(2) == Some(owned.len())
+                        && fp16_host_bytes_max_abs_bits(owned).is_some_and(|m| m <= 0x3C00u16)
+                })
+        })
+    } else {
+        let host = ctx.raw_host(scale_ref)?;
+        if host.data.is_null()
+            || host.count == 0
+            || host.dtype != ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+        {
+            false
+        } else {
+            let bytes = host
+                .count
+                .checked_mul(2)
+                .ok_or("NAX prescale: scale byte count overflows")?;
+            ctx.validate_host_input_extent(scale_ref, bytes, "NAX FP16 prescale check")?;
+            let slice = unsafe { std::slice::from_raw_parts(host.data.cast::<u8>(), bytes) };
+            fp16_bytes_max_abs_bits(slice) <= 0x3C00u16
+        }
+    };
+    ctx.remember_nax_prescale_fact(scale_ref, is_safe);
+    Ok(is_safe)
+}
+
 pub(crate) fn qmoe_gather_scales_safe(
     ctx: &mut TranslationContext,
     scale_ref: &crate::engine::TensorRef,
@@ -3823,8 +3911,9 @@ pub(crate) fn qmoe_gather_scales_safe(
         return Ok(false);
     }
     let key = format!(
-        "{}#qmoe_{tag}_offset_safe_b{bits}_g{block}_k{k_dim}",
-        scale_ref.cache_key()
+        "{}#qmoe_{tag}_offset_safe_b{bits}_g{block}_k{k_dim}_m{:08x}",
+        scale_ref.cache_key(),
+        max_abs.to_bits()
     );
     if let Some(cached) = ctx.cache_get(&key) {
         let mut flag = false;
@@ -3840,11 +3929,53 @@ pub(crate) fn qmoe_gather_scales_safe(
     } else {
         match host.dtype {
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
-                let mut values = unsafe { matmulnbits_host_values::<u16>(host.data, host.count) };
-                values.all(|v| {
-                    let s = half::f16::from_bits(v).to_f32();
-                    s.is_finite() && s.abs() <= limit
-                })
+                // Single vectorized pass over FP16 scale bits; also seeds Plan::nax_prescale_facts
+                // for immutable constant scales so NAX prescale avoids a redundant 2+ GiB scan.
+                let bytes = host
+                    .count
+                    .checked_mul(2)
+                    .ok_or("QMoE: FP16 scale byte count overflows")?;
+                let max_bits = if scale_ref.source == Src::Initializer {
+                    if let Some(owned) = scale_ref
+                        .init
+                        .as_ref()
+                        .and_then(|init| init.owned.as_ref())
+                        .filter(|owned| owned.len() == bytes)
+                    {
+                        if let Some(m) = fp16_host_bytes_max_abs_bits(owned) {
+                            if host.count != 0
+                                && scale_ref.is_constant_initializer()
+                                && scale_ref.binary_scale_binding_key().is_some()
+                            {
+                                ctx.remember_nax_prescale_fact(scale_ref, m <= 0x3C00u16);
+                            }
+                            m
+                        } else {
+                            u16::MAX
+                        }
+                    } else {
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(host.data.cast::<u8>(), bytes) };
+                        fp16_bytes_max_abs_bits(slice)
+                    }
+                } else {
+                    ctx.validate_host_input_extent(scale_ref, bytes, "QMoE FP16 scale check")?;
+                    let slice =
+                        unsafe { std::slice::from_raw_parts(host.data.cast::<u8>(), bytes) };
+                    let m = fp16_bytes_max_abs_bits(slice);
+                    if host.count != 0
+                        && scale_ref.is_constant_initializer()
+                        && scale_ref.binary_scale_binding_key().is_some()
+                    {
+                        ctx.remember_nax_prescale_fact(scale_ref, m <= 0x3C00u16);
+                    }
+                    m
+                };
+                if host.count == 0 {
+                    true
+                } else {
+                    fp16_limit_bits(limit).is_some_and(|lb| max_bits <= lb)
+                }
             }
             ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => {
                 let mut values = unsafe { matmulnbits_host_values::<u16>(host.data, host.count) };
@@ -4698,7 +4829,29 @@ pub(crate) fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
         && !present(n, QMOE_IN_FC1_B)
         && !present(n, QMOE_IN_FC2_B)
         && t >= 1
-        && crate::ops::packed_matmul::supports_nax_matmul(ctx);
+        && crate::ops::packed_matmul::supports_nax_matmul(ctx)
+        // Require finite constant FP16 scales (f32::INFINITY admits all finite FP16 up to 65504.0,
+        // including |s| > 8188.0 since NAX QMoE never forms FP16 `-8 * s` bias) while routing
+        // non-finite (+/-Inf, NaN) and dynamic scales to the fallback so NaN/Inf semantics match
+        // whether NAX is enabled or disabled. Also seeds Plan::nax_prescale_facts in one pass.
+        && qmoe_gather_scales_safe(
+            ctx,
+            &n.inputs[QMOE_IN_FC1_S],
+            bits1,
+            block_size,
+            hidden as i32,
+            f32::INFINITY,
+            "fp16_finite",
+        )?
+        && qmoe_gather_scales_safe(
+            ctx,
+            &n.inputs[QMOE_IN_FC2_S],
+            bits2,
+            block_size,
+            inter as i32,
+            f32::INFINITY,
+            "fp16_finite",
+        )?;
     if use_nax_qmoe {
         let fc1_raw = ctx.resolve(&n.inputs[QMOE_IN_FC1_W])?;
         let fc1_s_raw = ctx.resolve(&n.inputs[QMOE_IN_FC1_S])?;
@@ -4710,32 +4863,27 @@ pub(crate) fn qmoe_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             && ctx.shape_of(fc2_s_raw) == [256, 2048, 16]
             && ctx.dtype_of(fc1_s_raw) == comp_dt
             && ctx.dtype_of(fc2_s_raw) == comp_dt
-            && qmoe_gather_scales_safe(
-                ctx,
-                &n.inputs[QMOE_IN_FC1_S],
-                bits1,
-                block_size,
-                hidden as i32,
-                65504.0,
-                "fp16",
-            )?
-            && qmoe_gather_scales_safe(
-                ctx,
-                &n.inputs[QMOE_IN_FC2_S],
-                bits2,
-                block_size,
-                inter as i32,
-                65504.0,
-                "fp16",
-            )?
         {
+            // NAX QMoE does not form FP16 `-8 * scale` affine biases; scales outside `|s| <= 1.0`
+            // (including dynamic, `|s| > 8188.0`, or non-finite scales) run exact per-group FP32
+            // post-group scaling (`prescale = false`).
+            let fc1_prescale = nax_fp16_scales_prescale_safe(ctx, &n.inputs[QMOE_IN_FC1_S])?;
+            let fc2_prescale = nax_fp16_scales_prescale_safe(ctx, &n.inputs[QMOE_IN_FC2_S])?;
             let xc = ctx.astype(x, comp_dt)?;
             let x2 = ctx.reshape(xc, &[t as i32, hidden as i32])?;
             let fc1_w = align_nax_qmoe_u32_weight(ctx, &n.inputs[QMOE_IN_FC1_W], fc1_raw)?;
             let fc2_w = align_nax_qmoe_u32_weight(ctx, &n.inputs[QMOE_IN_FC2_W], fc2_raw)?;
             ctx.mark_fast("mlx_nax_qwen4_qmoe");
             let out = crate::ops::packed_matmul::nax_qwen4_qmoe(
-                ctx, x2, router, fc1_w, fc1_s_raw, fc2_w, fc2_s_raw,
+                ctx,
+                x2,
+                router,
+                fc1_w,
+                fc1_s_raw,
+                fc2_w,
+                fc2_s_raw,
+                fc1_prescale,
+                fc2_prescale,
             )?;
             let out = ctx.astype(out, out_dt)?;
             let out = ctx.reshape(out, &xs)?;
@@ -5680,5 +5828,557 @@ mod compile_shape_safety_tests {
         // Second call must hit the cached aligned array directly.
         let cached = align_nax_qmoe_u32_weight(&mut ctx, &tref, sliced).unwrap();
         assert!(crate::ops::packed_matmul::array_is_aligned(cached, 16));
+    }
+
+    #[test]
+    fn nax_fp16_scales_prescale_safe_checks_bounds_and_immutability() {
+        use super::{Src, TranslationContext, nax_fp16_scales_prescale_safe};
+        use crate::engine::{InitData, Plan, TensorRef};
+        use crate::host_bytes::HostBytes;
+        use crate::mlx::Stream;
+        use std::sync::Arc;
+
+        const FLOAT: ort::ONNXTensorElementDataType =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        const FLOAT16: ort::ONNXTensorElementDataType =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+
+        let owned_f16_ref = |name: &str, bits: &[u16]| -> TensorRef {
+            let mut bytes = Vec::with_capacity(bits.len() * 2);
+            for &b in bits {
+                bytes.extend_from_slice(&b.to_le_bytes());
+            }
+            let owned = Arc::new(HostBytes::from(bytes));
+            let data = owned.as_ptr().cast();
+            TensorRef {
+                name: name.to_string(),
+                source: Src::Initializer,
+                ctx_index: 0,
+                constant: true,
+                shape_const: false,
+                init: Some(InitData {
+                    data,
+                    shape: vec![bits.len() as i64],
+                    dtype: FLOAT16,
+                    count: bits.len(),
+                    owned: Some(owned),
+                }),
+            }
+        };
+
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+
+        // Safe boundary values: +0.0, -0.0, min subnormal, max subnormal, +1.0, -1.0, typical small.
+        let safe_ref = owned_f16_ref(
+            "safe",
+            &[0x0000, 0x8000, 0x0001, 0x03ff, 0x3c00, 0xbc00, 0x2c00],
+        );
+        assert!(nax_fp16_scales_prescale_safe(&mut ctx, &safe_ref).unwrap());
+        // Second call hits Plan::nax_prescale_facts memo.
+        assert_eq!(ctx.nax_prescale_fact(&safe_ref), Some(true));
+        assert!(nax_fp16_scales_prescale_safe(&mut ctx, &safe_ref).unwrap());
+
+        // Mapped file-backed HostBytes spanning >64 KiB (pread path in fold_chunks) must detect
+        // safe <= 1.0 values and reject a single >1.0 or NaN element in a later chunk.
+        let mut mapped_bytes = Vec::with_capacity(80_000 * 2);
+        for _ in 0..80_000 {
+            mapped_bytes.extend_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        let pid = std::process::id();
+        let safe_path = std::env::temp_dir().join(format!("ort-mlx-quant-safe-{pid}.bin"));
+        std::fs::write(&safe_path, &mapped_bytes).unwrap();
+        let mapped_safe =
+            crate::host_bytes::map_file_range(&safe_path, 0, mapped_bytes.len(), false)
+                .unwrap()
+                .unwrap();
+        let mapped_safe_ref = TensorRef {
+            name: "mapped_safe".to_string(),
+            source: Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: false,
+            init: Some(InitData {
+                data: mapped_safe.as_ptr().cast(),
+                shape: vec![80_000],
+                dtype: FLOAT16,
+                count: 80_000,
+                owned: Some(mapped_safe),
+            }),
+        };
+        assert!(nax_fp16_scales_prescale_safe(&mut ctx, &mapped_safe_ref).unwrap());
+        std::fs::remove_file(&safe_path).unwrap();
+
+        mapped_bytes[70_000 * 2..70_000 * 2 + 2].copy_from_slice(&0x3c01u16.to_le_bytes());
+        let bad_path = std::env::temp_dir().join(format!("ort-mlx-quant-bad-{pid}.bin"));
+        std::fs::write(&bad_path, &mapped_bytes).unwrap();
+        let mapped_bad = crate::host_bytes::map_file_range(&bad_path, 0, mapped_bytes.len(), false)
+            .unwrap()
+            .unwrap();
+        let mapped_bad_ref = TensorRef {
+            name: "mapped_bad".to_string(),
+            source: Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: false,
+            init: Some(InitData {
+                data: mapped_bad.as_ptr().cast(),
+                shape: vec![80_000],
+                dtype: FLOAT16,
+                count: 80_000,
+                owned: Some(mapped_bad),
+            }),
+        };
+        assert!(!nax_fp16_scales_prescale_safe(&mut ctx, &mapped_bad_ref).unwrap());
+        std::fs::remove_file(&bad_path).unwrap();
+
+        // Unsafe values just above 1.0, large cancellation scale, +/-Inf, NaN.
+        for (label, bad_bits) in [
+            ("gt_one_pos", 0x3c01u16), // 1.0009765625
+            ("gt_one_neg", 0xbc01u16), // -1.0009765625
+            ("cancel_1025", half::f16::from_f32(1025.0).to_bits()),
+            ("pos_inf", 0x7c00u16),
+            ("neg_inf", 0xfc00u16),
+            ("qnan", 0x7e00u16),
+        ] {
+            let r = owned_f16_ref(label, &[0x3800, bad_bits, 0x3c00]);
+            assert!(
+                !nax_fp16_scales_prescale_safe(&mut ctx, &r).unwrap(),
+                "expected {label} ({bad_bits:#06x}) to disable prescale"
+            );
+            assert_eq!(ctx.nax_prescale_fact(&r), Some(false));
+        }
+
+        // Empty owned initializer -> false.
+        let empty_ref = owned_f16_ref("empty", &[]);
+        assert!(!nax_fp16_scales_prescale_safe(&mut ctx, &empty_ref).unwrap());
+
+        // Non-FP16 owned initializer -> false.
+        let f32_bytes = Arc::new(HostBytes::from(0.5f32.to_le_bytes().to_vec()));
+        let f32_ref = TensorRef {
+            name: "f32_scale".to_string(),
+            source: Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: false,
+            init: Some(InitData {
+                data: f32_bytes.as_ptr().cast(),
+                shape: vec![1],
+                dtype: FLOAT,
+                count: 1,
+                owned: Some(f32_bytes),
+            }),
+        };
+        assert!(!nax_fp16_scales_prescale_safe(&mut ctx, &f32_ref).unwrap());
+
+        // Unowned Src::Initializer raw pointer (mutable-alias hazard) -> false.
+        let raw_bits = [0x3800u16; 4];
+        let unowned_ref = TensorRef {
+            name: "unowned".to_string(),
+            source: Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: false,
+            init: Some(InitData {
+                data: raw_bits.as_ptr().cast(),
+                shape: vec![4],
+                dtype: FLOAT16,
+                count: 4,
+                owned: None,
+            }),
+        };
+        assert!(!nax_fp16_scales_prescale_safe(&mut ctx, &unowned_ref).unwrap());
+
+        // Dynamic Src::CtxInput and Src::Intermediate -> false.
+        let dyn_ref = TensorRef {
+            name: "dyn_scale".to_string(),
+            source: Src::CtxInput,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        assert!(!nax_fp16_scales_prescale_safe(&mut ctx, &dyn_ref).unwrap());
+
+        let inter_ref = TensorRef {
+            name: "inter_scale".to_string(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: true,
+            shape_const: false,
+            init: None,
+        };
+        assert!(!nax_fp16_scales_prescale_safe(&mut ctx, &inter_ref).unwrap());
+    }
+
+    #[test]
+    fn fp16_limit_bits_and_qmoe_gather_prescale_seeding() {
+        use super::{
+            Src, TranslationContext, fp16_limit_bits, nax_fp16_scales_prescale_safe,
+            qmoe_gather_scales_safe,
+        };
+        use crate::engine::{InitData, Plan, TensorRef};
+        use crate::host_bytes::HostBytes;
+        use crate::mlx::Stream;
+        use std::sync::Arc;
+
+        const FLOAT16: ort::ONNXTensorElementDataType =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+
+        assert_eq!(fp16_limit_bits(f32::NAN), None);
+        assert_eq!(fp16_limit_bits(-1.0), None);
+        assert_eq!(fp16_limit_bits(-0.0), Some(0x0000));
+        assert_eq!(fp16_limit_bits(0.0), Some(0x0000));
+        assert_eq!(fp16_limit_bits(4.0e-8), Some(0x0000)); // rounds up to min subnormal 5.96e-8
+        assert_eq!(fp16_limit_bits(1.0), Some(0x3c00));
+        assert_eq!(fp16_limit_bits(1.0006), Some(0x3c00)); // rounds up to 0x3c01 -> stepped down
+        assert_eq!(fp16_limit_bits(8188.0), Some(0x6fff));
+        assert_eq!(fp16_limit_bits(65504.0), Some(0x7bff));
+        assert_eq!(fp16_limit_bits(f32::INFINITY), Some(0x7bff));
+
+        let owned_f16_ref = |name: &str, bits: &[u16]| -> TensorRef {
+            let mut raw = Vec::with_capacity(bits.len() * 2);
+            for &b in bits {
+                raw.extend_from_slice(&b.to_ne_bytes());
+            }
+            let owned = Arc::new(HostBytes::from(raw));
+            let data = owned.as_ptr().cast();
+            TensorRef {
+                name: name.to_string(),
+                source: Src::Initializer,
+                ctx_index: 0,
+                constant: true,
+                shape_const: false,
+                init: Some(InitData {
+                    data,
+                    shape: vec![bits.len() as i64],
+                    dtype: FLOAT16,
+                    count: bits.len(),
+                    owned: Some(owned),
+                }),
+            }
+        };
+
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+
+        // Single-pass qmoe_gather_scales_safe both checks the QMoE limit and seeds prescale facts.
+        let small = owned_f16_ref("small", &[0x3800, 0xbc00]); // 0.5, -1.0
+        assert!(qmoe_gather_scales_safe(&mut ctx, &small, 4, 32, 2048, 65504.0, "fp16").unwrap());
+        assert_eq!(ctx.nax_prescale_fact(&small), Some(true));
+        assert!(nax_fp16_scales_prescale_safe(&mut ctx, &small).unwrap());
+
+        // Safe for QMoE offset (<= 8188.0) but unsafe for NAX prescale (> 1.0).
+        let medium = owned_f16_ref("medium", &[0x3c01, 0x4000]); // 1.0009765625, 2.0
+        assert!(qmoe_gather_scales_safe(&mut ctx, &medium, 4, 32, 2048, 65504.0, "fp16").unwrap());
+        assert_eq!(ctx.nax_prescale_fact(&medium), Some(false));
+        assert!(!nax_fp16_scales_prescale_safe(&mut ctx, &medium).unwrap());
+
+        // +Inf is rejected even when limit is +Inf (f32::MAX / 8 > 65504).
+        let inf = owned_f16_ref("inf", &[0x3800, 0x7c00]);
+        assert!(
+            !qmoe_gather_scales_safe(&mut ctx, &inf, 4, 32, 2048, f32::INFINITY, "fp16").unwrap()
+        );
+        assert_eq!(ctx.nax_prescale_fact(&inf), Some(false));
+
+        // Large finite FP16 scale (12000.0 > 65504/8 = 8188.0): calling with f32::INFINITY
+        // must NOT poison the cache for a subsequent 65504.0 offset-safety check.
+        let large = owned_f16_ref("large", &[0x71dc, 0x71dc]); // 12000.0
+        assert!(
+            qmoe_gather_scales_safe(&mut ctx, &large, 4, 32, 2048, f32::INFINITY, "fp16").unwrap()
+        );
+        assert!(
+            !qmoe_gather_scales_safe(&mut ctx, &large, 4, 32, 2048, 65504.0, "fp16").unwrap(),
+            "max_abs must be part of cache key so f32::INFINITY does not poison 65504.0"
+        );
+    }
+
+    #[test]
+    fn qmoe_op_nax_postscale_handles_large_scales_and_preserves_inf_parity() {
+        use super::{NodeDesc, Src, TranslationContext, mlx, qmoe_op};
+        use crate::engine::{InitData, OutRef, Plan, TensorRef};
+        use crate::host_bytes::HostBytes;
+        use crate::mlx::{Array, Stream};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        const FLOAT16: ort::ONNXTensorElementDataType =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+            return;
+        }
+        ctx.set_trace_enabled_for_test(true);
+
+        let out_ref = |name: &str| OutRef {
+            name: name.to_string(),
+            external: false,
+            ctx_index: 0,
+            otype: FLOAT16,
+        };
+
+        // x: [1, 2048] FP16 with x[0]=0.0625, x[2]=0.03125 so expert 0 produces
+        // inter[0] = silu(0.0625)*0.0625 ≈ 0.002014, inter[1] = silu(0.0625)*0.03125 ≈ 0.001007.
+        let mut x_bits = vec![0u16; 2048];
+        x_bits[0] = half::f16::from_f32(0.0625).to_bits();
+        x_bits[2] = half::f16::from_f32(0.03125).to_bits();
+        let x_arr = ctx.keep(Array::from_data(
+            x_bits.as_ptr().cast(),
+            &[1, 2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        ctx.bind(&out_ref("x"), x_arr);
+
+        // router: [1, 256] FP16 strongly selecting expert 0 (softmax weight ≈ 1.0).
+        let mut r_bits = vec![half::f16::from_f32(-20.0).to_bits(); 256];
+        r_bits[0] = half::f16::from_f32(10.0).to_bits();
+        let r_arr = ctx.keep(Array::from_data(
+            r_bits.as_ptr().cast(),
+            &[1, 256],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        ctx.bind(&out_ref("router"), r_arr);
+
+        // fc1_w: [256, 1024, 1024] uint8 (0x88 => q=8 => 0). Expert 0:
+        //   row 0 (gate[0]): byte 0 = 0x89 (+1 on k=0)
+        //   row 1 (up[0]):   byte 0 = 0x89 (+1 on k=0)
+        //   row 2 (gate[1]): byte 0 = 0x89 (+1 on k=0)
+        //   row 3 (up[1]):   byte 1 = 0x89 (+1 on k=2)
+        let mut fc1_w_bytes = vec![0x88u8; 256 * 1024 * 1024];
+        fc1_w_bytes[0] = 0x89;
+        fc1_w_bytes[1024] = 0x89;
+        fc1_w_bytes[2 * 1024] = 0x89;
+        fc1_w_bytes[3 * 1024 + 1] = 0x89;
+        let fc1_w_arr = ctx.keep(Array::from_data(
+            fc1_w_bytes.as_ptr().cast(),
+            &[256, 1024, 1024],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        ctx.bind(&out_ref("fc1_w"), fc1_w_arr);
+
+        // fc1_s: owned constant FP16 initializer with scale 1.0 (finite and <= 1.0).
+        let owned_f16_tensor = |name: &str, shape: Vec<i64>, fill_bits: u16| -> TensorRef {
+            let count: usize = shape.iter().map(|&d| d as usize).product();
+            let mut raw = Vec::with_capacity(count * 2);
+            let b = fill_bits.to_ne_bytes();
+            for _ in 0..count {
+                raw.extend_from_slice(&b);
+            }
+            let owned = Arc::new(HostBytes::from(raw));
+            let data = owned.as_ptr().cast();
+            TensorRef {
+                name: name.to_string(),
+                source: Src::Initializer,
+                ctx_index: 0,
+                constant: true,
+                shape_const: false,
+                init: Some(InitData {
+                    data,
+                    shape,
+                    dtype: FLOAT16,
+                    count,
+                    owned: Some(owned),
+                }),
+            }
+        };
+        let fc1_s_ref = owned_f16_tensor(
+            "fc1_s_const",
+            vec![256, 1024, 64],
+            half::f16::from_f32(1.0).to_bits(),
+        );
+
+        // fc2_w: [256, 2048, 256] uint8. Expert 0 row 0 byte 0 = 0x79 (+1 on inter[0], -1 on inter[1])
+        // so group 0 has mixed-sign codes with strictly positive dot (inter[0] - inter[1] ≈ 0.001007).
+        let mut fc2_w_bytes = vec![0x88u8; 256 * 2048 * 256];
+        fc2_w_bytes[0] = 0x79;
+        let fc2_w_arr = ctx.keep(Array::from_data(
+            fc2_w_bytes.as_ptr().cast(),
+            &[256, 2048, 256],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        ctx.bind(&out_ref("fc2_w"), fc2_w_arr);
+
+        let inter_ref = |name: &str| TensorRef {
+            name: name.to_string(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let absent_ref = || TensorRef {
+            name: String::new(),
+            source: Src::Absent,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+
+        let make_node = |fc2_s_ref: TensorRef, out_name: &str| -> NodeDesc {
+            let mut ints = HashMap::new();
+            ints.insert("k".to_string(), 8);
+            ints.insert("expert_weight_bits".to_string(), 4);
+            ints.insert("block_size".to_string(), 32);
+            ints.insert("swiglu_fusion".to_string(), 1);
+            let mut floats = HashMap::new();
+            floats.insert("activation_alpha".to_string(), 1.0);
+            floats.insert("activation_beta".to_string(), 0.0);
+            let mut strings = HashMap::new();
+            strings.insert("activation_type".to_string(), "swiglu".to_string());
+            NodeDesc {
+                node_id: 0,
+                name: out_name.to_string(),
+                op_type: "QMoE".to_string(),
+                domain: "com.microsoft".to_string(),
+                since_version: 1,
+                compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
+                ints,
+                floats,
+                int_arrays: HashMap::new(),
+                float_arrays: HashMap::new(),
+                strings,
+                string_arrays: HashMap::new(),
+                tensors: HashMap::new(),
+                inputs: vec![
+                    inter_ref("x"),
+                    inter_ref("router"),
+                    inter_ref("fc1_w"),
+                    fc1_s_ref.clone(),
+                    absent_ref(),
+                    inter_ref("fc2_w"),
+                    fc2_s_ref,
+                    absent_ref(),
+                ],
+                outputs: vec![out_ref(out_name)],
+                subgraphs: Vec::new(),
+                qdq: None,
+                lut4: None,
+                packed_weight: None,
+                gdn_updates_cols: None,
+            }
+        };
+
+        let eval_out0 = |ctx: &mut TranslationContext, out_name: &str| -> f32 {
+            let out = ctx.resolve(&inter_ref(out_name)).unwrap();
+            let out_f32 = ctx.astype(out, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+            unsafe {
+                assert_eq!(mlx::mlx_array_eval(out_f32), 0);
+                let ptr = mlx::mlx_array_data_float32(out_f32);
+                assert!(!ptr.is_null());
+                *ptr
+            }
+        };
+
+        let g = 0.0625f32;
+        let silu_g = g / (1.0 + (-g).exp());
+        let expected_dot = silu_g * (0.0625 - 0.03125); // ≈ 0.001007
+
+        // Case 1: finite constant FP16 scale 12000.0 (> 8188.0) -> dispatches NAX QMoE postscale
+        // (since NAX QMoE never forms FP16 -8*s bias) and matches expected finite value.
+        let node_large = make_node(
+            owned_f16_tensor(
+                "fc2_s_large",
+                vec![256, 2048, 16],
+                half::f16::from_f32(12000.0).to_bits(),
+            ),
+            "out_large",
+        );
+        qmoe_op(&mut ctx, &node_large).unwrap();
+        assert!(matches!(
+            ctx.take_path_mark(),
+            Some(crate::trace::PathMark::Fast("mlx_nax_qwen4_qmoe"))
+        ));
+        let v_large = eval_out0(&mut ctx, "out_large");
+        assert!(
+            v_large.is_finite() && (v_large - expected_dot * 12000.0).abs() < 0.25,
+            "large scale 12000.0: got {v_large}, expected ≈ {}",
+            expected_dot * 12000.0
+        );
+
+        // Case 2: dynamic non-constant fc2_s -> routes to fallback (same semantics whether NAX is
+        // enabled or disabled) and computes the exact expected finite output.
+        let dyn_s_bits = vec![half::f16::from_f32(1.0).to_bits(); 256 * 2048 * 16];
+        let dyn_s_arr = ctx.keep(Array::from_data(
+            dyn_s_bits.as_ptr().cast(),
+            &[256, 2048, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        ctx.bind(&out_ref("fc2_s_dyn"), dyn_s_arr);
+        let node_dyn = make_node(inter_ref("fc2_s_dyn"), "out_dyn");
+        qmoe_op(&mut ctx, &node_dyn).unwrap();
+        assert!(
+            !matches!(
+                ctx.take_path_mark(),
+                Some(crate::trace::PathMark::Fast("mlx_nax_qwen4_qmoe"))
+            ),
+            "dynamic scales must use fallback for NaN/Inf parity"
+        );
+        let v_dyn = eval_out0(&mut ctx, "out_dyn");
+        assert!(
+            (v_dyn - expected_dot).abs() < 1e-4,
+            "dynamic scale 1.0: got {v_dyn}, expected ≈ {expected_dot}"
+        );
+
+        // Case 3: +Inf scale on group 0 with mixed-sign codes (+1, -1) -> routes to fallback
+        // (same NaN result via (+Inf)+(-Inf) as when NAX is disabled).
+        let mut inf_raw = Vec::with_capacity(256 * 2048 * 16 * 2);
+        let one_b = half::f16::from_f32(1.0).to_bits().to_ne_bytes();
+        for _ in 0..(256 * 2048 * 16) {
+            inf_raw.extend_from_slice(&one_b);
+        }
+        inf_raw[0..2].copy_from_slice(&0x7c00u16.to_ne_bytes());
+        let inf_owned = Arc::new(HostBytes::from(inf_raw));
+        let inf_ref = TensorRef {
+            name: "fc2_s_inf".to_string(),
+            source: Src::Initializer,
+            ctx_index: 0,
+            constant: true,
+            shape_const: false,
+            init: Some(InitData {
+                data: inf_owned.as_ptr().cast(),
+                shape: vec![256, 2048, 16],
+                dtype: FLOAT16,
+                count: 256 * 2048 * 16,
+                owned: Some(inf_owned),
+            }),
+        };
+        let node_inf = make_node(inf_ref, "out_inf");
+        qmoe_op(&mut ctx, &node_inf).unwrap();
+        assert!(
+            !matches!(
+                ctx.take_path_mark(),
+                Some(crate::trace::PathMark::Fast("mlx_nax_qwen4_qmoe"))
+            ),
+            "+Inf scale must use fallback to preserve NaN/Inf parity with non-NAX QMoE"
+        );
+        let v_inf = eval_out0(&mut ctx, "out_inf");
+        assert!(
+            v_inf.is_nan(),
+            "+Inf scale with mixed-sign codes must match fallback NaN, got {v_inf}"
+        );
     }
 }
