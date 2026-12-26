@@ -328,23 +328,17 @@ class Int8PagedDecodeNax : public mx::Primitive {
     out.set_data(mx::allocator::malloc(out.nbytes()));
 
     if (pv_mode_ == 0) {
-      mx::array q_scaled_hi({kKvHeads, 48, kHeadDim}, mx::float16, nullptr, {});
-      mx::array q_scaled_lo({kKvHeads, 48, kHeadDim}, mx::float16, nullptr, {});
-      mx::array q_row_scale_hi({kKvHeads, 48}, mx::float32, nullptr, {});
-      mx::array q_row_scale_lo({kKvHeads, 48}, mx::float32, nullptr, {});
+      mx::array q_scaled({kKvHeads, 48, kHeadDim}, mx::float16, nullptr, {});
+      mx::array q_row_scale({kKvHeads, 48}, mx::float32, nullptr, {});
       mx::array need_exact_row({kQueryHeads, nq}, mx::uint8, nullptr, {});
       mx::array partials({kQueryHeads, nq, partitions_, kHeadDim}, mx::float32, nullptr, {});
       mx::array sums({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
       mx::array maxima({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
       mx::array partial_lost({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
-      q_scaled_hi.set_data(mx::allocator::malloc(q_scaled_hi.nbytes()));
-      encoder.add_temporary(q_scaled_hi);
-      q_scaled_lo.set_data(mx::allocator::malloc(q_scaled_lo.nbytes()));
-      encoder.add_temporary(q_scaled_lo);
-      q_row_scale_hi.set_data(mx::allocator::malloc(q_row_scale_hi.nbytes()));
-      encoder.add_temporary(q_row_scale_hi);
-      q_row_scale_lo.set_data(mx::allocator::malloc(q_row_scale_lo.nbytes()));
-      encoder.add_temporary(q_row_scale_lo);
+      q_scaled.set_data(mx::allocator::malloc(q_scaled.nbytes()));
+      encoder.add_temporary(q_scaled);
+      q_row_scale.set_data(mx::allocator::malloc(q_row_scale.nbytes()));
+      encoder.add_temporary(q_row_scale);
       need_exact_row.set_data(mx::allocator::malloc(need_exact_row.nbytes()));
       encoder.add_temporary(need_exact_row);
       partials.set_data(mx::allocator::malloc(partials.nbytes()));
@@ -367,31 +361,28 @@ class Int8PagedDecodeNax : public mx::Primitive {
       encoder.set_input_array(aligned[0], 0);
       encoder.set_input_array(aligned[7], 1);
       encoder.set_input_array(aligned[8], 2);
-      encoder.set_output_array(q_scaled_hi, 3);
-      encoder.set_output_array(q_scaled_lo, 4);
-      encoder.set_output_array(q_row_scale_hi, 5);
-      encoder.set_output_array(q_row_scale_lo, 6);
-      encoder.set_output_array(need_exact_row, 7);
-      encoder.set_bytes(fast_params, 8);
+      encoder.set_output_array(q_scaled, 3);
+      encoder.set_output_array(q_row_scale, 4);
+      encoder.set_output_array(need_exact_row, 5);
+      encoder.set_bytes(fast_params, 6);
       encoder.dispatch_threadgroups({kKvHeads, 6, 1}, {256, 1, 1});
       encoder.barrier();
 
       encoder.set_compute_pipeline_state(pipelines.dec_nax_fast);
-      encoder.set_input_array(q_scaled_hi, 0);
-      encoder.set_input_array(q_scaled_lo, 1);
-      encoder.set_input_array(q_row_scale_hi, 2);
-      encoder.set_input_array(q_row_scale_lo, 3);
-      encoder.set_input_array(aligned[1], 4);
-      encoder.set_input_array(aligned[2], 5);
-      encoder.set_input_array(aligned[3], 6);
-      encoder.set_input_array(aligned[4], 7);
-      encoder.set_input_array(aligned[5], 8);
-      encoder.set_input_array(aligned[6], 9);
-      encoder.set_output_array(partials, 10);
-      encoder.set_output_array(sums, 11);
-      encoder.set_output_array(maxima, 12);
-      encoder.set_output_array(partial_lost, 13);
-      encoder.set_bytes(fast_params, 14);
+      encoder.set_input_array(q_scaled, 0);
+      encoder.set_input_array(q_row_scale, 1);
+      encoder.set_input_array(aligned[1], 2);
+      encoder.set_input_array(aligned[2], 3);
+      encoder.set_input_array(aligned[3], 4);
+      encoder.set_input_array(aligned[4], 5);
+      encoder.set_input_array(aligned[5], 6);
+      encoder.set_input_array(aligned[6], 7);
+      encoder.set_input_array(aligned[8], 8);
+      encoder.set_output_array(partials, 9);
+      encoder.set_output_array(sums, 10);
+      encoder.set_output_array(maxima, 11);
+      encoder.set_output_array(partial_lost, 12);
+      encoder.set_bytes(fast_params, 13);
       encoder.dispatch_threadgroups({kKvHeads, 1, static_cast<size_t>(partitions_)}, {256, 1, 1});
       encoder.barrier();
 
@@ -608,19 +599,13 @@ class Int8PagedPrefillNax : public mx::Primitive {
     }
 
     if (pv_mode_ == 0) {
-      mx::array q_scaled_hi({kKvHeads, nq_pad * 6, kHeadDim}, mx::float16, nullptr, {});
-      mx::array q_scaled_lo({kKvHeads, nq_pad * 6, kHeadDim}, mx::float16, nullptr, {});
-      mx::array q_row_scale_hi({kKvHeads, nq_pad * 6}, mx::float32, nullptr, {});
-      mx::array q_row_scale_lo({kKvHeads, nq_pad * 6}, mx::float32, nullptr, {});
+      mx::array q_scaled({kKvHeads, nq_pad * 6, kHeadDim}, mx::float16, nullptr, {});
+      mx::array q_row_scale({kKvHeads, nq_pad * 6}, mx::float32, nullptr, {});
       mx::array need_exact_row({kQueryHeads, nq}, mx::uint8, nullptr, {});
-      q_scaled_hi.set_data(mx::allocator::malloc(q_scaled_hi.nbytes()));
-      encoder.add_temporary(q_scaled_hi);
-      q_scaled_lo.set_data(mx::allocator::malloc(q_scaled_lo.nbytes()));
-      encoder.add_temporary(q_scaled_lo);
-      q_row_scale_hi.set_data(mx::allocator::malloc(q_row_scale_hi.nbytes()));
-      encoder.add_temporary(q_row_scale_hi);
-      q_row_scale_lo.set_data(mx::allocator::malloc(q_row_scale_lo.nbytes()));
-      encoder.add_temporary(q_row_scale_lo);
+      q_scaled.set_data(mx::allocator::malloc(q_scaled.nbytes()));
+      encoder.add_temporary(q_scaled);
+      q_row_scale.set_data(mx::allocator::malloc(q_row_scale.nbytes()));
+      encoder.add_temporary(q_row_scale);
       need_exact_row.set_data(mx::allocator::malloc(need_exact_row.nbytes()));
       encoder.add_temporary(need_exact_row);
 
@@ -632,30 +617,26 @@ class Int8PagedPrefillNax : public mx::Primitive {
       encoder.set_input_array(aligned[0], 0);
       encoder.set_input_array(aligned[7], 1);
       encoder.set_input_array(aligned[8], 2);
-      encoder.set_output_array(q_scaled_hi, 3);
-      encoder.set_output_array(q_scaled_lo, 4);
-      encoder.set_output_array(q_row_scale_hi, 5);
-      encoder.set_output_array(q_row_scale_lo, 6);
-      encoder.set_output_array(need_exact_row, 7);
-      encoder.set_bytes(fast_params, 8);
+      encoder.set_output_array(q_scaled, 3);
+      encoder.set_output_array(q_row_scale, 4);
+      encoder.set_output_array(need_exact_row, 5);
+      encoder.set_bytes(fast_params, 6);
       encoder.dispatch_threadgroups({kQueryHeads, q_blks, 1}, {256, 1, 1});
       encoder.barrier();
 
       encoder.set_compute_pipeline_state(pipelines.pref_nax_fast);
-      encoder.set_input_array(q_scaled_hi, 0);
-      encoder.set_input_array(q_scaled_lo, 1);
-      encoder.set_input_array(q_row_scale_hi, 2);
-      encoder.set_input_array(q_row_scale_lo, 3);
-      encoder.set_input_array(aligned[1], 4);
-      encoder.set_input_array(aligned[2], 5);
-      encoder.set_input_array(aligned[3], 6);
-      encoder.set_input_array(aligned[4], 7);
-      encoder.set_input_array(aligned[5], 8);
-      encoder.set_input_array(aligned[6], 9);
-      encoder.set_input_array(aligned[8], 10);
-      encoder.set_output_array(out, 11);
-      encoder.set_output_array(need_exact_row, 12);
-      encoder.set_bytes(fast_params, 13);
+      encoder.set_input_array(q_scaled, 0);
+      encoder.set_input_array(q_row_scale, 1);
+      encoder.set_input_array(aligned[1], 2);
+      encoder.set_input_array(aligned[2], 3);
+      encoder.set_input_array(aligned[3], 4);
+      encoder.set_input_array(aligned[4], 5);
+      encoder.set_input_array(aligned[5], 6);
+      encoder.set_input_array(aligned[6], 7);
+      encoder.set_input_array(aligned[8], 8);
+      encoder.set_output_array(out, 9);
+      encoder.set_output_array(need_exact_row, 10);
+      encoder.set_bytes(fast_params, 11);
       encoder.dispatch_threadgroups({q_blks, kKvHeads, 1}, {256, 1, 1});
 
       // Overlay only rows flagged by `pref_prescale_q_fast` (non-finite, subnormal,
@@ -774,15 +755,9 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
     need_exact_row.set_data(mx::allocator::malloc(need_exact_row.nbytes()));
 
     const int nq_pad = is_prefill_ ? ((nq + 7) / 8) * 8 : 8;
-    mx::array q_scaled_hi({kKvHeads, nq_pad * 6, kHeadDim}, mx::float16, nullptr, {});
-    mx::array q_scaled_lo({kKvHeads, nq_pad * 6, kHeadDim}, mx::float16, nullptr, {});
-    mx::array q_row_scale_lo({kKvHeads, nq_pad * 6}, mx::float32, nullptr, {});
-    q_scaled_hi.set_data(mx::allocator::malloc(q_scaled_hi.nbytes()));
-    encoder.add_temporary(q_scaled_hi);
-    q_scaled_lo.set_data(mx::allocator::malloc(q_scaled_lo.nbytes()));
-    encoder.add_temporary(q_scaled_lo);
-    q_row_scale_lo.set_data(mx::allocator::malloc(q_row_scale_lo.nbytes()));
-    encoder.add_temporary(q_row_scale_lo);
+    mx::array q_scaled({kKvHeads, nq_pad * 6, kHeadDim}, mx::float16, nullptr, {});
+    q_scaled.set_data(mx::allocator::malloc(q_scaled.nbytes()));
+    encoder.add_temporary(q_scaled);
 
     if (is_prefill_) {
       const Int8PrefillNaxFastParams params{nq, nq_pad, 1, 0, scale_, scale_ * kLog2E};
@@ -791,12 +766,10 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
       encoder.set_input_array(aligned[0], 0);
       encoder.set_input_array(aligned[1], 1);
       encoder.set_input_array(aligned[2], 2);
-      encoder.set_output_array(q_scaled_hi, 3);
-      encoder.set_output_array(q_scaled_lo, 4);
-      encoder.set_output_array(q_row_scale, 5);
-      encoder.set_output_array(q_row_scale_lo, 6);
-      encoder.set_output_array(need_exact_row, 7);
-      encoder.set_bytes(params, 8);
+      encoder.set_output_array(q_scaled, 3);
+      encoder.set_output_array(q_row_scale, 4);
+      encoder.set_output_array(need_exact_row, 5);
+      encoder.set_bytes(params, 6);
       encoder.dispatch_threadgroups({kQueryHeads, q_blks, 1}, {256, 1, 1});
     } else {
       const Int8DecodeNaxFastParams params{nq, 1, 1, 0, scale_, scale_ * kLog2E};
@@ -804,12 +777,10 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
       encoder.set_input_array(aligned[0], 0);
       encoder.set_input_array(aligned[1], 1);
       encoder.set_input_array(aligned[2], 2);
-      encoder.set_output_array(q_scaled_hi, 3);
-      encoder.set_output_array(q_scaled_lo, 4);
-      encoder.set_output_array(q_row_scale, 5);
-      encoder.set_output_array(q_row_scale_lo, 6);
-      encoder.set_output_array(need_exact_row, 7);
-      encoder.set_bytes(params, 8);
+      encoder.set_output_array(q_scaled, 3);
+      encoder.set_output_array(q_row_scale, 4);
+      encoder.set_output_array(need_exact_row, 5);
+      encoder.set_bytes(params, 6);
       encoder.dispatch_threadgroups({kKvHeads, 6, 1}, {256, 1, 1});
     }
   }
