@@ -101,11 +101,22 @@ pub(crate) unsafe fn build_plan(
         plan.general.enabled = false;
     }
     // Initial internal capture does not reinterpret whole-plan attention/KV
-    // policies. Keep their established decode/prefill/eager routes unchanged.
+    // policies or mid-partition QMoE streaming plans. Keep their established
+    // decode/prefill/eager routes unchanged.
+    let streams_qmoe = !plan.compiled.enabled
+        && !plan.prefill.enabled
+        && !plan.general.enabled
+        && crate::engine::nodes_will_stream_qmoe(&plan.nodes, plan.stream_qmoe_every, |node| {
+            matches!(
+                node.op_type.as_str(),
+                "QMoE" | "Qwen4MoeBlock" | "Qwen4MoeBlockAndNorm"
+            )
+        });
     if !plan.requires_cpu_stream
         && !plan.native_attention_decode
         && !plan.dedicated_decode_stream
         && !plan.narrow_shared_kv
+        && !streams_qmoe
         && plan.stable_cross_ctx_indices.is_empty()
     {
         plan.regional = crate::regional::Schedule::build(&plan.nodes);

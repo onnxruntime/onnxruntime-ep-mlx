@@ -350,8 +350,20 @@ pub(crate) fn split_annotated_layer_clusters(
 ) -> Vec<Vec<NodeId>> {
     let mut split = Vec::with_capacity(clusters.len());
     for cluster in clusters {
+        let total_layer_ends = cluster
+            .iter()
+            .filter(|&&node| {
+                graph
+                    .node(node)
+                    .outputs
+                    .iter()
+                    .flatten()
+                    .any(|output| layer_boundary_outputs.contains(output))
+            })
+            .count();
         let mut part = Vec::new();
         let mut layers_in_part = 0usize;
+        let mut seen_layer_ends = 0usize;
         for node in cluster {
             part.push(node);
             let layer_end = graph
@@ -362,7 +374,10 @@ pub(crate) fn split_annotated_layer_clusters(
                 .any(|output| layer_boundary_outputs.contains(output));
             if layer_end {
                 layers_in_part += 1;
-                if layers_in_part == layers_per_partition {
+                seen_layer_ends += 1;
+                // Avoid stranding trailing nodes (such as the final layer, RMSNorm, and lm_head)
+                // in a tiny extra partition when `total_layer_ends` is a multiple of the span.
+                if layers_in_part == layers_per_partition && seen_layer_ends < total_layer_ends {
                     split.push(std::mem::take(&mut part));
                     layers_in_part = 0;
                 }
@@ -1630,5 +1645,54 @@ mod atomic_region_tests {
             &conn_modes,
         );
         assert_eq!(clusters.len(), 2);
+    }
+
+    #[test]
+    fn split_annotated_layer_clusters_keeps_trailing_tail_with_final_partition() {
+        // Chain of `num_boundaries` layer-boundary nodes followed by `tail_nodes` post-layer ops
+        // (e.g. final layer, RMSNorm, lm_head).
+        let build_chain = |num_boundaries: usize, tail_nodes: usize| {
+            let mut graph = Graph::new();
+            let input = graph.create_named_value("input", DataType::Float32, static_shape([1]));
+            graph.add_input(input);
+            let mut prev = input;
+            let mut nodes = Vec::with_capacity(num_boundaries + tail_nodes);
+            let mut boundaries = HashSet::new();
+            for i in 0..(num_boundaries + tail_nodes) {
+                let v =
+                    graph.create_named_value(format!("v{i}"), DataType::Float32, static_shape([1]));
+                let n =
+                    graph.insert_node(Node::new(NodeId(0), "Compute", vec![Some(prev)], vec![v]));
+                if i < num_boundaries {
+                    boundaries.insert(v);
+                }
+                nodes.push(n);
+                prev = v;
+            }
+            (graph, nodes, boundaries)
+        };
+
+        // Exact multiple with trailing nodes: 4 boundaries, span 2, 2 tail nodes -> 2 partitions
+        // (`[0..2]` and `[2..6]`), not an orphaned 3rd `[4..6]` partition.
+        let (graph, nodes, boundaries) = build_chain(4, 2);
+        let split = split_annotated_layer_clusters(&graph, vec![nodes.clone()], &boundaries, 2);
+        assert_eq!(split, vec![nodes[0..2].to_vec(), nodes[2..6].to_vec()]);
+
+        // Exact multiple without trailing nodes: 4 boundaries, span 2 -> 2 partitions.
+        let (graph, nodes, boundaries) = build_chain(4, 0);
+        let split = split_annotated_layer_clusters(&graph, vec![nodes.clone()], &boundaries, 2);
+        assert_eq!(split, vec![nodes[0..2].to_vec(), nodes[2..4].to_vec()]);
+
+        // Non-multiple with trailing nodes: 5 boundaries, span 2, 2 tail nodes -> 3 partitions.
+        let (graph, nodes, boundaries) = build_chain(5, 2);
+        let split = split_annotated_layer_clusters(&graph, vec![nodes.clone()], &boundaries, 2);
+        assert_eq!(
+            split,
+            vec![
+                nodes[0..2].to_vec(),
+                nodes[2..4].to_vec(),
+                nodes[4..7].to_vec(),
+            ]
+        );
     }
 }
