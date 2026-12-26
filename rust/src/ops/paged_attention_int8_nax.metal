@@ -2669,10 +2669,35 @@ void ort_mlx_int8_dec_prescale_q_fast(
     return;
   }
 
+  half qh_vals[8];
+  float q_err_l1 = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const half qh = half(vals[i] * inv_amax_p2);
+    qh_vals[i] = qh;
+    q_err_l1 += fabs(fma(-float(qh), amax_p2, vals[i]));
+  }
+  const float q_err_sum = simd_sum(q_err_l1);
+  // Worst-case logit perturbation from 1-plane FP16 Q*key_scales rounding across 256 dims.
+  // Normal Qwen3.8 rows (even Layer-63 max scale) stay <= ~0.08; adversarial cancellation routes to exact df.
+  const float qk_err_bound = 128.0f * fabs(params.scale) * q_err_sum;
+  if (!isfinite(qk_err_bound) || (qk_err_bound > 0.15f)) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int d = int(lane) + i * 32;
+      out[d] = half(0);
+    }
+    if (lane == 0) {
+      q_row_scale[row_all] = 0.0f;
+      need_exact_row[size_t(h) * size_t(params.nq) + size_t(q_idx)] = uchar(1);
+    }
+    return;
+  }
+
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int d = int(lane) + i * 32;
-    out[d] = half(vals[i] * inv_amax_p2);
+    out[d] = qh_vals[i];
   }
   if (lane == 0) {
     q_row_scale[row_all] = row_scale;
@@ -2686,6 +2711,8 @@ void ort_mlx_int8_dec_prescale_q_fast(
 // Probabilities are shifted by +10 in log2 space (`2^10` scale, lazy rescale at
 // +5.0 so `p_scaled <= 32768 < 65504`), keeping `p >= 2^-24` in full normal FP16
 // (subnormal down to `2^-34`) while `2^10` cancels identically in `acc / sum`.
+// Single-plane FP16 PV matches standard FP16 SDPA probability precision
+// (<= 0.5 ULP_f16 * max|V| ~= 2.44e-4 * max|V|).
 // Reads live past = position[0] and batch_row = position[1] directly on GPU.
 // =========================================================================
 [[kernel, max_total_threads_per_threadgroup(256)]]
@@ -3132,10 +3159,35 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
     return;
   }
 
+  half qh_vals[8];
+  float q_err_l1 = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const half qh = half(vals[i] * inv_amax_p2);
+    qh_vals[i] = qh;
+    q_err_l1 += fabs(fma(-float(qh), amax_p2, vals[i]));
+  }
+  const float q_err_sum = simd_sum(q_err_l1);
+  // Worst-case logit perturbation from 1-plane FP16 Q*key_scales rounding across 256 dims.
+  // Normal Qwen3.8 rows (even Layer-63 max scale) stay <= ~0.08; adversarial cancellation routes to exact df.
+  const float qk_err_bound = 128.0f * fabs(params.scale) * q_err_sum;
+  if (!isfinite(qk_err_bound) || (qk_err_bound > 0.15f)) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int d = int(lane) + i * 32;
+      out[d] = half(0);
+    }
+    if (lane == 0) {
+      q_row_scale[row_all] = 0.0f;
+      need_exact_row[size_t(h) * size_t(params.nq) + size_t(r)] = uchar(1);
+    }
+    return;
+  }
+
   #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const int d = int(lane) + i * 32;
-    out[d] = half(vals[i] * inv_amax_p2);
+    out[d] = qh_vals[i];
   }
   if (lane == 0) {
     q_row_scale[row_all] = row_scale;

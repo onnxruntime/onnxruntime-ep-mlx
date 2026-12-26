@@ -10451,6 +10451,116 @@ mod tests {
     }
 
     #[test]
+    fn int8_nax_fast_qk_256dim_rounding_routes_to_exact_overlay() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+        let h = INT8_HEADS as usize;
+        let blk = INT8_BLOCK as usize;
+
+        // Adversarial 256-dim alternating key_scales (1.00048 vs 1.0) with opposing +-127 keys
+        // and values: single-plane FP16 Q*key_scales loses ~0.472 logits and would produce ~0
+        // instead of ~55.47 unless qk_err_bound routes the row to the exact double-float overlay.
+        for (label, nq, past, is_prefill) in [
+            ("qk_256dim_exact_dec", 4, 256, false),
+            ("qk_256dim_exact_pref", 16, 2048, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 1909);
+            case.scale = 0.06;
+            for kh in 0..kv {
+                for c in 0..d {
+                    case.key_scales[kh * d + c] = if (c & 1) == 0 { 1.00048 } else { 1.0 };
+                }
+            }
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(1.0);
+            for tok in 0..past as usize {
+                let page = case.table[tok / blk] as usize;
+                let off = tok % blk;
+                let base = (page * blk + off) * kv * d;
+                let even_tok = (tok & 1) == 0;
+                for kh in 0..kv {
+                    for c in 0..d {
+                        let sign: i8 = if ((c & 1) == 0) == even_tok {
+                            127
+                        } else {
+                            -127
+                        };
+                        case.keys[base + kh * d + c] = sign;
+                        case.values[base + kh * d + c] = if even_tok { 127 } else { -127 };
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                let base = r * kv * d;
+                let even_tok = ((past as usize + r) & 1) == 0;
+                for kh in 0..kv {
+                    for c in 0..d {
+                        let sign: i8 = if ((c & 1) == 0) == even_tok {
+                            127
+                        } else {
+                            -127
+                        };
+                        case.new_key[base + kh * d + c] = sign;
+                        case.new_value[base + kh * d + c] = if even_tok { 127 } else { -127 };
+                    }
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let before = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect("fast nax 256-dim qk rounding overlay case");
+            assert!(scattered);
+            let after = if is_prefill {
+                TEST_INT8_NAX_PREFILL_DISPATCHES.with(Cell::get)
+            } else {
+                TEST_INT8_NAX_DECODE_DISPATCHES.with(Cell::get)
+            };
+            assert_eq!(
+                after,
+                before + 1,
+                "{label}: expected NAX fast path dispatch"
+            );
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            let expected = case.reference_fp64();
+            assert!(
+                expected.iter().any(|v| v.abs() > 20.0),
+                "{label}: expected large non-zero oracle output"
+            );
+            let _ = h;
+            // Output is FP16 (half-ULP at ~55.87 is 0.015625); exact overlay hits nearest half.
+            assert_matches_oracle(&actual, &expected, 0.02, label);
+        }
+    }
+
+    #[test]
     fn int8_nax_fast_32k_fp16_prob_underflow_matches_fp64() {
         let _guard = EnvGuard::set(&[
             ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
