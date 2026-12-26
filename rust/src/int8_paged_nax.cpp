@@ -334,7 +334,6 @@ class Int8PagedDecodeNax : public mx::Primitive {
       mx::array partials({kQueryHeads, nq, partitions_, kHeadDim}, mx::float32, nullptr, {});
       mx::array sums({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
       mx::array maxima({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
-      mx::array partial_lost({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
       q_scaled.set_data(mx::allocator::malloc(q_scaled.nbytes()));
       encoder.add_temporary(q_scaled);
       q_row_scale.set_data(mx::allocator::malloc(q_row_scale.nbytes()));
@@ -347,8 +346,6 @@ class Int8PagedDecodeNax : public mx::Primitive {
       encoder.add_temporary(sums);
       maxima.set_data(mx::allocator::malloc(maxima.nbytes()));
       encoder.add_temporary(maxima);
-      partial_lost.set_data(mx::allocator::malloc(partial_lost.nbytes()));
-      encoder.add_temporary(partial_lost);
 
       if (scatter_inplace_) {
         encode_inplace_kv_scatter(encoder, pipelines, aligned, nq, table_width);
@@ -377,12 +374,10 @@ class Int8PagedDecodeNax : public mx::Primitive {
       encoder.set_input_array(aligned[4], 5);
       encoder.set_input_array(aligned[5], 6);
       encoder.set_input_array(aligned[6], 7);
-      encoder.set_input_array(aligned[8], 8);
-      encoder.set_output_array(partials, 9);
-      encoder.set_output_array(sums, 10);
-      encoder.set_output_array(maxima, 11);
-      encoder.set_output_array(partial_lost, 12);
-      encoder.set_bytes(fast_params, 13);
+      encoder.set_output_array(partials, 8);
+      encoder.set_output_array(sums, 9);
+      encoder.set_output_array(maxima, 10);
+      encoder.set_bytes(fast_params, 11);
       encoder.dispatch_threadgroups({kKvHeads, 1, static_cast<size_t>(partitions_)}, {256, 1, 1});
       encoder.barrier();
 
@@ -390,11 +385,9 @@ class Int8PagedDecodeNax : public mx::Primitive {
       encoder.set_input_array(partials, 0);
       encoder.set_input_array(sums, 1);
       encoder.set_input_array(maxima, 2);
-      encoder.set_input_array(partial_lost, 3);
-      encoder.set_input_array(aligned[8], 4);
-      encoder.set_output_array(out, 5);
-      encoder.set_output_array(need_exact_row, 6);
-      encoder.set_bytes(fast_params, 7);
+      encoder.set_input_array(aligned[8], 3);
+      encoder.set_output_array(out, 4);
+      encoder.set_bytes(fast_params, 5);
       encoder.dispatch_threadgroups({kQueryHeads, static_cast<size_t>(nq), 1}, {256, 1, 1});
 
       // Overlay only rows flagged by `dec_prescale_q_fast` (non-finite, subnormal,
@@ -635,8 +628,7 @@ class Int8PagedPrefillNax : public mx::Primitive {
       encoder.set_input_array(aligned[6], 7);
       encoder.set_input_array(aligned[8], 8);
       encoder.set_output_array(out, 9);
-      encoder.set_output_array(need_exact_row, 10);
-      encoder.set_bytes(fast_params, 11);
+      encoder.set_bytes(fast_params, 10);
       encoder.dispatch_threadgroups({q_blks, kKvHeads, 1}, {256, 1, 1});
 
       // Overlay only rows flagged by `pref_prescale_q_fast` (non-finite, subnormal,
