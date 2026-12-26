@@ -2949,7 +2949,7 @@ fn int8_nax_decode_parts(length: i32) -> i32 {
     }
     if length <= 1024 {
         5
-    } else if length <= 32768 {
+    } else if length <= 10240 {
         10
     } else if length <= 163840 {
         20

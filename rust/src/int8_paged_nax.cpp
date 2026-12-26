@@ -12,6 +12,7 @@
 #include <mlx/ops.h>
 #include <mlx/primitives.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -242,7 +243,8 @@ void encode_inplace_kv_scatter(
     const NaxPipelines& pipelines,
     const std::vector<mx::array>& inputs,
     int nq,
-    int table_width) {
+    int table_width,
+    bool barrier_after = true) {
   auto& keys_mut = const_cast<mx::array&>(inputs[1]);
   auto& vals_mut = const_cast<mx::array&>(inputs[2]);
   encoder.set_compute_pipeline_state(pipelines.scatter_kv);
@@ -256,7 +258,9 @@ void encode_inplace_kv_scatter(
   encoder.set_bytes(table_width, 7);
   const size_t total_vecs = static_cast<size_t>(nq) * ((kKvHeads * kHeadDim) / 16);
   encoder.dispatch_threadgroups({(total_vecs + 255) / 256, 1, 1}, {256, 1, 1});
-  encoder.barrier();
+  if (barrier_after) {
+    encoder.barrier();
+  }
 }
 
 class Int8PagedDecodeNax : public mx::Primitive {
@@ -348,7 +352,10 @@ class Int8PagedDecodeNax : public mx::Primitive {
       encoder.add_temporary(maxima);
 
       if (scatter_inplace_) {
-        encode_inplace_kv_scatter(encoder, pipelines, aligned, nq, table_width);
+        // Overlap KV scatter with query prescale (which only reads query/scales);
+        // the single barrier after `dec_prescale_q_fast` serializes both before `dec_nax_fast`.
+        encode_inplace_kv_scatter(
+            encoder, pipelines, aligned, nq, table_width, /*barrier_after=*/false);
       }
 
       const Int8DecodeNaxFastParams fast_params{
@@ -408,7 +415,7 @@ class Int8PagedDecodeNax : public mx::Primitive {
       encoder.set_output_array(out, 9);
       encoder.set_input_array(need_exact_row, 10);
       encoder.set_bytes(overlay_params, 11);
-      encoder.dispatch_threadgroups({kQueryHeads, static_cast<size_t>(nq), 1}, {32, 1, 1});
+      encoder.dispatch_threadgroups({kQueryHeads, 1, 1}, {32, 1, 1});
       return;
     }
 
@@ -588,7 +595,10 @@ class Int8PagedPrefillNax : public mx::Primitive {
     out.set_data(mx::allocator::malloc(out.nbytes()));
 
     if (scatter_inplace_) {
-      encode_inplace_kv_scatter(encoder, pipelines, aligned, nq, table_width);
+      // In fast mode (`pv_mode_ == 0`), overlap KV scatter with `pref_prescale_q_fast`
+      // and share the barrier before `pref_nax_fast`.
+      encode_inplace_kv_scatter(
+          encoder, pipelines, aligned, nq, table_width, /*barrier_after=*/pv_mode_ != 0);
     }
 
     if (pv_mode_ == 0) {
@@ -649,7 +659,8 @@ class Int8PagedPrefillNax : public mx::Primitive {
       encoder.set_output_array(out, 9);
       encoder.set_input_array(need_exact_row, 10);
       encoder.set_bytes(overlay_params, 11);
-      encoder.dispatch_threadgroups({kQueryHeads, static_cast<size_t>(nq), 1}, {32, 1, 1});
+      const size_t overlay_grid_y = std::min<size_t>(static_cast<size_t>(nq), 8);
+      encoder.dispatch_threadgroups({kQueryHeads, overlay_grid_y, 1}, {32, 1, 1});
       return;
     }
 

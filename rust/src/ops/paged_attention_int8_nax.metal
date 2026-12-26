@@ -2216,21 +2216,27 @@ void ort_mlx_int8_pref_exact_df(
     const device uchar* need_exact_row [[buffer(10)]],
     constant Int8PrefillNaxParams& params [[buffer(11)]],
     uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tgrid [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr int E = D / 32;
   const int h = int(tgid.x);
-  const int q_idx = int(tgid.y);
-  if (params.conditional_overlay != 0
-      && need_exact_row[size_t(h) * size_t(params.nq) + size_t(q_idx)] == 0u) {
-    return;
+  if (params.conditional_overlay != 0) {
+    // Vectorized 32-lane scan across this threadgroup's strided rows so normal
+    // zero-exact dispatches return immediately with <= 192 TGs (prefill) or 24 TGs (decode).
+    const size_t row_base = size_t(h) * size_t(params.nq);
+    uint any_flagged = 0u;
+    for (int r = int(tgid.y) + int(lane) * int(tgrid.y); r < params.nq;
+         r += 32 * int(tgrid.y)) {
+      any_flagged |= uint(need_exact_row[row_base + size_t(r)]);
+    }
+    if (simd_or(any_flagged) == 0u) {
+      return;
+    }
   }
   const int kh = h / G;
   const int past = position[0];
   const int batch_row = position[1];
-  const int total = past + q_idx + 1;
   const size_t table_base = size_t(batch_row) * size_t(params.table_width);
-
-  const device half* qrow = query + (size_t(h) * size_t(params.nq) + size_t(q_idx)) * D;
   const device float* ks = key_scales + size_t(kh) * D;
 
   const bool s_nan = df_is_nan_bits(params.scale);
@@ -2242,10 +2248,18 @@ void ort_mlx_int8_pref_exact_df(
 
   threadgroup uint max_acc_tg[20];
   threadgroup uint min_acc_tg[20];
-  if (lane == 0) {
-    df_kulisch_store_tg(max_acc_tg, df_kulisch_neg_inf());
-    df_kulisch_store_tg(min_acc_tg, df_kulisch_pos_inf());
-  }
+
+  for (int q_idx = int(tgid.y); q_idx < params.nq; q_idx += int(tgrid.y)) {
+    if (params.conditional_overlay != 0
+        && need_exact_row[size_t(h) * size_t(params.nq) + size_t(q_idx)] == 0u) {
+      continue;
+    }
+    const int total = past + q_idx + 1;
+    const device half* qrow = query + (size_t(h) * size_t(params.nq) + size_t(q_idx)) * D;
+    if (lane == 0) {
+      df_kulisch_store_tg(max_acc_tg, df_kulisch_neg_inf());
+      df_kulisch_store_tg(min_acc_tg, df_kulisch_pos_inf());
+    }
 
   float out_hi[E] = {};
   float out_lo[E] = {};
@@ -2502,6 +2516,7 @@ void ort_mlx_int8_pref_exact_df(
     }
     output[out_idx] = half(res);
   }
+  }
 }
 
 // =========================================================================
@@ -2668,9 +2683,9 @@ void ort_mlx_int8_dec_prescale_q_fast(
 // =========================================================================
 // DECODE (NQ in [1..8]): Metal 4.0 MPP NAX dec_8sg_128
 // 8 simdgroups, BK=128, 24 KiB union score/prob, 1-plane FP16 QK + 1-pass PV.
-// Probabilities are shifted by +14 in log2 space (`2^14` scale, lazy rescale at
-// +1.0 so `p_scaled <= 32768 < 65504`), keeping `p >= 2^-28` in full normal FP16
-// (subnormal down to `2^-38`) while `2^14` cancels identically in `acc / sum`.
+// Probabilities are shifted by +10 in log2 space (`2^10` scale, lazy rescale at
+// +5.0 so `p_scaled <= 32768 < 65504`), keeping `p >= 2^-24` in full normal FP16
+// (subnormal down to `2^-34`) while `2^10` cancels identically in `acc / sum`.
 // Reads live past = position[0] and batch_row = position[1] directly on GPU.
 // =========================================================================
 [[kernel, max_total_threads_per_threadgroup(256)]]
@@ -2695,7 +2710,7 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
   constexpr int M = 48;
   constexpr int BK = 128;
   constexpr int BKS = BK / 32;
-  constexpr float PROB_SHIFT = 14.0f;
+  constexpr float PROB_SHIFT = 10.0f;
   constexpr auto qk_desc = matmul2d_descriptor(M, BK, D, false, true, false);
   constexpr auto pv_desc = matmul2d_descriptor(
       M, D, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -2823,7 +2838,7 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
       const float row_max = simd_max(lmax);
       float pk = peak_tg[r];
       float c = 1.0f;
-      if (!row_nan && row_max > pk + (pk > -INFINITY ? 1.0f : 0.0f)) {
+      if (!row_nan && row_max > pk + (pk > -INFINITY ? 5.0f : 0.0f)) {
         c = (pk > -INFINITY) ? fast_safe_exp2(pk - row_max) : 0.0f;
         pk = row_max;
         if (lane == 0) {
@@ -3006,8 +3021,8 @@ void ort_mlx_int8_dec_reduce_fast(
 
 // =========================================================================
 // PREFILL (NQ > 8): Direct-Paged-INT8 NAX (prescale_q_gqa6 + thalf_48x128_8sg)
-// 1-plane FP16 QK + 1-pass PV with log2-shifted FP16 probabilities (`+14.0`,
-// lazy rescale `+1.0`), BK=128, exact power-of-two query normalization.
+// 1-plane FP16 QK + 1-pass PV with log2-shifted FP16 probabilities (`+10.0`,
+// lazy rescale `+5.0`), BK=128, exact power-of-two query normalization.
 // =========================================================================
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void ort_mlx_int8_pref_prescale_q_fast_gqa6(
@@ -3149,7 +3164,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
   constexpr int BQ_TOK = 8;
   constexpr int BQ = BQ_TOK * G;
   constexpr int BK = 128;
-  constexpr float PROB_SHIFT = 14.0f;
+  constexpr float PROB_SHIFT = 10.0f;
   constexpr auto qk_desc = matmul2d_descriptor(BQ, BK, D, false, true, false);
   constexpr auto pv_desc = matmul2d_descriptor(
       BQ, D, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -3267,7 +3282,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
         const float row_max = simd_max(max(max(sv.x, sv.y), max(sv.z, sv.w)));
         float pk = peak_tg[r];
         float c = 1.0f;
-        if (!row_nan && row_max > pk + (pk > -INFINITY ? 1.0f : 0.0f)) {
+        if (!row_nan && row_max > pk + (pk > -INFINITY ? 5.0f : 0.0f)) {
           c = (pk > -INFINITY) ? fast_safe_exp2(pk - row_max) : 0.0f;
           pk = row_max;
           if (lane == 0) {
@@ -3306,7 +3321,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
         const float row_max = simd_max(lmax);
         float pk = peak_tg[r];
         float c = 1.0f;
-        if (!row_nan && row_max > pk + (pk > -INFINITY ? 1.0f : 0.0f)) {
+        if (!row_nan && row_max > pk + (pk > -INFINITY ? 5.0f : 0.0f)) {
           c = (pk > -INFINITY) ? fast_safe_exp2(pk - row_max) : 0.0f;
           pk = row_max;
           if (lane == 0) {
