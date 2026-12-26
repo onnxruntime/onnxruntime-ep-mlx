@@ -1,6 +1,7 @@
 //! Direct paged-cache vector attention.
-//! The default path preserves MLX's FP32 reduction order; opt-in fused GQA-4/8
-//! (`ORT_MLX_PAGED_GQA4_D128=1`) and Qwen4 sparse kernels use post-dot scaling
+//! The default path preserves MLX's FP32 reduction order; fused GQA-4/8
+//! (`ORT_MLX_PAGED_GQA4_D128`, enabled by default) uses pre-dot scaling and
+//! 8-partition online softmax, and Qwen4 sparse kernels use post-dot scaling
 //! and partition reductions.
 // Adapted from MLX v0.32.4, mlx/backend/metal/kernels/sdpa_vector.h.
 //
@@ -251,7 +252,7 @@ pub(super) fn vector(
     window: i32,
     scale: f32,
 ) -> Result<mlx::mlx_array, MlxError> {
-    let enable_gqa4_d128 = std::env::var("ORT_MLX_PAGED_GQA4_D128").as_deref() == Ok("1");
+    let enable_gqa4_d128 = std::env::var("ORT_MLX_PAGED_GQA4_D128").as_deref() != Ok("0");
     vector_with_gqa4_d128(
         ctx,
         arrays,
@@ -326,6 +327,8 @@ fn vector_with_gqa4_d128(
         && matches!(heads / kv_heads, 4 | 8)
         && (4..=16).contains(&queries)
         && effective_len <= 4096
+        && scale.is_finite()
+        && scale.abs() <= 1e6
         && [arrays[0], arrays[1], arrays[2], arrays[4], arrays[5]]
             .iter()
             .all(|&a| ctx.dtype_of(a) == mlx::mlx_dtype__MLX_FLOAT16)
@@ -357,7 +360,7 @@ fn vector_with_gqa4_d128(
 #pragma unroll
     for (int g = 0; g < H_GROUP; ++g) {
         q[g] = float4(*reinterpret_cast<const device half4*>(
-            query + ((h_base + g) * nq + row) * 128 + d));
+            query + ((h_base + g) * nq + row) * 128 + d)) * scale;
         o[g] = float4(0.0f);
         maximum[g] = -INFINITY;
         sum[g] = 0.0f;
@@ -384,7 +387,7 @@ fn vector_with_gqa4_d128(
             !patched ? (values + offset) : (new_value + n_off)));
 #pragma unroll
         for (int g = 0; g < H_GROUP; ++g) {
-            const float score = simd_sum(dot(q[g], kv_k)) * scale;
+            const float score = simd_sum(dot(q[g], kv_k));
             if (isnan(score) || isnan(maximum[g])) {
                 maximum[g] = NAN;
                 sum[g] = NAN;

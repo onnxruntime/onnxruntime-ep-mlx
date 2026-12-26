@@ -152,7 +152,7 @@ GQA-4 draft `PagedAttention` (`head_dim=128`) paths, the EP supports:
 | `ORT_MLX_QWEN4_SPARSE_PREFILL` | Disabled (`"0"`) | Enables direct Qwen4 `SparsePagedAttention` on prefill (`nq > 16`) even when `total <= 4096`. |
 | `ORT_MLX_QWEN4_SPARSE_FUSED` | Disabled (`"0"`) | When using the non-GQA-8 `sparse_qwen4` path (`capacity=2051`), selects the single-pass fused kernel instead of the two-pass partitioned kernel. |
 | `ORT_MLX_QWEN4_FUSED_QSA` | Enabled (`!= "0"`) on Metal 4.0 NAX GPUs | Uses the fused Metal QSA `PackedSparseAttentionIndexer` kernel. Set to `0` to fall back to the composite MLX path. |
-| `ORT_MLX_PAGED_GQA4_D128` | Disabled (`"0"`) | Enables the fused Metal GQA-4 `head_dim=128` `PagedAttention` decode kernel. |
+| `ORT_MLX_PAGED_GQA4_D128` | Enabled (`!= "0"`) | Enables the fused Metal GQA-4/8 `head_dim=128` `PagedAttention` decode kernel for bounded finite scales (`\|scale\| <= 1e6`). Set to `0` to fall back to the generic vector kernel. |
 
 ## Qwen4 graph fusion controls
 
