@@ -2918,6 +2918,37 @@ unsafe extern "C" {
         error: *mut std::ffi::c_char,
         error_len: usize,
     ) -> std::ffi::c_int;
+
+    #[cfg(test)]
+    fn onnxrt_mlx_int8_nax_prescale_probe_fast(
+        out_row_scale: *mut mlx::mlx_array,
+        out_need_exact: *mut mlx::mlx_array,
+        query: mlx::mlx_array,
+        key_scales: mlx::mlx_array,
+        value_scales: mlx::mlx_array,
+        scale: f32,
+        is_prefill: std::ffi::c_int,
+        stream: mlx::mlx_stream,
+        error: *mut std::ffi::c_char,
+        error_len: usize,
+    ) -> std::ffi::c_int;
+
+    #[cfg(test)]
+    fn onnxrt_mlx_int8_nax_fast_probe(
+        out_result: *mut mlx::mlx_array,
+        out_need_exact: *mut mlx::mlx_array,
+        arrays: *const mlx::mlx_array,
+        scale: f32,
+        partitions: std::ffi::c_int,
+        scatter_inplace: std::ffi::c_int,
+        is_prefill: std::ffi::c_int,
+        stream: mlx::mlx_stream,
+        error: *mut std::ffi::c_char,
+        error_len: usize,
+    ) -> std::ffi::c_int;
+
+    #[cfg(test)]
+    fn onnxrt_mlx_int8_nax_set_force_fast_load_failure(enable: std::ffi::c_int);
 }
 
 fn c_error_string(buf: &[std::ffi::c_char]) -> String {
@@ -2955,7 +2986,14 @@ fn prepare_nax_inputs(
     Ok(inputs)
 }
 
-fn int8_nax_decode_parts(length: i32) -> i32 {
+/// Default-on single-pass Metal 4 NAX INT8 paged attention fast path (`pv_mode == 3`).
+/// Controlled per-session via `ep.mlx.int8_nax_fast` (`0` or `1`, taking precedence over
+/// `ONNXRUNTIME_EP_MLX_INT8_NAX_FAST`), falling back to compensated NAX kernels when disabled.
+fn int8_nax_fast_enabled(session_override: Option<bool>) -> bool {
+    crate::config::session_or_env_default_on(session_override, "ONNXRUNTIME_EP_MLX_INT8_NAX_FAST")
+}
+
+fn int8_nax_decode_parts(length: i32, fast: bool) -> i32 {
     if let Ok(value) = std::env::var("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS")
         && let Ok(parsed) = value.parse::<i32>()
         && (1..=64).contains(&parsed)
@@ -2964,6 +3002,14 @@ fn int8_nax_decode_parts(length: i32) -> i32 {
     }
     if length <= 1024 {
         5
+    } else if fast {
+        if length <= 10240 {
+            10
+        } else if length <= 163840 {
+            20
+        } else {
+            40
+        }
     } else if length <= 32768 {
         10
     } else if length <= 163840 {
@@ -3028,11 +3074,23 @@ enum Int8NaxScaleMode {
 }
 
 impl Int8NaxScaleMode {
-    fn pv_mode_arg(self) -> std::ffi::c_int {
+    fn pv_mode_arg(self, fast: bool) -> std::ffi::c_int {
         match self {
-            Self::Fast => 0,
+            Self::Fast => {
+                if fast {
+                    3
+                } else {
+                    0
+                }
+            }
             Self::ExactPv => 1,
-            Self::FastConditional => 2,
+            Self::FastConditional => {
+                if fast {
+                    3
+                } else {
+                    2
+                }
+            }
             Self::Unsafe => unreachable!("Unsafe must not dispatch to NAX"),
         }
     }
@@ -3356,6 +3414,7 @@ pub(super) fn int8_attention(
             && int8_nax_prefill_enabled()
             && nax_mode != Int8NaxScaleMode::Unsafe
         {
+            let fast = int8_nax_fast_enabled(ctx.int8_nax_fast_override());
             let inputs = prepare_nax_inputs(ctx, arrays, scatter_inplace)?;
             let mut out = unsafe { mlx::mlx_array_new() };
             let mut err_buf = [0 as std::ffi::c_char; 512];
@@ -3365,7 +3424,7 @@ pub(super) fn int8_attention(
                     inputs.as_ptr(),
                     scale,
                     i32::from(scatter_inplace),
-                    nax_mode.pv_mode_arg(),
+                    nax_mode.pv_mode_arg(fast),
                     ctx.stream(),
                     err_buf.as_mut_ptr(),
                     err_buf.len(),
@@ -3471,8 +3530,9 @@ pub(super) fn int8_attention(
             && !std::env::var_os("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX").is_some_and(|v| v == "0")
             && nax_mode != Int8NaxScaleMode::Unsafe;
         if nax_decode_enabled {
+            let fast = int8_nax_fast_enabled(ctx.int8_nax_fast_override());
             let inputs = prepare_nax_inputs(ctx, arrays, scatter_inplace)?;
-            let parts = int8_nax_decode_parts(length);
+            let parts = int8_nax_decode_parts(length, fast);
             let mut out = unsafe { mlx::mlx_array_new() };
             let mut err_buf = [0 as std::ffi::c_char; 512];
             let rc = unsafe {
@@ -3482,7 +3542,7 @@ pub(super) fn int8_attention(
                     scale,
                     parts,
                     i32::from(scatter_inplace),
-                    nax_mode.pv_mode_arg(),
+                    nax_mode.pv_mode_arg(fast),
                     ctx.stream(),
                     err_buf.as_mut_ptr(),
                     err_buf.len(),
@@ -3819,8 +3879,10 @@ mod tests {
         TEST_INT8_GATHER_DISPATCHES, TEST_INT8_NAX_DECODE_DISPATCHES,
         TEST_INT8_NAX_PREFILL_DISPATCHES, c_error_string, f16_bits_to_f32, int8_attention,
         int8_gather_sdpa_safe, int8_nax_decode_parts, int8_scales_nax_mode,
-        onnxrt_mlx_architecture_supports_nax, onnxrt_mlx_int8_nax_prescale_probe,
-        onnxrt_mlx_int8_nax_pv_stats_probe, partitions, prepare_nax_inputs, supports_metal4_nax,
+        onnxrt_mlx_architecture_supports_nax, onnxrt_mlx_int8_nax_fast_probe,
+        onnxrt_mlx_int8_nax_prescale_probe, onnxrt_mlx_int8_nax_prescale_probe_fast,
+        onnxrt_mlx_int8_nax_pv_stats_probe, onnxrt_mlx_int8_nax_set_force_fast_load_failure,
+        partitions, prepare_nax_inputs, supports_metal4_nax,
     };
     use crate::engine::{Plan, TranslationContext};
     use crate::mlx::{self as mlx_wrap, Array, VectorArray};
@@ -9213,6 +9275,7 @@ mod tests {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("0")),
             ]);
             let case = make_cancel_case(nq, past);
             let expected = case.reference_fp64();
@@ -9271,6 +9334,7 @@ mod tests {
             let _guard = EnvGuard::set(&[
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("0")),
             ]);
             let mut case = Int8Case::new(nq, past, 3007);
             case.scale = 0.0625;
@@ -10007,6 +10071,7 @@ mod tests {
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", dec_parts),
+                ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("0")),
             ]);
             let (case, expected_rows) = build_nax_pv_cancel(nq, past);
             let mut expected = vec![0.0f32; (nq * INT8_HEADS * INT8_HEAD) as usize];
@@ -10050,7 +10115,7 @@ mod tests {
             let parts = if is_prefill {
                 1
             } else {
-                int8_nax_decode_parts(case.past + case.nq)
+                int8_nax_decode_parts(case.past + case.nq, false)
             };
             let (probe_out, pv_stats) = probe_nax_pv_stats(
                 &mut ctx,
@@ -10112,6 +10177,7 @@ mod tests {
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("0")),
             ]);
             let run_branch_probe = |vs_val: f32| {
                 let mut case = Int8Case::new(nq, past, 3047);
@@ -10661,6 +10727,7 @@ mod tests {
                 ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", Some("1")),
                 ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", Some("1")),
                 ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", dec_parts),
+                ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("0")),
             ]);
             let expected = case.reference_fp64();
             let mut plan = Plan::new(Vec::new());
@@ -10696,7 +10763,7 @@ mod tests {
             let parts = if is_prefill {
                 1
             } else {
-                int8_nax_decode_parts(case.past + case.nq)
+                int8_nax_decode_parts(case.past + case.nq, false)
             };
             let (probe_out, pv_stats) = probe_nax_pv_stats(
                 &mut ctx,
@@ -11021,6 +11088,1032 @@ mod tests {
             let expected = case.reference_fp64();
             assert_matches_oracle(&actual, &expected, 2.5e-2, label);
             verify_inplace_scatter(&case, arrays[1], arrays[2]);
+        }
+    }
+
+    fn probe_nax_fast(
+        ctx: &mut TranslationContext,
+        arrays: &[mlx::mlx_array; 9],
+        nq: i32,
+        scale: f32,
+        partitions: i32,
+        scatter_inplace: bool,
+        is_prefill: bool,
+    ) -> (Vec<f32>, usize) {
+        let inputs = prepare_nax_inputs(ctx, arrays, scatter_inplace).expect("prepare_nax_inputs");
+        let mut out_arr = unsafe { mlx::mlx_array_new() };
+        let mut need_exact = unsafe { mlx::mlx_array_new() };
+        let mut err = [0 as std::ffi::c_char; 512];
+        let rc = unsafe {
+            onnxrt_mlx_int8_nax_fast_probe(
+                &mut out_arr,
+                &mut need_exact,
+                inputs.as_ptr(),
+                scale,
+                partitions,
+                i32::from(scatter_inplace),
+                i32::from(is_prefill),
+                ctx.stream(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "onnxrt_mlx_int8_nax_fast_probe failed: {}",
+            c_error_string(&err)
+        );
+        let out_f32 = ctx
+            .astype(out_arr, mlx::mlx_dtype__MLX_FLOAT32)
+            .expect("cast fast out f32");
+        let out_c = ctx.contiguous(out_f32).expect("contiguous fast out");
+        let ne_c = ctx
+            .contiguous(need_exact)
+            .expect("contiguous fast need_exact");
+        let mut vec = VectorArray::new();
+        vec.append(out_c);
+        vec.append(ne_c);
+        mlx_wrap::eval(&vec).expect("eval fast probe");
+
+        let out_len = (nq * INT8_HEADS * INT8_HEAD) as usize;
+        let out_ptr = unsafe { mlx::mlx_array_data_float32(out_c) };
+        assert!(!out_ptr.is_null());
+        let out_vec = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+
+        let ne_ptr = unsafe { mlx::mlx_array_data_uint8(ne_c) };
+        assert!(!ne_ptr.is_null());
+        let ne_raw = unsafe { std::slice::from_raw_parts(ne_ptr, (INT8_HEADS * nq) as usize) };
+        let need_exact_rows = ne_raw.iter().filter(|&&f| f != 0).count();
+
+        unsafe {
+            mlx::mlx_array_free(out_arr);
+            mlx::mlx_array_free(need_exact);
+        }
+        (out_vec, need_exact_rows)
+    }
+
+    #[test]
+    fn int8_nax_fast_env_toggle_and_decode_parts() {
+        // Default (unset session option and unset env): single-pass fast path is ON.
+        {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", None),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+            ]);
+            let fast = super::int8_nax_fast_enabled(None);
+            assert!(fast);
+            assert_eq!(Int8NaxScaleMode::Fast.pv_mode_arg(fast), 3);
+            assert_eq!(Int8NaxScaleMode::ExactPv.pv_mode_arg(fast), 1);
+            assert_eq!(Int8NaxScaleMode::FastConditional.pv_mode_arg(fast), 3);
+            assert_eq!(int8_nax_decode_parts(1024, fast), 5);
+            assert_eq!(int8_nax_decode_parts(10240, fast), 10);
+            assert_eq!(int8_nax_decode_parts(10241, fast), 20);
+            assert_eq!(int8_nax_decode_parts(163840, fast), 20);
+            assert_eq!(int8_nax_decode_parts(163841, fast), 40);
+        }
+        // Explicit falsy env disables fast path when no session override is set.
+        for falsy in ["0", "false", "FALSE", "off", "no"] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some(falsy)),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+            ]);
+            let fast = super::int8_nax_fast_enabled(None);
+            assert!(!fast, "expected falsy env {falsy:?} to disable fast path");
+            assert_eq!(Int8NaxScaleMode::Fast.pv_mode_arg(fast), 0);
+            assert_eq!(Int8NaxScaleMode::ExactPv.pv_mode_arg(fast), 1);
+            assert_eq!(Int8NaxScaleMode::FastConditional.pv_mode_arg(fast), 2);
+            assert_eq!(int8_nax_decode_parts(1024, fast), 5);
+            assert_eq!(int8_nax_decode_parts(16384, fast), 10);
+            assert_eq!(int8_nax_decode_parts(32768, fast), 10);
+            assert_eq!(int8_nax_decode_parts(32769, fast), 20);
+            // Session option `ep.mlx.int8_nax_fast=1` overrides falsy env.
+            assert!(super::int8_nax_fast_enabled(Some(true)));
+        }
+        for truthy in ["1", "true", "TRUE", "yes", "YES"] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some(truthy)),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+            ]);
+            let fast = super::int8_nax_fast_enabled(None);
+            assert!(fast);
+            assert_eq!(Int8NaxScaleMode::Fast.pv_mode_arg(fast), 3);
+            assert_eq!(Int8NaxScaleMode::ExactPv.pv_mode_arg(fast), 1);
+            assert_eq!(Int8NaxScaleMode::FastConditional.pv_mode_arg(fast), 3);
+            // Session option `ep.mlx.int8_nax_fast=0` overrides truthy env.
+            assert!(!super::int8_nax_fast_enabled(Some(false)));
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_prescale_qk_output_error_counterexamples() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("1")),
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", Some("1")),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let h = INT8_HEADS as usize;
+        let d = INT8_HEAD as usize;
+
+        // Case 1: Copilot counterexample — ks=1.0, vs=1.0, q=256.0 with a cancelling K pair
+        // where FP16 prescale QK rounding alone shifts logits and flips softmax weights.
+        for &(label, nq, is_prefill) in &[
+            ("fast_qk_err_copilot_dec1", 1, false),
+            ("fast_qk_err_copilot_dec8", 8, false),
+            ("fast_qk_err_copilot_pref16", 16, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, 256, 7101);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for qh in 0..h {
+                for qi in 0..nq as usize {
+                    case.query_f32[(qh * nq as usize + qi) * d] = 256.0;
+                    case.query_f32[(qh * nq as usize + qi) * d + 1] = 0.25;
+                }
+            }
+            for kh in 0..kv {
+                let p0 = case.table[0] as usize;
+                // Token 0: k = (+1, +2), v = +127
+                case.keys[((p0 * INT8_BLOCK as usize) * kv + kh) * d] = 1;
+                case.keys[((p0 * INT8_BLOCK as usize) * kv + kh) * d + 1] = 2;
+                case.values[((p0 * INT8_BLOCK as usize) * kv + kh) * d] = 127;
+                // Token 1: k = (-1, -2), v = -127
+                case.keys[((p0 * INT8_BLOCK as usize + 1) * kv + kh) * d] = -1;
+                case.keys[((p0 * INT8_BLOCK as usize + 1) * kv + kh) * d + 1] = -2;
+                case.values[((p0 * INT8_BLOCK as usize + 1) * kv + kh) * d] = -127;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            // Verify fast prescale probe flags every row.
+            let mut row_scale = unsafe { mlx::mlx_array_new() };
+            let mut prescale_ne = unsafe { mlx::mlx_array_new() };
+            let mut err = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                onnxrt_mlx_int8_nax_prescale_probe_fast(
+                    &mut row_scale,
+                    &mut prescale_ne,
+                    arrays[0],
+                    arrays[7],
+                    arrays[8],
+                    case.scale,
+                    i32::from(is_prefill),
+                    ctx.stream(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(
+                rc,
+                0,
+                "{label}: prescale probe failed: {}",
+                c_error_string(&err)
+            );
+            let ne_c = ctx.contiguous(prescale_ne).expect("contiguous");
+            let mut v = VectorArray::new();
+            v.append(ne_c);
+            mlx_wrap::eval(&v).expect("eval prescale");
+            let ne_raw = unsafe {
+                std::slice::from_raw_parts(mlx::mlx_array_data_uint8(ne_c), h * nq as usize)
+            };
+            assert!(
+                ne_raw.iter().all(|&f| f != 0),
+                "{label}: expected fast prescale guard to flag all rows"
+            );
+            unsafe {
+                mlx::mlx_array_free(row_scale);
+                mlx::mlx_array_free(prescale_ne);
+            }
+
+            let (actual, need_exact_rows) =
+                probe_nax_fast(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
+            assert_eq!(
+                need_exact_rows,
+                h * nq as usize,
+                "{label}: expected all rows routed to exact DF overlay"
+            );
+            let expected = case.reference_fp64();
+            assert_matches_oracle(&actual, &expected, 2.5e-2, label);
+        }
+
+        // Case 2: Adversarial 1-plane FP16 Q*key_scales rounding (`qk_err_bound > 0.15f`)
+        // with `l1_score_bound <= 2048` and `vs_hi <= 1.0`, proving the QK rounding guard
+        // itself routes to exact DF even when L1 and scale bounds pass.
+        for &(label, nq, is_prefill) in &[
+            ("fast_qk_err_rounding_dec1", 1, false),
+            ("fast_qk_err_rounding_pref16", 16, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, 256, 7103);
+            // vals[c] = q * ks = 0.75024414 -> amax_p2 = 0.5, vals[c] * inv_amax_p2 = 1.50048828125
+            // (exact half-ULP of half in [1, 2), rounding to 1.5000): per-channel err = 2^-12,
+            // so qk_err_bound = 128 * (1/16) * 256 * 2^-12 = 0.50 > 0.15 while
+            // l1_score_bound = 128 * (1/16) * 256 * 0.75024414 ≈ 1536.5 <= 2048.
+            case.key_scales.fill(0.750_244_14);
+            case.value_scales.fill(0.5);
+            case.query_f32.fill(1.0);
+            let arrays = case.build_arrays(&mut ctx);
+            let (actual, need_exact_rows) =
+                probe_nax_fast(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
+            assert_eq!(
+                need_exact_rows,
+                h * nq as usize,
+                "{label}: expected qk_err_bound guard to flag all rows"
+            );
+            let expected = case.reference_fp64();
+            assert_matches_oracle(&actual, &expected, 2.5e-2, label);
+        }
+
+        // Case 3: Layer-63 high value-scale envelope (vs=0.913, ks=[0.001, 0.1], q*4.0):
+        // With the tightened per-channel PV guard (p_err_d > 5e-3 && > 5% |out_d|), any row with
+        // a near-zero high-vs channel falls back to exact DF rather than allowing >5e-3 per-channel
+        // cancellation loss, so both FAST=1 and FAST=0 match the FP64 oracle tightly.
+        let make_layer63_case = |nq: i32| {
+            let mut case = Int8Case::new(nq, 256, 7102);
+            for kh in 0..kv {
+                for c in 0..d {
+                    case.key_scales[kh * d + c] = if c < d / 2 { 0.001 } else { 0.1 };
+                    case.value_scales[kh * d + c] = 0.913;
+                }
+            }
+            for x in &mut case.query_f32 {
+                *x *= 4.0;
+            }
+            case
+        };
+        for &(label, nq, is_prefill) in &[
+            ("fast_qk_err_layer63_dec1", 1, false),
+            ("fast_qk_err_layer63_pref16", 16, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let case = make_layer63_case(nq);
+            let expected = case.reference_fp64();
+            let max_expected = expected.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            let arrays = case.build_arrays(&mut ctx);
+            let (actual, _need_exact_rows) =
+                probe_nax_fast(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
+            assert_matches_oracle(&actual, &expected, 2.5e-2 + 5e-3 * max_expected, label);
+        }
+        drop(_guard);
+        let _default_guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("0")),
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+        ]);
+        for &(label, nq) in &[
+            ("default_qk_err_layer63_dec1", 1),
+            ("default_qk_err_layer63_pref16", 16),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let case = make_layer63_case(nq);
+            let expected = case.reference_fp64();
+            let arrays = case.build_arrays(&mut ctx);
+            let (out_def, _) = int8_attention(
+                &mut ctx,
+                &arrays,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                false,
+            )
+            .expect(label);
+            let actual_def = eval_output_row_major_f32(&mut ctx, out_def, case.nq);
+            assert_matches_oracle(&actual_def, &expected, 2.5e-2, label);
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_tail_underflow_32k_matches_fp64_oracle() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("1")),
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let h = INT8_HEADS as usize;
+        let d = INT8_HEAD as usize;
+
+        // 1 peak token at logit 0 (v=0) + 32767 tail tokens at log2 = -35.03 (below the
+        // PROB_SHIFT=10 FP16 round-to-zero threshold of -35.0 so every tail probability
+        // flushes to 0h) with vs=1.0 (<= 1.0, so prescale does NOT flag).
+        // For 1-part decode and prefill, all 32767 tail tokens share peak=0 ->
+        // u_err = 127 * 1.0 * 32767 * exp2(-35.03) ≈ 1.19e-4 > 1e-4 triggers post-PV
+        // `partial_underflow` / `underflow_tg`. For 16-part decode, partitions 1..15 keep
+        // their own peak=-35.03 and reweight in FP32, so u_err is only 7.4e-6 (already exact).
+        for &(label, nq, parts, is_prefill, expect_flag) in &[
+            ("fast_underflow_32k_dec1_p1", 1, 1, false, true),
+            ("fast_underflow_32k_dec1_p16", 1, 16, false, false),
+            ("fast_underflow_32k_pref16", 16, 1, true, true),
+        ] {
+            let past = 32768 - nq;
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 7201);
+            case.key_scales.fill(1.0 / 16.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            // Score = q[0] * ks[0] * k[0] * scale. With scale = 1/16, ks = 1/16, q[0] = 48.5625
+            // (exact in FP16): k[0] = 0 -> score = 0; k[0] = -128 -> score = -24.28125 (ln),
+            // i.e. -35.0304 in log2 (below PROB_SHIFT=10 FP16 round-to-zero cutoff -35.0).
+            for qh in 0..h {
+                for qi in 0..nq as usize {
+                    case.query_f32[(qh * nq as usize + qi) * d] = 48.5625;
+                }
+            }
+            for t in 0..past as usize {
+                let page = case.table[t / INT8_BLOCK as usize] as usize;
+                let off = t % INT8_BLOCK as usize;
+                for kh in 0..kv {
+                    let base = ((page * INT8_BLOCK as usize + off) * kv + kh) * d;
+                    if t == 0 {
+                        case.keys[base] = 0;
+                        case.values[base] = 0;
+                    } else {
+                        case.keys[base] = -128;
+                        case.values[base] = 127;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    let base = (r * kv + kh) * d;
+                    case.new_key[base] = -128;
+                    case.new_value[base] = 127;
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            // Confirm prescale leaves all rows unflagged so the post-PV underflow guard is tested.
+            let mut row_scale = unsafe { mlx::mlx_array_new() };
+            let mut prescale_ne = unsafe { mlx::mlx_array_new() };
+            let mut err = [0 as std::ffi::c_char; 512];
+            let rc = unsafe {
+                onnxrt_mlx_int8_nax_prescale_probe_fast(
+                    &mut row_scale,
+                    &mut prescale_ne,
+                    arrays[0],
+                    arrays[7],
+                    arrays[8],
+                    case.scale,
+                    i32::from(is_prefill),
+                    ctx.stream(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(
+                rc,
+                0,
+                "{label}: prescale probe failed: {}",
+                c_error_string(&err)
+            );
+            let ne_c = ctx.contiguous(prescale_ne).expect("contiguous");
+            let mut v = VectorArray::new();
+            v.append(ne_c);
+            mlx_wrap::eval(&v).expect("eval prescale");
+            let ne_raw = unsafe {
+                std::slice::from_raw_parts(mlx::mlx_array_data_uint8(ne_c), h * nq as usize)
+            };
+            assert!(
+                ne_raw.iter().all(|&f| f == 0),
+                "{label}: prescale must leave vs=1.0 rows unflagged to exercise post-PV underflow"
+            );
+            unsafe {
+                mlx::mlx_array_free(row_scale);
+                mlx::mlx_array_free(prescale_ne);
+            }
+
+            let (actual, need_exact_rows) = probe_nax_fast(
+                &mut ctx, &arrays, case.nq, case.scale, parts, false, is_prefill,
+            );
+            let expected_flags = if expect_flag { h * nq as usize } else { 0 };
+            assert_eq!(
+                need_exact_rows, expected_flags,
+                "{label}: unexpected FP16 underflow guard flag count"
+            );
+            let expected = case.reference_fp64();
+            assert_matches_oracle(&actual, &expected, 1e-3, label);
+
+            // Also verify the default dispatcher at 32K (20 decode partitions) end to end.
+            if label == "fast_underflow_32k_dec1_p16" {
+                let default_parts = int8_nax_decode_parts(case.past + case.nq, true);
+                assert_eq!(
+                    default_parts, 20,
+                    "default 32K decode should use 20 partitions"
+                );
+                let arrays_def = case.build_arrays(&mut ctx);
+                let (out_def, scattered) = int8_attention(
+                    &mut ctx,
+                    &arrays_def,
+                    case.nq,
+                    case.past + case.nq,
+                    case.scale,
+                    true,
+                )
+                .expect("fast_underflow_32k_default_dispatcher");
+                assert!(scattered);
+                let actual_def = eval_output_row_major_f32(&mut ctx, out_def, case.nq);
+                assert_matches_oracle(
+                    &actual_def,
+                    &expected,
+                    1e-3,
+                    "fast_underflow_32k_default_dispatcher",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_normal_prob_opposing_v_cancellation_matches_fp64_oracle() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("1")),
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let h = INT8_HEADS as usize;
+        let d = INT8_HEAD as usize;
+
+        // Two normal-probability tokens (p0 ≈ 0.501, p1 ≈ 0.499) with opposing V = +/-127
+        // and vs = 1.0: `out_amax ≈ 0.25` while `127 * vs * sum_p ≈ 127` (>500x cancellation).
+        // Verify fast NAX post-PV `prob_err_bound` flags the row and matches FP64 within 1e-3.
+        for &(label, nq, parts, is_prefill) in &[
+            ("fast_cancel_dec1_p1", 1, 1, false),
+            ("fast_cancel_dec1_p4", 1, 4, false),
+            ("fast_cancel_pref16", 16, 1, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, 1024, 7301);
+            case.key_scales.fill(1.0 / 64.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(-128);
+            case.values.fill(0);
+            case.new_key.fill(-128);
+            case.new_value.fill(0);
+            for qh in 0..h {
+                for qi in 0..nq as usize {
+                    // Use channel 0 for coarse separation and channel 1 for 0.004 logit delta.
+                    case.query_f32[(qh * nq as usize + qi) * d] = 64.0;
+                    case.query_f32[(qh * nq as usize + qi) * d + 1] = 4.096;
+                }
+            }
+            // Place a non-exact FP16 probability pair on page 0 (v=+64, +63) and opposing
+            // tokens on page 2 (v=-64, -63) so both parts=1 and parts=4 incur FP16 probability
+            // rounding error while nearly cancelling across pages/partitions.
+            let p0 = case.table[0] as usize;
+            let p2 = case.table[2] as usize;
+            for kh in 0..kv {
+                let b0 = ((p0 * INT8_BLOCK as usize) * kv + kh) * d;
+                case.keys[b0] = 127;
+                case.keys[b0 + 1] = 2;
+                case.values[b0] = 64;
+
+                let b1 = ((p0 * INT8_BLOCK as usize + 1) * kv + kh) * d;
+                case.keys[b1] = 127;
+                case.keys[b1 + 1] = 1;
+                case.values[b1] = 63;
+
+                let b2 = ((p2 * INT8_BLOCK as usize) * kv + kh) * d;
+                case.keys[b2] = 127;
+                case.keys[b2 + 1] = 2;
+                case.values[b2] = -64;
+
+                let b3 = ((p2 * INT8_BLOCK as usize + 1) * kv + kh) * d;
+                case.keys[b3] = 127;
+                case.keys[b3 + 1] = 1;
+                case.values[b3] = -63;
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let (actual, need_exact_rows) = probe_nax_fast(
+                &mut ctx, &arrays, case.nq, case.scale, parts, false, is_prefill,
+            );
+            assert_eq!(
+                need_exact_rows,
+                h * nq as usize,
+                "{label}: expected post-PV cancellation guard to flag all rows"
+            );
+            let expected = case.reference_fp64();
+            assert_matches_oracle(&actual, &expected, 1e-3, label);
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_qk_rounding_below_0p15_and_two_channel_cancellation_match_fp64_oracle() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("1")),
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let h = INT8_HEADS as usize;
+        let d = INT8_HEAD as usize;
+
+        // 1. Sub-0.15 QK rounding tie case: 64 pairs of Q*ks = (0.750244140625, 0.75), extra
+        // Q*ks = 4.0 suppressing other tokens, scale = 1/16, opposite keys +/- (127, -127) per
+        // pair, and V = +/- 127. Here qk_err_bound = 0.125 (< old 0.15 cutoff), where unguarded
+        // FP16 rounding ties both scores to output 0 instead of ~15.67.
+        for &(label, nq, is_prefill) in &[
+            ("fast_qk_0p125_dec1", 1, false),
+            ("fast_qk_0p125_pref16", 16, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, 256, 7351);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for qh in 0..h {
+                for qi in 0..nq as usize {
+                    let row = (qh * nq as usize + qi) * d;
+                    for pair in 0..64 {
+                        // Put the 0.750244140625 value in key_scales so q (FP16) stays exact 1.0
+                        // while vals[c] = q * ks is exact 0.750244140625 in FP32.
+                        case.query_f32[row + 2 * pair] = 1.0;
+                        case.query_f32[row + 2 * pair + 1] = 1.0;
+                    }
+                    case.query_f32[row + 128] = 4.0;
+                }
+            }
+            for kh in 0..kv {
+                for pair in 0..64 {
+                    case.key_scales[kh * d + 2 * pair] = 0.75 + 1.0 / 4096.0;
+                    case.key_scales[kh * d + 2 * pair + 1] = 0.75;
+                }
+                case.key_scales[kh * d + 128] = 1.0;
+            }
+            // Suppress all background tokens via channel 128 = -128 (logit = -32).
+            for t in 0..case.past as usize {
+                let page = case.table[t / INT8_BLOCK as usize] as usize;
+                let off = t % INT8_BLOCK as usize;
+                for kh in 0..kv {
+                    let base = ((page * INT8_BLOCK as usize + off) * kv + kh) * d;
+                    if t == 0 || t == 1 {
+                        let sign = if t == 0 { 1i8 } else { -1i8 };
+                        for pair in 0..64 {
+                            case.keys[base + 2 * pair] = 127 * sign;
+                            case.keys[base + 2 * pair + 1] = -127 * sign;
+                        }
+                        case.keys[base + 128] = 0;
+                        case.values[base] = 127 * sign;
+                    } else {
+                        case.keys[base + 128] = -128;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d + 128] = -128;
+                }
+            }
+            let expected = case.reference_fp64();
+            assert!(
+                (expected[0] - 15.67).abs() < 0.2,
+                "{label}: expected exact FP64 output ~15.67, got {}",
+                expected[0]
+            );
+            let arrays = case.build_arrays(&mut ctx);
+            let (actual, need_exact_rows) =
+                probe_nax_fast(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
+            assert_eq!(
+                need_exact_rows,
+                h * nq as usize,
+                "{label}: expected qk_err_bound guard to flag all rows for bound=0.125"
+            );
+            assert_matches_oracle(&actual, &expected, 1e-2, label);
+        }
+
+        // 1b. Sub-0.05 QK rounding tie cases with large value_scales (16 pairs -> bound=0.03125,
+        // output ~3.936; 1 pair -> bound=0.00195, output ~0.246): qk_err_bound alone is <= 0.05,
+        // so value-weighted qk_out_err = 128 * vs_hi * qk_err_bound must flag the row.
+        for &(label, pairs, expected_approx, nq, is_prefill) in &[
+            ("fast_qk_16pair_dec1", 16usize, 3.936f32, 1i32, false),
+            ("fast_qk_16pair_dec8", 16, 3.936, 8, false),
+            ("fast_qk_16pair_pref16", 16, 3.936, 16, true),
+            ("fast_qk_1pair_dec1", 1, 0.246, 1, false),
+            ("fast_qk_1pair_pref16", 1, 0.246, 16, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, 256, 7353 + pairs as u64);
+            case.key_scales.fill(1.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for qh in 0..h {
+                for qi in 0..nq as usize {
+                    let row = (qh * nq as usize + qi) * d;
+                    for pair in 0..pairs {
+                        case.query_f32[row + 2 * pair] = 1.0;
+                        case.query_f32[row + 2 * pair + 1] = 1.0;
+                    }
+                    case.query_f32[row + 128] = 4.0;
+                }
+            }
+            for kh in 0..kv {
+                for pair in 0..pairs {
+                    case.key_scales[kh * d + 2 * pair] = 0.75 + 1.0 / 4096.0;
+                    case.key_scales[kh * d + 2 * pair + 1] = 0.75;
+                }
+                case.key_scales[kh * d + 128] = 1.0;
+            }
+            for t in 0..case.past as usize {
+                let page = case.table[t / INT8_BLOCK as usize] as usize;
+                let off = t % INT8_BLOCK as usize;
+                for kh in 0..kv {
+                    let base = ((page * INT8_BLOCK as usize + off) * kv + kh) * d;
+                    if t == 0 || t == 1 {
+                        let sign = if t == 0 { 1i8 } else { -1i8 };
+                        for pair in 0..pairs {
+                            case.keys[base + 2 * pair] = 127 * sign;
+                            case.keys[base + 2 * pair + 1] = -127 * sign;
+                        }
+                        case.keys[base + 128] = 0;
+                        case.values[base] = 127 * sign;
+                    } else {
+                        case.keys[base + 128] = -128;
+                    }
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    case.new_key[(r * kv + kh) * d + 128] = -128;
+                }
+            }
+            let expected = case.reference_fp64();
+            assert!(
+                (expected[0] - expected_approx).abs() < 0.05,
+                "{label}: expected exact FP64 output ~{expected_approx}, got {}",
+                expected[0]
+            );
+            let arrays = case.build_arrays(&mut ctx);
+            let (actual, need_exact_rows) =
+                probe_nax_fast(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
+            assert_eq!(
+                need_exact_rows,
+                h * nq as usize,
+                "{label}: expected value-weighted qk_out_err guard to flag all rows"
+            );
+            assert_matches_oracle(&actual, &expected, 1e-2, label);
+        }
+
+        // 2. Two-channel cancellation: channel 0 stays at 127 while channel 1 drops from ~0.02758
+        // to 0 under FP16 probability rounding. Per-channel post-PV check must still flag the row
+        // despite channel 0 having out_val = 127.
+        for &(label, nq, parts, is_prefill) in &[
+            ("fast_two_ch_cancel_dec1_p1", 1, 1, false),
+            ("fast_two_ch_cancel_dec1_p4", 1, 4, false),
+            ("fast_two_ch_cancel_pref16", 16, 1, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, 1024, 7352);
+            case.key_scales.fill(1.0 / 64.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(-128);
+            case.values.fill(0);
+            case.new_key.fill(-128);
+            case.new_value.fill(0);
+            for qh in 0..h {
+                for qi in 0..nq as usize {
+                    let row = (qh * nq as usize + qi) * d;
+                    // Suppress background tokens (k0 = -128) with logit = -32.
+                    case.query_f32[row] = 256.0;
+                    // logit delta = (1/16) * (1/64) * 0.222412 * 1 = 0.0002172 ->
+                    // exp(-delta) = 0.9997828 rounds to 1.0h in FP16 so unguarded ch1 drops from
+                    // ~0.01379 to 0 while ch0 stays at 127.0.
+                    case.query_f32[row + 1] = 0.222_412;
+                }
+            }
+            for &(tok, k1, v1) in &[(0usize, 1i8, 127i8), (1usize, 0i8, -127i8)] {
+                let page = case.table[tok / INT8_BLOCK as usize] as usize;
+                let off = tok % INT8_BLOCK as usize;
+                for kh in 0..kv {
+                    let base = ((page * INT8_BLOCK as usize + off) * kv + kh) * d;
+                    case.keys[base] = 0;
+                    case.keys[base + 1] = k1;
+                    case.values[base] = 127; // channel 0 stays at 127
+                    case.values[base + 1] = v1; // channel 1 cancels to ~0.01379
+                }
+            }
+            let expected = case.reference_fp64();
+            assert!(
+                (expected[0] - 127.0).abs() < 1e-2 && (expected[1] - 0.01379).abs() < 2e-3,
+                "{label}: expected ch0≈127, ch1≈0.01379, got ch0={}, ch1={}",
+                expected[0],
+                expected[1]
+            );
+            let arrays = case.build_arrays(&mut ctx);
+            let (actual, need_exact_rows) = probe_nax_fast(
+                &mut ctx, &arrays, case.nq, case.scale, parts, false, is_prefill,
+            );
+            assert_eq!(
+                need_exact_rows,
+                h * nq as usize,
+                "{label}: expected per-channel post-PV guard to flag all rows"
+            );
+            assert_matches_oracle(&actual, &expected, 2e-3, label);
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_qwen_scale_regime_stays_fast_and_matches_fp64_oracle() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("1")),
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let d = INT8_HEAD as usize;
+
+        // Typical Qwen3.8 attention layer scales must stay 100% on the single-pass fast path
+        // (need_exact_rows == 0) while matching FP64 oracle and preserving in-place scatter.
+        for (label, nq, past, seed) in [
+            ("fast_typical_dec_1", 1, 520, 7401),
+            ("fast_typical_dec_8", 8, 1040, 7402),
+            ("fast_typical_pref_16", 16, 2048, 7403),
+            ("fast_typical_pref_52", 52, 2048, 7404),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, seed);
+            for kh in 0..kv {
+                for c in 0..d {
+                    let t = (c as f32) / ((d - 1) as f32);
+                    case.key_scales[kh * d + c] = 0.002 + 0.048 * t;
+                    case.value_scales[kh * d + c] = 0.005 + 0.045 * (1.0 - t);
+                }
+            }
+            let arrays = case.build_arrays(&mut ctx);
+            let is_prefill = nq > 8;
+            let parts = int8_nax_decode_parts(case.past + case.nq, true);
+            let (probe_out, need_exact_rows) = probe_nax_fast(
+                &mut ctx, &arrays, case.nq, case.scale, parts, false, is_prefill,
+            );
+            assert_eq!(
+                need_exact_rows, 0,
+                "{label}: typical Qwen3.8 scale regime should stay on single-pass fast path"
+            );
+            let expected = case.reference_fp64();
+            assert_matches_oracle(&probe_out, &expected, 2.5e-2, label);
+
+            // Also verify end-to-end dispatch through `int8_attention` with in-place scatter.
+            let arrays_ep = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays_ep,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            assert!(scattered, "{label}: expected in-place scatter on fast NAX");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_matches_oracle(&actual, &expected, 2.5e-2, label);
+            verify_inplace_scatter(&case, arrays_ep[1], arrays_ep[2]);
+        }
+
+        // Layer-59/63 high scale-ratio & high value-scale envelope (ks ratio ~600, vs up to 0.913):
+        // With the tightened per-channel PV guard (p_err_d > 5e-3 && > 5% |out_d|), rows whose
+        // high-vs channels cancel near zero route to the exact DF overlay while preserving
+        // FP64-oracle accuracy and in-place scatter.
+        for (label, nq, past, seed) in [
+            ("fast_layer63_dec_8", 8, 1040, 7405),
+            ("fast_layer63_pref_16", 16, 2048, 7406),
+            ("fast_layer63_pref_52", 52, 2048, 7407),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, seed);
+            for kh in 0..kv {
+                for c in 0..d {
+                    let t = (c as f32) / ((d - 1) as f32);
+                    case.key_scales[kh * d + c] = 0.0003 + 0.1797 * t * t;
+                    case.value_scales[kh * d + c] = 0.007 + 0.903 * (1.0 - t);
+                }
+            }
+            let expected = case.reference_fp64();
+            let max_expected = expected.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            let arrays = case.build_arrays(&mut ctx);
+            let is_prefill = nq > 8;
+            let parts = int8_nax_decode_parts(case.past + case.nq, true);
+            let (probe_out, _need_exact_rows) = probe_nax_fast(
+                &mut ctx, &arrays, case.nq, case.scale, parts, false, is_prefill,
+            );
+            assert_matches_oracle(&probe_out, &expected, 2.5e-2 + 5e-3 * max_expected, label);
+
+            let arrays_ep = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays_ep,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            assert!(scattered, "{label}: expected in-place scatter on fast NAX");
+            let actual = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_matches_oracle(&actual, &expected, 2.5e-2 + 5e-3 * max_expected, label);
+            verify_inplace_scatter(&case, arrays_ep[1], arrays_ep[2]);
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_pipeline_load_failure_falls_back_with_exact_df_overlay() {
+        struct ForceLoadFailureGuard;
+        impl Drop for ForceLoadFailureGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    onnxrt_mlx_int8_nax_set_force_fast_load_failure(0);
+                }
+            }
+        }
+
+        let _env = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("1")),
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+
+        unsafe {
+            onnxrt_mlx_int8_nax_set_force_fast_load_failure(1);
+        }
+        let _force_guard = ForceLoadFailureGuard;
+
+        let kv = INT8_KV_HEADS as usize;
+        let h = INT8_HEADS as usize;
+        let d = INT8_HEAD as usize;
+
+        // Construct a row that stays in `Int8NaxScaleMode::Fast` (`pv_mode = 3`, uniform
+        // `key_scales = 32.0`, `value_scales = 1.0`, `scale = 1.0`), while its 3-plane radix-512
+        // decomposition in compensated NAX prescale (`dec_prescale_q` / `pref_prescale_q`) drops
+        // channels 1..17 (`q = 2^-12`, `ldexp(2^-12 * 32, 26 - 20) = 0.5 -> rint = 0`) relative to
+        // channel 0 (`q[0] = 65504.0`, `e_hi = 20`). Compensated prescale flags `need_exact_row = 1`
+        // (`tot_score_bound = 16.0 > 0.001`) while `dec_nax` / `pref_nax` sees all tokens tied at
+        // 0 (`output ≈ -126`) unless `effective_pv_mode = 0` runs the exact DF overlay to recover
+        // the exact FP64 peak (`~127.0`).
+        for &(label, nq, past, is_prefill) in &[
+            ("fast_load_fail_dec1", 1i32, 256i32, false),
+            ("fast_load_fail_dec8", 8, 256, false),
+            ("fast_load_fail_pref16", 16, 2048, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 7451 + nq as u64);
+            case.scale = 1.0;
+            case.key_scales.fill(32.0);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            for qh in 0..h {
+                for qi in 0..nq as usize {
+                    let row = (qh * nq as usize + qi) * d;
+                    case.query_f32[row] = 65504.0;
+                    for c in 1..17 {
+                        case.query_f32[row + c] = 1.0 / 4096.0;
+                    }
+                }
+            }
+            for t in 0..case.past as usize {
+                let page = case.table[t / INT8_BLOCK as usize] as usize;
+                let off = t % INT8_BLOCK as usize;
+                for kh in 0..kv {
+                    let base = ((page * INT8_BLOCK as usize + off) * kv + kh) * d;
+                    let kval = if t == 0 { 127i8 } else { -127i8 };
+                    for c in 1..17 {
+                        case.keys[base + c] = kval;
+                    }
+                    case.values[base] = kval;
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    let base = (r * kv + kh) * d;
+                    for c in 1..17 {
+                        case.new_key[base + c] = -127;
+                    }
+                    case.new_value[base] = -127;
+                }
+            }
+            let expected = case.reference_fp64();
+            assert!(
+                (expected[0] - 127.0).abs() < 1e-2,
+                "{label}: expected exact FP64 peak ~127.0, got {}",
+                expected[0]
+            );
+            let arrays = case.build_arrays(&mut ctx);
+            let (actual, need_exact_rows) =
+                probe_nax_fast(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
+            assert_eq!(
+                need_exact_rows,
+                h * nq as usize,
+                "{label}: expected compensated fallback prescale to flag all rows"
+            );
+            assert_matches_oracle(&actual, &expected, 1e-2, label);
+
+            // Also verify end-to-end dispatch through `int8_attention` with in-place scatter.
+            let arrays_ep = case.build_arrays(&mut ctx);
+            let (out, scattered) = int8_attention(
+                &mut ctx,
+                &arrays_ep,
+                case.nq,
+                case.past + case.nq,
+                case.scale,
+                true,
+            )
+            .expect(label);
+            assert!(scattered, "{label}: expected in-place scatter on fallback");
+            let actual_ep = eval_output_row_major_f32(&mut ctx, out, case.nq);
+            assert_matches_oracle(&actual_ep, &expected, 1e-2, label);
+            verify_inplace_scatter(&case, arrays_ep[1], arrays_ep[2]);
         }
     }
 

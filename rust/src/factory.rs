@@ -277,6 +277,11 @@ unsafe fn create_ep_impl(
                 Ok(value) => value.unwrap_or(true),
                 Err(status) => return status,
             };
+        let int8_nax_fast =
+            match crate::config::boolean(&*f.ort_api, session_options, c"ep.mlx.int8_nax_fast") {
+                Ok(value) => value,
+                Err(status) => return status,
+            };
         let execution_mode =
             match crate::config::session_execution_mode(&*f.ort_api, session_options) {
                 Ok(value) => value,
@@ -311,8 +316,11 @@ unsafe fn create_ep_impl(
             f.ep_api,
             &f.name,
             logger,
-            enable_compile,
-            execution_mode,
+            crate::ep::SessionConfig {
+                enable_compile,
+                int8_nax_fast,
+                execution_mode,
+            },
             memory,
         );
         *ep = mlx_ep.as_ptr();
