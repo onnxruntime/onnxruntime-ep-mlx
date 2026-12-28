@@ -715,6 +715,8 @@ impl Region {
             for (name, array) in bindings {
                 plan.cache.insert(name, array);
             }
+            plan.int8_nax_fast_override = parent.int8_nax_fast_override();
+            plan.nax_prescale_override = parent.nax_prescale_override();
             self.state.fixed_bound = true;
             if !self.schema.fixed_initializers.is_empty() {
                 crate::trace::tracer().record_region_bindings(
@@ -1045,6 +1047,7 @@ mod tests {
         crate::runtime::CompileOptions {
             enable_compile: false,
             int8_nax_fast: None,
+            nax_prescale: None,
             shadow: std::sync::Arc::new(crate::shadow::ShadowPipeline::new()),
             quarantine: std::sync::Arc::new(crate::runtime::SessionQuarantine::new()),
             parallel_worker: None,
@@ -1060,6 +1063,7 @@ mod tests {
         crate::runtime::CompileOptions {
             enable_compile: true,
             int8_nax_fast: None,
+            nax_prescale: None,
             shadow: std::sync::Arc::new(crate::shadow::ShadowPipeline::new()),
             quarantine: std::sync::Arc::new(crate::runtime::SessionQuarantine::new()),
             parallel_worker: None,
@@ -1870,5 +1874,227 @@ mod tests {
         drop(eval_v);
         drop(retained_output);
         shadow.on_run_end().unwrap();
+    }
+
+    #[test]
+    fn regional_apply_propagates_nax_prescale_override_both_directions() {
+        use crate::mlx::{Array, Stream, VectorArray};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        const FLOAT16: ort::ONNXTensorElementDataType =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+        const UINT8: ort::ONNXTensorElementDataType =
+            ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+
+        let stream = Stream::new_default_gpu();
+        {
+            let mut probe_plan = Plan::new(vec![]);
+            let probe_ctx = TranslationContext::new(
+                &mut probe_plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            if !crate::ops::packed_matmul::supports_nax_matmul(&probe_ctx) {
+                return;
+            }
+        }
+
+        // Cancellation witness at s = 1365/2048 (0x3955 <= 1.0), w = [3, -1], x = [1, 3]:
+        //   - Exact FP32 post-scale (PRESCALE=false): 0.0
+        //   - Prescaled NAX (PRESCALE=true):          +1/2048
+        let (m, k, n_dim, block) = (8i32, 1024i32, 64i32, 32i32);
+        let n_blocks = (k / block) as usize;
+        let bytes_per_block = (block / 2) as usize;
+        let scale_bits = half::f16::from_f32(1365.0 / 2048.0).to_bits();
+
+        let mut w_bytes = vec![0x88u8; n_dim as usize * n_blocks * bytes_per_block];
+        for row in 0..n_dim as usize {
+            w_bytes[row * n_blocks * bytes_per_block] = 0x7B; // lane 0 = +3, lane 1 = -1
+        }
+        let w_owned = Arc::new(crate::host_bytes::HostBytes::from(w_bytes));
+
+        let s_count = n_dim as usize * n_blocks;
+        let mut s_raw = Vec::with_capacity(s_count * 2);
+        for _ in 0..s_count {
+            s_raw.extend_from_slice(&scale_bits.to_ne_bytes());
+        }
+        let s_owned = Arc::new(crate::host_bytes::HostBytes::from(s_raw));
+
+        let mut x_bits = vec![0u16; (m * k) as usize];
+        let x0_h = half::f16::from_f32(1.0).to_bits();
+        let x1_h = half::f16::from_f32(3.0).to_bits();
+        for row in 0..m as usize {
+            x_bits[row * k as usize] = x0_h;
+            x_bits[row * k as usize + 1] = x1_h;
+        }
+
+        let build_nodes = || {
+            let boundary = node(
+                "NonZero",
+                vec![input("X_in", Src::CtxInput, 0)],
+                &[("A", false)],
+            );
+            let mut ints = HashMap::new();
+            ints.insert("K".to_string(), i64::from(k));
+            ints.insert("N".to_string(), i64::from(n_dim));
+            ints.insert("bits".to_string(), 4);
+            ints.insert("block_size".to_string(), i64::from(block));
+            let mmnb = NodeDesc {
+                node_id: 1,
+                name: "mmnb".to_string(),
+                op_type: "MatMulNBits".to_string(),
+                domain: "com.microsoft".to_string(),
+                since_version: 1,
+                compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
+                ints,
+                floats: HashMap::new(),
+                int_arrays: HashMap::new(),
+                float_arrays: HashMap::new(),
+                strings: HashMap::new(),
+                string_arrays: HashMap::new(),
+                tensors: HashMap::new(),
+                inputs: vec![
+                    input("A", Src::Intermediate, 0),
+                    TensorRef {
+                        name: "B".into(),
+                        source: Src::Initializer,
+                        ctx_index: 0,
+                        constant: true,
+                        shape_const: false,
+                        init: Some(crate::engine::InitData {
+                            data: w_owned.as_ptr().cast(),
+                            shape: vec![i64::from(n_dim), n_blocks as i64, bytes_per_block as i64],
+                            dtype: UINT8,
+                            count: w_owned.len(),
+                            owned: Some(Arc::clone(&w_owned)),
+                        }),
+                    },
+                    TensorRef {
+                        name: "S".into(),
+                        source: Src::Initializer,
+                        ctx_index: 0,
+                        constant: true,
+                        shape_const: false,
+                        init: Some(crate::engine::InitData {
+                            data: s_owned.as_ptr().cast(),
+                            shape: vec![i64::from(n_dim), n_blocks as i64],
+                            dtype: FLOAT16,
+                            count: s_count,
+                            owned: Some(Arc::clone(&s_owned)),
+                        }),
+                    },
+                ],
+                outputs: vec![OutRef {
+                    name: "C".into(),
+                    external: false,
+                    ctx_index: 0,
+                    otype: FLOAT16,
+                }],
+                subgraphs: Vec::new(),
+                qdq: None,
+                lut4: None,
+                packed_weight: None,
+                gdn_updates_cols: None,
+            };
+            let id = NodeDesc {
+                node_id: 2,
+                name: "id".to_string(),
+                op_type: "Identity".to_string(),
+                domain: String::new(),
+                since_version: 1,
+                compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
+                ints: HashMap::new(),
+                floats: HashMap::new(),
+                int_arrays: HashMap::new(),
+                float_arrays: HashMap::new(),
+                strings: HashMap::new(),
+                string_arrays: HashMap::new(),
+                tensors: HashMap::new(),
+                inputs: vec![input("C", Src::Intermediate, 0)],
+                outputs: vec![OutRef {
+                    name: "Y".into(),
+                    external: true,
+                    ctx_index: 0,
+                    otype: FLOAT16,
+                }],
+                subgraphs: Vec::new(),
+                qdq: None,
+                lut4: None,
+                packed_weight: None,
+                gdn_updates_cols: None,
+            };
+            vec![boundary, mmnb, id]
+        };
+
+        let run_case = |env_val: &str, session_override: Option<bool>| -> f32 {
+            let _lock = crate::ops::quant::NAX_PRESCALE_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("ONNXRUNTIME_EP_MLX_NAX_PRESCALE");
+            unsafe { std::env::set_var("ONNXRUNTIME_EP_MLX_NAX_PRESCALE", env_val) };
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let nodes = build_nodes();
+                let mut schedule = Schedule::build_for_test(&nodes).expect("regional schedule");
+                assert_eq!(schedule.regions.len(), 1);
+                assert_eq!(schedule.regions[0].schema.range, 1..3);
+
+                let mut parent_plan = Plan::new(vec![]);
+                parent_plan.nax_prescale_override = session_override;
+                let mut ctx = TranslationContext::new(
+                    &mut parent_plan,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    stream.as_raw(),
+                    &crate::resources::OperationResources::UNMANAGED,
+                );
+                let x_arr = Array::from_data(
+                    x_bits.as_ptr().cast(),
+                    &[m, k],
+                    mlxsys::mlx_dtype__MLX_FLOAT16,
+                );
+                let x_raw = ctx.keep(x_arr);
+                ctx.seed("A".into(), x_raw);
+                let ran = schedule.regions[0]
+                    .apply(&mut ctx, &nodes[1..3], &nodes, 0, 0)
+                    .expect("regional MatMulNBits execute");
+                assert!(ran, "region must execute through compiled closure");
+
+                let y_raw = ctx.env_get("Y").expect("regional output Y");
+                let y_f32 = ctx
+                    .astype(y_raw, mlxsys::mlx_dtype__MLX_FLOAT32)
+                    .expect("cast Y to f32");
+                let mut eval_v = VectorArray::new();
+                eval_v.append(y_f32);
+                crate::mlx::eval(&eval_v).expect("eval Y");
+                unsafe { *mlxsys::mlx_array_data_float32(y_f32) }
+            }));
+
+            match prev {
+                Some(v) => unsafe { std::env::set_var("ONNXRUNTIME_EP_MLX_NAX_PRESCALE", v) },
+                None => unsafe { std::env::remove_var("ONNXRUNTIME_EP_MLX_NAX_PRESCALE") },
+            }
+            match result {
+                Ok(v) => v,
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        };
+
+        // 1. Session override Some(false) must override truthy env=1 inside compiled Region::apply.
+        let v_off = run_case("1", Some(false));
+        assert_eq!(
+            v_off, 0.0,
+            "Region::apply must propagate ep.mlx.nax_prescale=0 over env=1 (got {v_off})"
+        );
+
+        // 2. Session override Some(true) must override falsy env=0 inside compiled Region::apply.
+        let v_on = run_case("0", Some(true));
+        assert!(
+            (v_on - (1.0 / 2048.0)).abs() <= 1e-6,
+            "Region::apply must propagate ep.mlx.nax_prescale=1 over env=0 (got {v_on})"
+        );
     }
 }

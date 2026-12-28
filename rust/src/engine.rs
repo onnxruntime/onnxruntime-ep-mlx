@@ -711,6 +711,9 @@ pub struct Plan {
     /// One immutable mathematical fact per binding. Declared before `nodes`
     /// so keys are dropped before the nodes' retained owned payloads.
     pub(crate) binary_scale_facts: HashMap<BinaryScaleBindingKey, bool>,
+    /// Memoized NAX FP16 prescale eligibility (`isfinite(s) && |s| <= 1.0`) per
+    /// immutable binding. Declared before `nodes` for the same drop-order reason.
+    pub(crate) nax_prescale_facts: HashMap<BinaryScaleBindingKey, bool>,
     pub nodes: Vec<NodeDesc>,
     pub cache: HashMap<String, Array>,
     /// Keeps shared immutable storage alive while per-plan handles may be used or traced.
@@ -771,6 +774,8 @@ pub struct Plan {
     pub(crate) reshaped_boundary_inputs: HashMap<String, TensorRef>,
     /// Optional per-session override for `ep.mlx.int8_nax_fast` (`None` defers to env/default-on).
     pub(crate) int8_nax_fast_override: Option<bool>,
+    /// Optional per-session override for `ep.mlx.nax_prescale` (`None` defers to env/default-on).
+    pub(crate) nax_prescale_override: Option<bool>,
 }
 
 #[derive(Default)]
@@ -1162,6 +1167,7 @@ impl Plan {
             nodes,
             cache: HashMap::new(),
             binary_scale_facts: HashMap::new(),
+            nax_prescale_facts: HashMap::new(),
             shared_initializers: Vec::new(),
             immutable_inputs: Default::default(),
             native_attention_decode,
@@ -1188,6 +1194,7 @@ impl Plan {
             scatter_stats,
             reshaped_boundary_inputs,
             int8_nax_fast_override: None,
+            nax_prescale_override: None,
         }
     }
 }
@@ -1540,6 +1547,10 @@ impl<'a> TranslationContext<'a> {
         self.plan.int8_nax_fast_override
     }
 
+    pub(crate) fn nax_prescale_override(&self) -> Option<bool> {
+        self.plan.nax_prescale_override
+    }
+
     fn ensure_ctx_input_addr_ranges(&mut self) -> Option<&[(usize, usize, usize)]> {
         if self.ctx_input_addr_ranges.is_none() {
             let api = unsafe { &*self.ort_api };
@@ -1732,6 +1743,11 @@ impl<'a> TranslationContext<'a> {
     #[inline]
     pub fn take_path_mark(&mut self) -> Option<crate::trace::PathMark> {
         self.path_mark.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_trace_enabled_for_test(&mut self, enabled: bool) {
+        self.trace_enabled = enabled;
     }
 
     #[inline]
@@ -2154,6 +2170,17 @@ impl<'a> TranslationContext<'a> {
     pub(crate) fn remember_binary_scale_fact(&mut self, input: &TensorRef, value: bool) {
         if let Some(key) = input.binary_scale_binding_key() {
             self.plan.binary_scale_facts.insert(key, value);
+        }
+    }
+    pub(crate) fn nax_prescale_fact(&self, input: &TensorRef) -> Option<bool> {
+        self.plan
+            .nax_prescale_facts
+            .get(&input.binary_scale_binding_key()?)
+            .copied()
+    }
+    pub(crate) fn remember_nax_prescale_fact(&mut self, input: &TensorRef, value: bool) {
+        if let Some(key) = input.binary_scale_binding_key() {
+            self.plan.nax_prescale_facts.insert(key, value);
         }
     }
     /// Validate the actual runtime storage before a handler borrows host bytes.

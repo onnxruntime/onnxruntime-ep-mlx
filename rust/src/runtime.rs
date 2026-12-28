@@ -142,6 +142,7 @@ impl Drop for ParallelWorker {
 pub(crate) struct CompileOptions {
     pub enable_compile: bool,
     pub int8_nax_fast: Option<bool>,
+    pub nax_prescale: Option<bool>,
     pub quarantine: Arc<SessionQuarantine>,
     pub shadow: Arc<ShadowPipeline>,
     pub parallel_worker: Option<Arc<ParallelWorker>>,
@@ -157,6 +158,7 @@ impl CompileOptions {
             plan.regional = None;
         }
         plan.int8_nax_fast_override = self.int8_nax_fast;
+        plan.nax_prescale_override = self.nax_prescale;
     }
 }
 

@@ -52,6 +52,20 @@ impl HostBytes {
             Self::Mapped(w) => Some((w.base.as_ptr(), w.map_len, w.delta)),
         }
     }
+
+    /// Folds the underlying bytes in 64 KiB chunks directly from the heap buffer or read-only
+    /// `mmap` slice without retaining an open file descriptor.
+    pub(crate) fn fold_chunks<T>(&self, mut acc: T, mut f: impl FnMut(T, &[u8]) -> T) -> Option<T> {
+        match self {
+            Self::Heap(bytes) => Some(f(acc, bytes)),
+            Self::Mapped(_) => {
+                for chunk in self.chunks(64 * 1024) {
+                    acc = f(acc, chunk);
+                }
+                Some(acc)
+            }
+        }
+    }
 }
 
 pub(crate) struct FileWindow {
@@ -71,18 +85,28 @@ impl Drop for FileWindow {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
-struct WindowKey {
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+struct FileKey {
     dev: u64,
     ino: u64,
     size: u64,
     mtime: (i64, i64),
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct WindowKey {
+    file: FileKey,
     offset: u64,
     len: usize,
     shared: bool,
 }
 
-static WINDOWS: OnceLock<Mutex<HashMap<WindowKey, Weak<HostBytes>>>> = OnceLock::new();
+#[derive(Default)]
+struct WindowIndex {
+    windows: HashMap<WindowKey, Weak<HostBytes>>,
+}
+
+static WINDOWS: OnceLock<Mutex<WindowIndex>> = OnceLock::new();
 
 pub(crate) fn mapping_enabled() -> bool {
     !std::env::var_os("ONNXRUNTIME_EP_MLX_NO_MAPPED_INITIALIZERS").is_some_and(|value| value != "0")
@@ -123,20 +147,23 @@ pub(crate) fn map_file_range(
                 meta.len()
             )
         })?;
-    let key = WindowKey {
+    let file_key = FileKey {
         dev: meta.dev(),
         ino: meta.ino(),
         size: meta.len(),
         mtime: (meta.mtime(), meta.mtime_nsec()),
+    };
+    let key = WindowKey {
+        file: file_key,
         offset,
         len,
         shared,
     };
     let mut index = WINDOWS
-        .get_or_init(|| Mutex::new(HashMap::new()))
+        .get_or_init(|| Mutex::new(WindowIndex::default()))
         .lock()
         .map_err(|_| "MLX: mapped initializer index is poisoned")?;
-    if let Some(existing) = index.get(&key).and_then(Weak::upgrade) {
+    if let Some(existing) = index.windows.get(&key).and_then(Weak::upgrade) {
         return Ok(Some(existing));
     }
     let page = METAL_PAGE.max(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize);
@@ -173,8 +200,8 @@ pub(crate) fn map_file_range(
         delta,
         len,
     }));
-    index.retain(|_, value| value.strong_count() != 0);
-    index.insert(key, Arc::downgrade(&bytes));
+    index.windows.retain(|_, value| value.strong_count() != 0);
+    index.windows.insert(key, Arc::downgrade(&bytes));
     Ok(Some(bytes))
 }
 
@@ -234,5 +261,108 @@ mod tests {
         assert!(Arc::ptr_eq(&shared, &shared_again));
         std::fs::remove_file(path).unwrap();
         assert_eq!(&shared[..], &private[..]);
+    }
+
+    #[test]
+    fn fold_chunks_matches_heap_and_mapped_across_chunks_and_unlink() {
+        // Heap bytes
+        let heap = HostBytes::Heap(vec![1u8, 2, 3, 4, 5, 6]);
+        let collected = heap
+            .fold_chunks(Vec::new(), |mut out, chunk| {
+                out.extend_from_slice(chunk);
+                out
+            })
+            .unwrap();
+        assert_eq!(collected, &[1u8, 2, 3, 4, 5, 6]);
+
+        // Mapped bytes spanning >2 64 KiB chunks at an unaligned file offset, even after unlink
+        // and path rewrite to a new inode.
+        let total = 180_000usize;
+        let data: Vec<u8> = (0..total).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        let path = temp_file("fold-chunks", &data);
+        let offset = 19_006u64;
+        let len = 140_002usize;
+        let mapped = map_file_range(&path, offset, len, false).unwrap().unwrap();
+
+        // Replace path with a different inode before folding; mmap must stay pinned to the original inode.
+        std::fs::remove_file(&path).unwrap();
+        temp_file("fold-chunks", &[0xAAu8; 4096]);
+
+        let mut chunk_count = 0usize;
+        let folded = mapped
+            .fold_chunks(Vec::with_capacity(len), |mut out, chunk| {
+                assert_eq!(chunk.len() % 2, 0);
+                chunk_count += 1;
+                out.extend_from_slice(chunk);
+                out
+            })
+            .unwrap();
+        assert!(chunk_count >= 3);
+        assert_eq!(folded, &data[offset as usize..offset as usize + len]);
+        assert_eq!(folded, &mapped[..]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn mapped_windows_do_not_retain_open_file_descriptors() {
+        use std::collections::HashSet;
+
+        let mut paths = Vec::new();
+        let mut mapped_inodes = HashSet::new();
+        let mut windows = Vec::new();
+        for i in 0..64u8 {
+            let payload = vec![i.wrapping_add(1); 32_768];
+            let path = temp_file(&format!("no-fd-leak-{i}"), &payload);
+            let meta = std::fs::metadata(&path).unwrap();
+            mapped_inodes.insert((meta.dev(), meta.ino()));
+            let win = map_file_range(&path, 0, payload.len(), false)
+                .unwrap()
+                .unwrap();
+            windows.push((i.wrapping_add(1), win));
+            paths.push(path);
+        }
+
+        // Inspect every open fd in `/dev/fd` (macOS) or `/proc/self/fd` (Linux) and verify
+        // zero open descriptors reference any of the 64 live mapped files.
+        let fd_dir = if Path::new("/dev/fd").exists() {
+            Path::new("/dev/fd")
+        } else {
+            Path::new("/proc/self/fd")
+        };
+        let mut retained = 0usize;
+        for entry in std::fs::read_dir(fd_dir).unwrap() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(fd) = entry.file_name().to_string_lossy().parse::<libc::c_int>() else {
+                continue;
+            };
+            let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+            if unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0 {
+                let st = unsafe { st.assume_init() };
+                if mapped_inodes.contains(&(st.st_dev as u64, st.st_ino)) {
+                    retained += 1;
+                }
+            }
+        }
+        assert_eq!(
+            retained, 0,
+            "FileWindow must not retain open file descriptors after mmap"
+        );
+
+        // Verify all 64 mappings remain readable via both Deref and fold_chunks.
+        for (expected, win) in &windows {
+            assert_eq!(win.len(), 32_768);
+            assert!(win.iter().all(|&b| b == *expected));
+            let ok = win
+                .fold_chunks(true, |acc, chunk| {
+                    acc && chunk.iter().all(|&b| b == *expected)
+                })
+                .unwrap();
+            assert!(ok);
+        }
+        for path in paths {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }

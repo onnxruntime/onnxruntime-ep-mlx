@@ -300,6 +300,7 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
         } else {
             0
         };
+        let sort_descending = qsa_sort_descending(n);
         ctx.mark_fast("mlx_qwen4_qsa_indexer");
         let [indices, counts, stored_keys, new_pending, fused_updates] =
             crate::ops::paged_attention::qwen4_qsa_indexer(
@@ -321,6 +322,7 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
                 cap_count as u32,
                 epsilon,
                 scale,
+                sort_descending,
             )?;
         let state_out = if ctx.can_skip_scattered_cache(&n.inputs[12], n.outputs.get(2))? {
             let patch_rows: Vec<usize> = (old_blocks as usize..blocks as usize).collect();
@@ -550,6 +552,28 @@ fn indexer(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     Ok(())
 }
 
+/// Determines whether fused QSA `PackedSparseAttentionIndexer` should emit selected indices in
+/// descending-score order (`true`) or ascending-position order (`false`).
+///
+/// Ascending order is emitted only when:
+/// - `ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING` is not `"0"` (default enabled),
+/// - the graph annotator marked `_ort_mlx_qsa_asc_order == 1` (indices feed only Qwen4
+///   `SparsePagedAttention`), and
+/// - the legacy descending-only `sparse_qwen4` path (`ORT_MLX_QWEN4_SPARSE_DIRECT != "0"` &&
+///   `ORT_MLX_QWEN4_SPARSE_GQA8 == "0"`) is not active.
+fn qsa_sort_descending(n: &NodeDesc) -> bool {
+    let asc_enabled = std::env::var("ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let direct_enabled = std::env::var("ORT_MLX_QWEN4_SPARSE_DIRECT")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let gqa8_disabled = std::env::var("ORT_MLX_QWEN4_SPARSE_GQA8").is_ok_and(|v| v == "0");
+    !asc_enabled
+        || n.ints.get("_ort_mlx_qsa_asc_order").copied().unwrap_or(0) == 0
+        || (direct_enabled && gqa8_disabled)
+}
+
 pub(super) fn register(registry: &mut OpRegistry) {
     registry.register_eager(
         OpRegistration {
@@ -563,4 +587,121 @@ pub(super) fn register(registry: &mut OpRegistry) {
         },
         "QSA selection reads packed sequence and fixed-state lengths",
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            static ENV_LOCK: Mutex<()> = Mutex::new(());
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(vars.len());
+            for &(k, v) in vars {
+                saved.push((k, std::env::var_os(k)));
+                match v {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, old) in self.saved.drain(..).rev() {
+                match old {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+        }
+    }
+
+    fn make_qsa_node(asc_attr: Option<i64>) -> NodeDesc {
+        let mut ints = HashMap::new();
+        if let Some(v) = asc_attr {
+            ints.insert("_ort_mlx_qsa_asc_order".to_string(), v);
+        }
+        NodeDesc {
+            node_id: 0,
+            name: "qsa".to_string(),
+            op_type: "PackedSparseAttentionIndexer".to_string(),
+            domain: "com.microsoft".to_string(),
+            since_version: 1,
+            compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
+            ints,
+            floats: HashMap::new(),
+            int_arrays: HashMap::new(),
+            float_arrays: HashMap::new(),
+            strings: HashMap::new(),
+            string_arrays: HashMap::new(),
+            tensors: HashMap::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            subgraphs: Vec::new(),
+            qdq: None,
+            lut4: None,
+            packed_weight: None,
+            gdn_updates_cols: None,
+        }
+    }
+
+    #[test]
+    fn qsa_ascending_order_toggle_respects_env_and_fallback_flags() {
+        let annotated = make_qsa_node(Some(1));
+        let unannotated = make_qsa_node(None);
+
+        // Default: annotated node emits ascending order; unannotated emits descending order.
+        {
+            let _g = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING", None),
+                ("ORT_MLX_QWEN4_SPARSE_DIRECT", None),
+                ("ORT_MLX_QWEN4_SPARSE_GQA8", None),
+            ]);
+            assert!(!qsa_sort_descending(&annotated));
+            assert!(qsa_sort_descending(&unannotated));
+        }
+
+        // Independent toggle ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING=0 forces descending.
+        {
+            let _g = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING", Some("0")),
+                ("ORT_MLX_QWEN4_SPARSE_DIRECT", None),
+                ("ORT_MLX_QWEN4_SPARSE_GQA8", None),
+            ]);
+            assert!(qsa_sort_descending(&annotated));
+        }
+
+        // Disabling direct sparse path hits order-invariant gathered/dense fallbacks, so
+        // ascending order remains enabled unless explicitly disabled.
+        {
+            let _g = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING", None),
+                ("ORT_MLX_QWEN4_SPARSE_DIRECT", Some("0")),
+                ("ORT_MLX_QWEN4_SPARSE_GQA8", None),
+            ]);
+            assert!(!qsa_sort_descending(&annotated));
+        }
+
+        // Legacy sparse_qwen4 path (DIRECT != 0 && GQA8 == 0) still forces descending order.
+        {
+            let _g = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING", None),
+                ("ORT_MLX_QWEN4_SPARSE_DIRECT", Some("1")),
+                ("ORT_MLX_QWEN4_SPARSE_GQA8", Some("0")),
+            ]);
+            assert!(qsa_sort_descending(&annotated));
+        }
+    }
 }
