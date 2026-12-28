@@ -9,6 +9,91 @@ use crate::mlx::{self, Array, VectorArray};
 use crate::sys::mlx as mlxsys;
 use crate::sys::ort;
 
+fn parse_stream_qmoe_every(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.parse::<usize>().ok()).unwrap_or(20)
+}
+
+/// Returns the number of `QMoE` nodes between mid-partition asynchronous MLX flushes during
+/// full-partition eager execution (`0` disables streaming). Defaults to `20`, keeping peak memory
+/// bounded on large unsplit `QMoE` clusters without introducing ORT host synchronization barriers
+/// between layer partitions. Read per session/plan rather than cached globally so environment
+/// changes before later sessions are honored.
+pub(crate) fn stream_qmoe_every() -> usize {
+    parse_stream_qmoe_every(
+        std::env::var("ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Returns true iff `node` is a `QMoE`-family operator whose outputs can serve as a
+/// mid-partition asynchronous streaming flush boundary.
+pub(crate) fn is_qmoe_streaming_node(node: &NodeDesc) -> bool {
+    matches!(
+        node.op_type.as_str(),
+        "QMoE" | "Qwen4MoeBlock" | "Qwen4MoeBlockAndNorm"
+    )
+}
+
+/// Returns true iff an unfused capability cluster is guaranteed to emit at least one
+/// mid-partition `QMoE` flush even after plan-time fusions (such as `qwen4_fusion`) collapse
+/// non-`QMoE` nodes.
+///
+/// Plan-time fusions preserve the count of `QMoE`-family nodes 1-to-1 (`QMoE` ->
+/// `Qwen4MoeBlock` / `Qwen4MoeBlockAndNorm`), while arbitrary non-`QMoE` prologue/tail nodes
+/// can collapse below the 128-node / 32-tail heuristic. Requiring strictly more than
+/// `stream_every` `QMoE` nodes makes capability-time layer-partition deferral 100% consistent
+/// with post-fusion runtime streaming.
+pub(crate) fn unfused_cluster_will_stream_qmoe<T>(
+    nodes: &[T],
+    stream_every: usize,
+    is_qmoe: impl Fn(&T) -> bool,
+) -> bool {
+    if stream_every == 0 {
+        return false;
+    }
+    let mut seen = 0usize;
+    for node in nodes {
+        if is_qmoe(node) {
+            seen += 1;
+            if seen > stream_every {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true iff a post-fusion node list will emit at least one mid-partition `QMoE`
+/// asynchronous flush (`stream_every > 0`, and either strictly more than `stream_every`
+/// `QMoE`-family nodes exist, or the partition has at least 128 nodes and the `stream_every`-th
+/// `QMoE` leaves more than 32 trailing nodes).
+pub(crate) fn nodes_will_stream_qmoe<T>(
+    nodes: &[T],
+    stream_every: usize,
+    is_qmoe: impl Fn(&T) -> bool,
+) -> bool {
+    if stream_every == 0 {
+        return false;
+    }
+    let mut seen = 0usize;
+    let mut flush_tail_ok = false;
+    for (idx, node) in nodes.iter().enumerate() {
+        if is_qmoe(node) {
+            seen += 1;
+            if seen == stream_every {
+                flush_tail_ok = nodes.len() >= 128 && idx + 32 < nodes.len();
+                if flush_tail_ok {
+                    return true;
+                }
+            } else if seen > stream_every {
+                return true;
+            }
+        }
+    }
+    flush_tail_ok
+}
+
 /// Where a node input resolves from (mirrors the C++ `Src`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Src {
@@ -668,6 +753,8 @@ pub struct Plan {
     pub general: CompiledSubgraph,
     /// Cold internal array schedule; never an ORT boundary or a second executor.
     pub(crate) regional: Option<crate::regional::Schedule>,
+    /// Per-plan `ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY` cadence captured at compile time (`0` = off).
+    pub(crate) stream_qmoe_every: usize,
     /// Set if the custom Metal TopK kernel fails at evaluation time so recovery rebuilds with argsort.
     pub fast_topk_disabled: bool,
     /// Ctx output indices that map directly to root ONNX graph outputs (copied before Compute returns).
@@ -1093,6 +1180,7 @@ impl Plan {
             prefill: CompiledSubgraph::new(CompiledConfig::prefill()),
             general: CompiledSubgraph::new(CompiledConfig::general()),
             regional: None,
+            stream_qmoe_every: stream_qmoe_every(),
             fast_topk_disabled: false,
             graph_output_ctx_indices: HashSet::new(),
             output_consumer_counts: HashMap::new(),
@@ -1336,8 +1424,11 @@ pub struct TranslationContext<'a> {
     /// True once mid-translation `mlx_async_eval` has submitted work on `self.stream` that must
     /// be synchronized before returning an error and releasing unowned caller buffers.
     has_in_flight_async_eval: bool,
-    /// Roots submitted to mid-translation `mlx_async_eval`, kept alive until synchronized.
+    /// Roots submitted to mid-translation `mlx_async_eval`, bounded to at most one in-flight
+    /// batch (previous batches are retired as each new chunk is enqueued).
     async_eval_batches: Vec<VectorArray>,
+    /// Number of mid-translation `mlx_async_eval` flushes submitted during this execution.
+    async_eval_flush_count: usize,
     /// Optional session-scoped cross-subgraph GPU shadow pipeline.
     shadow: Option<&'a crate::shadow::ShadowPipeline>,
     /// Shadowed host input tokens consumed during this translation.
@@ -1409,6 +1500,7 @@ impl<'a> TranslationContext<'a> {
             outputs_mutated: false,
             has_in_flight_async_eval: false,
             async_eval_batches: Vec::new(),
+            async_eval_flush_count: 0,
             shadow: None,
             consumed_shadow_tokens: Vec::new(),
             consumed_shadow_ctx_indices: HashSet::new(),
@@ -4231,14 +4323,7 @@ impl<'a> TranslationContext<'a> {
         nodes: &[NodeDesc],
         allow_streaming: bool,
     ) -> Result<(), MlxError> {
-        static STREAM_QMOE_EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let stream_every = *STREAM_QMOE_EVERY.get_or_init(|| {
-            std::env::var("ONNXRUNTIME_EP_MLX_STREAM_QMOE_EVERY")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0)
-        });
-        self.translate_nodes_inner(nodes, allow_streaming, stream_every)
+        self.translate_nodes_inner(nodes, allow_streaming, self.plan.stream_qmoe_every)
     }
 
     fn translate_nodes_inner(
@@ -4247,14 +4332,17 @@ impl<'a> TranslationContext<'a> {
         allow_streaming: bool,
         stream_every: usize,
     ) -> Result<(), MlxError> {
-        // Only stream during full-partition eager small-T decode (never while tracing compiled
-        // closures or translating partial slices from `Schedule::execute`) so mid-translation
-        // `mlx_async_eval` overlaps CPU translation behind GPU work without dropping cross-region
-        // intermediates/external outputs, pinning large prefill activations, or passing tracer
-        // arrays to `mlx_async_eval`.
-        let mut stream_enabled =
-            allow_streaming && !self.is_capturing() && stream_every > 0 && nodes.len() >= 128;
-        let mut stream_checked_t = false;
+        // Stream during full-partition eager execution (both decode and prefill, never while
+        // tracing compiled closures or translating partial slices from `Schedule::execute`) so
+        // mid-translation `mlx_async_eval` bounds peak memory and overlaps CPU translation behind
+        // GPU work after pruning dead intermediates from `env`, `astype_cache`, and `arena`.
+        let total_qmoe = if allow_streaming && !self.is_capturing() && stream_every > 0 {
+            nodes.iter().filter(|n| is_qmoe_streaming_node(n)).count()
+        } else {
+            0
+        };
+        let stream_enabled = stream_every > 0
+            && (total_qmoe > stream_every || (total_qmoe >= stream_every && nodes.len() >= 128));
         let mut qmoe_seen: usize = 0;
         let mut chunk_start: usize = 0;
         let mut scatter_flushed: usize = self.gpu_scatter_roots.len();
@@ -4262,38 +4350,11 @@ impl<'a> TranslationContext<'a> {
 
         for (idx, node) in nodes.iter().enumerate() {
             crate::registry::translate(self, node)?;
-            if stream_enabled
-                && matches!(
-                    node.op_type.as_str(),
-                    "QMoE" | "Qwen4MoeBlock" | "Qwen4MoeBlockAndNorm"
-                )
-            {
-                if !stream_checked_t {
-                    stream_checked_t = true;
-                    let is_decode = node
-                        .outputs
-                        .first()
-                        .and_then(|o| self.env.get(&o.name))
-                        .is_some_and(|&a| {
-                            let ndim = unsafe { mlxsys::mlx_array_ndim(a) };
-                            if ndim < 2 {
-                                return false;
-                            }
-                            let shape = unsafe {
-                                std::slice::from_raw_parts(mlxsys::mlx_array_shape(a), ndim)
-                            };
-                            shape[..ndim - 1]
-                                .iter()
-                                .try_fold(1i64, |acc, &d| acc.checked_mul(d as i64))
-                                .is_some_and(|tokens| tokens <= 16)
-                        });
-                    if !is_decode {
-                        stream_enabled = false;
-                        continue;
-                    }
-                }
+            if stream_enabled && is_qmoe_streaming_node(node) {
                 qmoe_seen += 1;
-                if qmoe_seen.is_multiple_of(stream_every) && idx + 32 < nodes.len() {
+                let has_remaining_work =
+                    qmoe_seen < total_qmoe || (nodes.len() >= 128 && idx + 32 < nodes.len());
+                if qmoe_seen.is_multiple_of(stream_every) && has_remaining_work {
                     if let Some(shadow) = self.shadow {
                         for &(dst_ptr, dst_bytes) in self.direct_written_outputs.values() {
                             if dst_ptr != 0
@@ -4305,32 +4366,10 @@ impl<'a> TranslationContext<'a> {
                             }
                         }
                     }
-                    let mut chunk_outs = VectorArray::new();
-                    for o in &node.outputs {
-                        if let Some(&a) = self.env.get(&o.name) {
-                            chunk_outs.append(a);
-                        }
-                    }
-                    for prev in &nodes[chunk_start..=idx] {
-                        for o in &prev.outputs {
-                            if o.external
-                                && !self.patched_alias_outputs.contains(&o.name)
-                                && let Some(&a) = self.env.get(&o.name)
-                            {
-                                chunk_outs.append(a);
-                            }
-                        }
-                    }
-                    let has_new_scatters = scatter_flushed < self.gpu_scatter_roots.len();
-                    for root in &self.gpu_scatter_roots[scatter_flushed..] {
-                        chunk_outs.append(*root);
-                    }
-                    scatter_flushed = self.gpu_scatter_roots.len();
-                    chunk_start = idx + 1;
-                    // Prune dead intermediates from `env`, `astype_cache`, and `arena` BEFORE
-                    // submitting `mlx_async_eval` so MLX can immediately recycle GPU memory as
-                    // each chunk completes instead of pinning every intermediate until the end
-                    // of the partition.
+                    // Compute the live set across the cut FIRST so `chunk_outs` evaluates every
+                    // newly produced live tensor crossing the boundary (including QMoE outputs,
+                    // external outputs, and fan-in / skip-branch intermediates consumed later),
+                    // preventing unevaluated branches from pinning dead ancestors across cuts.
                     fn collect_live_node_deps<'b>(
                         nodes: &'b [NodeDesc],
                         live: &mut HashSet<&'b str>,
@@ -4360,6 +4399,30 @@ impl<'a> TranslationContext<'a> {
                             }
                         }
                     }
+                    let mut chunk_outs = VectorArray::new();
+                    let mut chunk_out_ptrs: HashSet<usize> = HashSet::new();
+                    for prev in &nodes[chunk_start..=idx] {
+                        for o in &prev.outputs {
+                            if live_names.contains(o.name.as_str())
+                                && let Some(&a) = self.env.get(&o.name)
+                                && chunk_out_ptrs.insert(a.ctx as usize)
+                            {
+                                chunk_outs.append(a);
+                            }
+                        }
+                    }
+                    let has_new_scatters = scatter_flushed < self.gpu_scatter_roots.len();
+                    for root in &self.gpu_scatter_roots[scatter_flushed..] {
+                        if chunk_out_ptrs.insert(root.ctx as usize) {
+                            chunk_outs.append(*root);
+                        }
+                    }
+                    scatter_flushed = self.gpu_scatter_roots.len();
+                    chunk_start = idx + 1;
+                    // Prune dead intermediates from `env`, `astype_cache`, and `arena` BEFORE
+                    // submitting `mlx_async_eval` so MLX can immediately recycle GPU memory as
+                    // each chunk completes instead of pinning every intermediate until the end
+                    // of the partition.
                     self.env
                         .retain(|name, _| live_names.contains(name.as_str()));
                     self.astype_cache.clear();
@@ -4406,10 +4469,54 @@ impl<'a> TranslationContext<'a> {
                                 "MLX: intra-partition asynchronous evaluation failed".into()
                             );
                         }
+                        self.async_eval_flush_count += 1;
+                        // Enqueue the new chunk first so GPU stays overlapped with zero bubble,
+                        // then retire any previously in-flight batch so at most one chunk stays
+                        // pinned in `async_eval_batches` and completed intermediates are freed
+                        // promptly during long prefills.
+                        let prior_batches = std::mem::take(&mut self.async_eval_batches);
                         self.has_in_flight_async_eval = true;
                         self.async_eval_batches.push(chunk_outs);
+                        self.retire_prior_async_eval_batches(prior_batches, mlx::eval)?;
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_prior_async_eval_batches<F>(
+        &mut self,
+        prior_batches: Vec<VectorArray>,
+        mut eval_batch: F,
+    ) -> Result<(), MlxError>
+    where
+        F: FnMut(&VectorArray) -> Result<(), MlxError>,
+    {
+        let mut prior_iter = prior_batches.into_iter();
+        while let Some(prev_batch) = prior_iter.next() {
+            if eval_batch(&prev_batch).is_err() {
+                let mut failed = VectorArray::new();
+                for i in 0..prev_batch.size() {
+                    failed.append(prev_batch.get(i).as_raw());
+                }
+                for rem in prior_iter {
+                    for i in 0..rem.size() {
+                        failed.append(rem.get(i).as_raw());
+                    }
+                }
+                let active = self.take_in_flight_async_eval_roots();
+                for i in 0..active.size() {
+                    failed.append(active.get(i).as_raw());
+                }
+                self.handle_failed_eval(
+                    self.stream,
+                    failed,
+                    "intra-partition asynchronous evaluation retirement",
+                );
+                return Err(
+                    "MLX: intra-partition asynchronous evaluation retirement failed".into(),
+                );
             }
         }
         Ok(())
@@ -4533,9 +4640,14 @@ impl<'a> TranslationContext<'a> {
 
     fn execute_once(&mut self, allow_regional: bool) -> Result<(), MlxError> {
         let nodes = std::mem::take(&mut self.plan.nodes);
+        // Prefer full-partition QMoE streaming over regional schedule execution whenever eager
+        // execution runs on a QMoE-streaming partition (for example, when a prefill-compiled plan
+        // falls back to eager on 1-token decode).
+        let will_stream_qmoe =
+            nodes_will_stream_qmoe(&nodes, self.plan.stream_qmoe_every, is_qmoe_streaming_node);
         // Detach the schedule while its independent templates may trace. No
         // callback reaches this ParentPlan or borrows this TranslationContext.
-        let mut schedule = if allow_regional {
+        let mut schedule = if allow_regional && !will_stream_qmoe {
             self.plan.regional.take()
         } else {
             None
@@ -4549,8 +4661,8 @@ impl<'a> TranslationContext<'a> {
                 self.translate_nodes_with_streaming(&nodes, true)
             }
         };
-        if allow_regional {
-            self.plan.regional = schedule;
+        if let Some(schedule) = schedule {
+            self.plan.regional = Some(schedule);
         }
         if result.is_ok() {
             result = self.finish_boundary(&nodes);
@@ -6097,7 +6209,11 @@ mod tests {
             let x_data = [1.0f32; 32];
             let r_data = [1.0f32, 0.0f32];
             let w_data = vec![0x99u8; 2 * 32 * 16];
-            let s_data = vec![1.0f32; 2 * 32];
+            // 0x99 unpacks to +1 per 4-bit weight (symmetric offset 8); scaling by 1/32
+            // keeps 20 chained QMoE layers well within finite non-zero FP32 range.
+            let mut s_data = Vec::with_capacity(2 * 32);
+            s_data.extend(std::iter::repeat_n(1.0f32 / 32.0, 32));
+            s_data.extend(std::iter::repeat_n(0.95f32 / 32.0, 32));
             let earlier_ext_data = [42.0f32; 4];
             let cross_region_data = [7.0f32; 4];
 
@@ -6197,6 +6313,614 @@ mod tests {
         unsafe { mlxsys::mlx_synchronize(gpu.as_raw()) };
         drop(pending);
         drop(ctx_full);
+
+        // Default cadence (`stream_qmoe_every() == 20`): 20 QMoE nodes + >32 tail nodes
+        // (>= 128 total) triggers a mid-graph flush and matches non-streaming output exactly.
+        let make_default_cadence_nodes = |inject_error_after_flush: bool| {
+            let mut nodes = Vec::new();
+            let mut dead_prod = node("Identity", &["x"], "dead_before_qmoe");
+            dead_prod.outputs[0].external = false;
+            nodes.push(dead_prod);
+            let mut cur = "x".to_string();
+            for q in 0..20 {
+                let q_out = format!("qmoe_out_{q}");
+                let mut qmoe = node(
+                    "QMoE",
+                    &[&cur, "router", "fc1w", "fc1s", "", "fc2w", "fc2s"],
+                    &q_out,
+                );
+                qmoe.domain = "com.microsoft".into();
+                qmoe.inputs[4] = TensorRef::absent();
+                qmoe.outputs[0].external = false;
+                qmoe.outputs[0].otype =
+                    ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+                qmoe.ints.insert("k".into(), 1);
+                qmoe.ints.insert("expert_weight_bits".into(), 4);
+                qmoe.ints.insert("normalize_routing_weights".into(), 1);
+                qmoe.ints.insert("swiglu_fusion".into(), 0);
+                qmoe.ints.insert("block_size".into(), 32);
+                qmoe.strings.insert("activation_type".into(), "relu".into());
+                nodes.push(qmoe);
+                cur = q_out;
+            }
+            if inject_error_after_flush {
+                nodes.push(node(
+                    "UnsupportedOpForStreamingErrorTest",
+                    &[&cur],
+                    "err_out",
+                ));
+                cur = "err_out".to_string();
+            }
+            for i in 0..115 {
+                let out_name = format!("tail_{i}");
+                let mut id = node("Identity", &[&cur], &out_name);
+                id.outputs[0].external = i == 114;
+                nodes.push(id);
+                cur = out_name;
+            }
+            nodes
+        };
+
+        assert_eq!(parse_stream_qmoe_every(None), 20);
+        assert_eq!(parse_stream_qmoe_every(Some("0")), 0);
+        assert_eq!(parse_stream_qmoe_every(Some("8")), 8);
+        assert_eq!(parse_stream_qmoe_every(Some("invalid")), 20);
+
+        let default_cadence = parse_stream_qmoe_every(None);
+
+        let eval_f32_vec = |arr: mlxsys::mlx_array, stream: mlxsys::mlx_stream| -> Vec<f32> {
+            unsafe {
+                let mut contiguous = mlxsys::mlx_array_new();
+                assert_eq!(
+                    mlxsys::mlx_contiguous(&mut contiguous, arr, false, stream),
+                    0
+                );
+                assert_eq!(mlxsys::mlx_array_eval(contiguous), 0);
+                let len = mlxsys::mlx_array_size(contiguous);
+                let data =
+                    std::slice::from_raw_parts(mlxsys::mlx_array_data_float32(contiguous), len)
+                        .to_vec();
+                mlxsys::mlx_array_free(contiguous);
+                data
+            }
+        };
+
+        let nodes_ref = make_default_cadence_nodes(false);
+        let mut plan_ref = Plan::new(vec![]);
+        let mut ctx_ref = TranslationContext::new(
+            &mut plan_ref,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_ref);
+        ctx_ref
+            .translate_nodes_inner(&nodes_ref, true, 0)
+            .expect("non-streaming reference translation must succeed");
+        assert!(!ctx_ref.has_in_flight_async_eval);
+        let ref_out = eval_f32_vec(ctx_ref.env["tail_114"], gpu.as_raw());
+        drop(ctx_ref);
+
+        let nodes_stream = make_default_cadence_nodes(false);
+        let mut plan_stream = Plan::new(vec![]);
+        let mut ctx_stream = TranslationContext::new(
+            &mut plan_stream,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_stream);
+        ctx_stream
+            .translate_nodes_inner(&nodes_stream, true, default_cadence)
+            .expect("default-cadence streaming translation must succeed");
+        assert!(ctx_stream.has_in_flight_async_eval);
+        assert!(!ctx_stream.env.contains_key("dead_before_qmoe"));
+        let stream_out = eval_f32_vec(ctx_stream.env["tail_114"], gpu.as_raw());
+        let pending = ctx_stream.take_in_flight_async_eval_roots();
+        unsafe { mlxsys::mlx_synchronize(gpu.as_raw()) };
+        drop(pending);
+        drop(ctx_stream);
+        assert!(
+            ref_out.iter().all(|v| v.is_finite() && *v > 0.0),
+            "decode reference output must stay finite and non-zero across 20 QMoE layers: {:?}",
+            &ref_out[..ref_out.len().min(4)]
+        );
+        assert_eq!(
+            stream_out, ref_out,
+            "default-cadence streaming must match non-streaming output bit-for-bit"
+        );
+
+        // Multi-flush batch retirement: 4 flushes (`stream_every = 5` across 20 QMoE layers +
+        // 115 tail nodes) must retire prior in-flight batches so `async_eval_batches` stays
+        // bounded to at most 1 previous chunk while preserving bit-exact finite parity.
+        let nodes_multi = make_default_cadence_nodes(false);
+        let mut plan_multi = Plan::new(vec![]);
+        let mut ctx_multi = TranslationContext::new(
+            &mut plan_multi,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_multi);
+        ctx_multi
+            .translate_nodes_inner(&nodes_multi, true, 5)
+            .expect("multi-flush streaming translation must succeed");
+        assert_eq!(
+            ctx_multi.async_eval_flush_count, 4,
+            "expected 4 mid-graph flushes at QMoE 5, 10, 15, and 20"
+        );
+        assert_eq!(
+            ctx_multi.async_eval_batches.len(),
+            1,
+            "completed async_eval batches must be retired so at most 1 batch stays in flight"
+        );
+        let multi_out = eval_f32_vec(ctx_multi.env["tail_114"], gpu.as_raw());
+        let pending_multi = ctx_multi.take_in_flight_async_eval_roots();
+        unsafe { mlxsys::mlx_synchronize(gpu.as_raw()) };
+        drop(pending_multi);
+        drop(ctx_multi);
+        assert_eq!(
+            multi_out, ref_out,
+            "multi-flush streaming with batch retirement must match non-streaming output"
+        );
+
+        // Prefill-sized inputs (T > 16) must also stream and match non-streaming output.
+        let seed_prefill_env = |ctx: &mut TranslationContext| {
+            let x_data: Vec<f32> = (0..(24 * 32))
+                .map(|i| ((i % 7) as f32) * 0.125 + 0.5)
+                .collect();
+            let mut r_data = Vec::with_capacity(24 * 2);
+            for t in 0..24 {
+                if t % 2 == 0 {
+                    r_data.extend_from_slice(&[1.0f32, 0.0f32]);
+                } else {
+                    r_data.extend_from_slice(&[0.0f32, 1.0f32]);
+                }
+            }
+            let w_data = vec![0x99u8; 2 * 32 * 16];
+            let mut s_data = Vec::with_capacity(2 * 32);
+            s_data.extend(std::iter::repeat_n(1.0f32 / 32.0, 32));
+            s_data.extend(std::iter::repeat_n(0.95f32 / 32.0, 32));
+            let x = ctx.keep(Array::from_data(
+                x_data.as_ptr().cast(),
+                &[24, 32],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            let r = ctx.keep(Array::from_data(
+                r_data.as_ptr().cast(),
+                &[24, 2],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            let w = ctx.keep(Array::from_data(
+                w_data.as_ptr().cast(),
+                &[2, 32, 16],
+                mlxsys::mlx_dtype__MLX_UINT8,
+            ));
+            let s = ctx.keep(Array::from_data(
+                s_data.as_ptr().cast(),
+                &[2, 32, 1],
+                mlxsys::mlx_dtype__MLX_FLOAT32,
+            ));
+            ctx.env.insert("x".into(), x);
+            ctx.env.insert("router".into(), r);
+            ctx.env.insert("fc1w".into(), w);
+            ctx.env.insert("fc1s".into(), s);
+            ctx.env.insert("fc2w".into(), w);
+            ctx.env.insert("fc2s".into(), s);
+        };
+        let nodes_pref_ref = make_default_cadence_nodes(false);
+        let mut plan_pref_ref = Plan::new(vec![]);
+        let mut ctx_pref_ref = TranslationContext::new(
+            &mut plan_pref_ref,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_prefill_env(&mut ctx_pref_ref);
+        ctx_pref_ref
+            .translate_nodes_inner(&nodes_pref_ref, true, 0)
+            .expect("non-streaming prefill reference translation must succeed");
+        let pref_ref_out = eval_f32_vec(ctx_pref_ref.env["tail_114"], gpu.as_raw());
+        drop(ctx_pref_ref);
+
+        let nodes_pref_stream = make_default_cadence_nodes(false);
+        let mut plan_pref_stream = Plan::new(vec![]);
+        let mut ctx_pref_stream = TranslationContext::new(
+            &mut plan_pref_stream,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_prefill_env(&mut ctx_pref_stream);
+        ctx_pref_stream
+            .translate_nodes_inner(&nodes_pref_stream, true, default_cadence)
+            .expect("default-cadence prefill streaming translation must succeed");
+        assert!(ctx_pref_stream.has_in_flight_async_eval);
+        let pref_stream_out = eval_f32_vec(ctx_pref_stream.env["tail_114"], gpu.as_raw());
+        let pending_pref = ctx_pref_stream.take_in_flight_async_eval_roots();
+        unsafe { mlxsys::mlx_synchronize(gpu.as_raw()) };
+        drop(pending_pref);
+        drop(ctx_pref_stream);
+        assert!(
+            pref_ref_out.iter().all(|v| v.is_finite() && *v > 0.0),
+            "prefill T=24 reference output must stay finite and non-zero across 20 QMoE layers"
+        );
+        assert_ne!(
+            pref_ref_out[0], pref_ref_out[32],
+            "distinct per-expert scales should produce distinct finite rows across experts"
+        );
+        assert_eq!(
+            pref_stream_out, pref_ref_out,
+            "prefill-sized streaming must match non-streaming output bit-for-bit"
+        );
+
+        // Structural precondition helpers: post-fusion `nodes_will_stream_qmoe` vs pre-fusion
+        // fusion-invariant `unfused_cluster_will_stream_qmoe`.
+        let mut short_cluster = vec![false; 127];
+        short_cluster[..20].fill(true);
+        assert!(!nodes_will_stream_qmoe(&short_cluster, 20, |&is_q| is_q));
+        assert!(!unfused_cluster_will_stream_qmoe(
+            &short_cluster,
+            20,
+            |&is_q| is_q
+        ));
+
+        let mut late_qmoe_cluster = vec![false; 128];
+        late_qmoe_cluster[77..97].fill(true); // 20th QMoE at idx 96: 96 + 32 == 128 (not < 128)
+        assert!(!nodes_will_stream_qmoe(&late_qmoe_cluster, 20, |&is_q| {
+            is_q
+        }));
+
+        let mut eligible_cluster = vec![false; 129];
+        eligible_cluster[77..97].fill(true); // 20th QMoE at idx 96: 96 + 32 == 128 < 129
+        assert!(nodes_will_stream_qmoe(&eligible_cluster, 20, |&is_q| is_q));
+        assert!(!nodes_will_stream_qmoe(&eligible_cluster, 0, |&is_q| is_q));
+        assert!(!nodes_will_stream_qmoe(&eligible_cluster, 21, |&is_q| is_q));
+        // Only 20 QMoEs in an unfused cluster: plan-time fusion could collapse the 32+ node tail
+        // below 32 (or total below 128), so pre-fusion deferral must NOT assume streaming.
+        assert!(!unfused_cluster_will_stream_qmoe(
+            &eligible_cluster,
+            20,
+            |&is_q| is_q
+        ));
+
+        // Fusion-crossing case: 21 QMoEs in a cluster that fuses down below BOTH the 128-node
+        // total threshold and the 32-node tail threshold (e.g. 21 QMoEs + 4 tail nodes = 25
+        // fused nodes) MUST agree pre-fusion, post-fusion, and at runtime!
+        let mut fused_21_qmoe_nodes = Vec::new();
+        let mut dead_prod = node("Identity", &["x"], "dead_before_qmoe");
+        dead_prod.outputs[0].external = false;
+        fused_21_qmoe_nodes.push(dead_prod);
+        let mut cur = "x".to_string();
+        for q in 0..21 {
+            let q_out = format!("f_qmoe_{q}");
+            let mut qmoe = node(
+                "QMoE",
+                &[&cur, "router", "fc1w", "fc1s", "", "fc2w", "fc2s"],
+                &q_out,
+            );
+            qmoe.domain = "com.microsoft".into();
+            qmoe.inputs[4] = TensorRef::absent();
+            qmoe.outputs[0].external = false;
+            qmoe.outputs[0].otype =
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            qmoe.ints.insert("k".into(), 1);
+            qmoe.ints.insert("expert_weight_bits".into(), 4);
+            qmoe.ints.insert("normalize_routing_weights".into(), 1);
+            qmoe.ints.insert("swiglu_fusion".into(), 0);
+            qmoe.ints.insert("block_size".into(), 32);
+            qmoe.strings.insert("activation_type".into(), "relu".into());
+            fused_21_qmoe_nodes.push(qmoe);
+            cur = q_out;
+        }
+        for i in 0..4 {
+            let out_name = format!("fused_tail_{i}");
+            let mut id = node("Identity", &[&cur], &out_name);
+            id.outputs[0].external = i == 3;
+            fused_21_qmoe_nodes.push(id);
+            cur = out_name;
+        }
+        assert!(fused_21_qmoe_nodes.len() < 128);
+        assert!(unfused_cluster_will_stream_qmoe(
+            &fused_21_qmoe_nodes,
+            20,
+            is_qmoe_streaming_node
+        ));
+        assert!(nodes_will_stream_qmoe(
+            &fused_21_qmoe_nodes,
+            20,
+            is_qmoe_streaming_node
+        ));
+        let mut plan_fused_21 = Plan::new(vec![]);
+        let mut ctx_fused_21 = TranslationContext::new(
+            &mut plan_fused_21,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_fused_21);
+        ctx_fused_21
+            .translate_nodes_inner(&fused_21_qmoe_nodes, true, 20)
+            .expect("post-fusion <128-node 21-QMoE partition must stream cleanly");
+        assert_eq!(
+            ctx_fused_21.async_eval_flush_count, 1,
+            "21-QMoE post-fusion partition must flush at the 20th QMoE even with <128 total and <32 tail nodes"
+        );
+        assert!(!ctx_fused_21.env.contains_key("dead_before_qmoe"));
+        let pending_f21 = ctx_fused_21.take_in_flight_async_eval_roots();
+        unsafe { mlxsys::mlx_synchronize(gpu.as_raw()) };
+        drop(pending_f21);
+        drop(ctx_fused_21);
+
+        // Fewer than 32 trailing nodes after the 20th QMoE must NOT trigger a mid-graph flush
+        // even when total node count >= 128.
+        let mut short_tail_nodes = Vec::new();
+        let mut cur = "x".to_string();
+        for i in 0..110 {
+            let out_name = format!("pre_{i}");
+            let mut id = node("Identity", &[&cur], &out_name);
+            id.outputs[0].external = false;
+            short_tail_nodes.push(id);
+            cur = out_name;
+        }
+        for q in 0..20 {
+            let q_out = format!("short_qmoe_{q}");
+            let mut qmoe = node(
+                "QMoE",
+                &[&cur, "router", "fc1w", "fc1s", "", "fc2w", "fc2s"],
+                &q_out,
+            );
+            qmoe.domain = "com.microsoft".into();
+            qmoe.inputs[4] = TensorRef::absent();
+            qmoe.outputs[0].external = false;
+            qmoe.outputs[0].otype =
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            qmoe.ints.insert("k".into(), 1);
+            qmoe.ints.insert("expert_weight_bits".into(), 4);
+            qmoe.ints.insert("normalize_routing_weights".into(), 1);
+            qmoe.ints.insert("swiglu_fusion".into(), 0);
+            qmoe.ints.insert("block_size".into(), 32);
+            qmoe.strings.insert("activation_type".into(), "relu".into());
+            short_tail_nodes.push(qmoe);
+            cur = q_out;
+        }
+        for i in 0..10 {
+            let out_name = format!("short_tail_{i}");
+            let mut id = node("Identity", &[&cur], &out_name);
+            id.outputs[0].external = i == 9;
+            short_tail_nodes.push(id);
+            cur = out_name;
+        }
+        let mut plan_short_tail = Plan::new(vec![]);
+        let mut ctx_short_tail = TranslationContext::new(
+            &mut plan_short_tail,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_short_tail);
+        ctx_short_tail
+            .translate_nodes_inner(&short_tail_nodes, true, default_cadence)
+            .expect("short-tail translation must succeed");
+        assert!(
+            !ctx_short_tail.has_in_flight_async_eval,
+            "trailing tail shorter than 32 nodes must not flush"
+        );
+        drop(ctx_short_tail);
+
+        // Post-flush error recovery via `execute_once`: set `stream_qmoe_every` explicitly so
+        // the test does not depend on ambient environment variables, and verify a mid-graph flush
+        // actually executed before the injected downstream error and was cleanly drained.
+        let nodes_err = make_default_cadence_nodes(true);
+        let mut plan_err = Plan::new(nodes_err);
+        plan_err.stream_qmoe_every = 20;
+        let mut ctx_err = TranslationContext::new(
+            &mut plan_err,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_err);
+        let err = ctx_err
+            .execute_once(false)
+            .expect_err("expected translation error after mid-graph flush");
+        assert_eq!(
+            ctx_err.async_eval_flush_count, 1,
+            "expected a mid-graph QMoE flush to have executed before the downstream error"
+        );
+        assert!(
+            !ctx_err.env.contains_key("dead_before_qmoe"),
+            "expected pre-flush dead-intermediate pruning before the downstream error"
+        );
+        assert!(
+            err.to_string()
+                .contains("UnsupportedOpForStreamingErrorTest"),
+            "expected injected unsupported-op error, got: {err}"
+        );
+        assert!(
+            !ctx_err.has_in_flight_async_eval,
+            "execute_once must drain in-flight async eval roots on post-flush error"
+        );
+        assert!(ctx_err.async_eval_batches.is_empty());
+        assert_eq!(ctx_err.take_in_flight_async_eval_roots().size(), 0);
+        assert!(!ctx_err.plan.nodes.is_empty());
+        drop(ctx_err);
+
+        // Prefill-enabled compiled plan falling back to eager (e.g. 1-token decode) must choose
+        // QMoE streaming over `plan.regional` even when a regional schedule is present.
+        let nodes_prefill_fallback = make_default_cadence_nodes(true);
+        let mut plan_fallback = Plan::new(nodes_prefill_fallback);
+        plan_fallback.prefill.enabled = true;
+        plan_fallback.stream_qmoe_every = 20;
+        let regional_nodes = vec![node("Unique", &["x"], "u"), node("Relu", &["u"], "r"), {
+            let mut n = node("Add", &["r", "u"], "y");
+            n.outputs[0].external = true;
+            n
+        }];
+        plan_fallback.regional = crate::regional::Schedule::build_for_test(&regional_nodes);
+        assert!(
+            plan_fallback.regional.is_some(),
+            "test fixture must have a populated regional schedule"
+        );
+        let mut ctx_fallback = TranslationContext::new(
+            &mut plan_fallback,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_fallback);
+        let err = ctx_fallback
+            .execute_once(true)
+            .expect_err("expected injected error after QMoE streaming bypassed regional schedule");
+        assert_eq!(
+            ctx_fallback.async_eval_flush_count, 1,
+            "eager fallback on a prefill-enabled plan must stream QMoE instead of running plan.regional"
+        );
+        assert!(
+            !ctx_fallback.env.contains_key("dead_before_qmoe"),
+            "QMoE streaming must prune dead intermediates during eager fallback"
+        );
+        assert!(
+            err.to_string()
+                .contains("UnsupportedOpForStreamingErrorTest"),
+            "expected injected error after mid-graph flush, got: {err}"
+        );
+        assert!(
+            !ctx_fallback.has_in_flight_async_eval && ctx_fallback.async_eval_batches.is_empty(),
+            "in-flight batch must be drained on error"
+        );
+        assert!(
+            ctx_fallback.plan.regional.is_some(),
+            "skipping regional schedule for QMoE streaming must preserve plan.regional"
+        );
+        drop(ctx_fallback);
+
+        // Fan-in / skip-branch graph: an earlier branch produced before the QMoE cut and only
+        // consumed after the cut must be included in `chunk_outs` (so its dead ancestors are
+        // evaluated and released at the cut rather than staying lazy across the boundary).
+        let make_qmoe = |input: &str, out_name: &str| {
+            let mut qmoe = node(
+                "QMoE",
+                &[input, "router", "fc1w", "fc1s", "", "fc2w", "fc2s"],
+                out_name,
+            );
+            qmoe.domain = "com.microsoft".into();
+            qmoe.inputs[4] = TensorRef::absent();
+            qmoe.outputs[0].external = false;
+            qmoe.outputs[0].otype =
+                ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            qmoe.ints.insert("k".into(), 1);
+            qmoe.ints.insert("expert_weight_bits".into(), 4);
+            qmoe.ints.insert("normalize_routing_weights".into(), 1);
+            qmoe.ints.insert("swiglu_fusion".into(), 0);
+            qmoe.ints.insert("block_size".into(), 32);
+            qmoe.strings.insert("activation_type".into(), "relu".into());
+            qmoe
+        };
+        let mut fanin_nodes = vec![
+            node("Add", &["x", "x"], "branch_dead_ancestor"),
+            node("Relu", &["branch_dead_ancestor"], "branch_live_skip"),
+            make_qmoe("x", "qmoe_0"),
+            node("Add", &["qmoe_0", "branch_live_skip"], "merged"),
+            make_qmoe("merged", "qmoe_1"),
+        ];
+        fanin_nodes.last_mut().unwrap().outputs[0].external = true;
+        let mut plan_fanin = Plan::new(vec![]);
+        let mut ctx_fanin = TranslationContext::new(
+            &mut plan_fanin,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_fanin);
+        ctx_fanin
+            .translate_nodes_inner(&fanin_nodes, true, 1)
+            .expect("fan-in QMoE streaming translation must succeed");
+        assert_eq!(ctx_fanin.async_eval_flush_count, 1);
+        assert!(
+            !ctx_fanin.env.contains_key("branch_dead_ancestor"),
+            "dead ancestor of fan-in branch must be pruned at the cut"
+        );
+        let skip_arr = *ctx_fanin
+            .env
+            .get("branch_live_skip")
+            .expect("live fan-in branch must remain in env");
+        assert_eq!(ctx_fanin.async_eval_batches.len(), 1);
+        let pending_fanin = ctx_fanin.take_in_flight_async_eval_roots();
+        assert_eq!(
+            pending_fanin.size(),
+            2,
+            "chunk_outs must include both the QMoE output and the live fan-in branch crossing the cut"
+        );
+        unsafe { mlxsys::mlx_synchronize(gpu.as_raw()) };
+        let mut skip_available = false;
+        let avail_status =
+            unsafe { mlxsys::_mlx_array_is_available(&mut skip_available, skip_arr) };
+        assert_eq!(avail_status, 0);
+        assert!(
+            skip_available,
+            "live fan-in branch crossing the QMoE cut must be evaluated by mlx_async_eval"
+        );
+        let skip_data_ptr = unsafe { mlxsys::mlx_array_data_float32(skip_arr) };
+        let flushed_has_skip = (0..pending_fanin.size())
+            .any(|i| unsafe { mlxsys::mlx_array_data_float32(pending_fanin.get(i).as_raw()) } == skip_data_ptr);
+        assert!(
+            flushed_has_skip,
+            "live fan-in branch backing buffer must match an evaluated root in chunk_outs"
+        );
+        drop(pending_fanin);
+        drop(ctx_fanin);
+
+        // Batch-retirement failure path: failing to retire a prior async eval batch must drain
+        // both remaining prior batches and the newly queued active batch cleanly.
+        let mut plan_retire_err = Plan::new(vec![]);
+        let mut ctx_retire_err = TranslationContext::new(
+            &mut plan_retire_err,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_retire_err);
+        let x_raw = *ctx_retire_err.env.get("x").unwrap();
+        let mut prior_0 = VectorArray::new();
+        prior_0.append(x_raw);
+        let mut prior_1 = VectorArray::new();
+        prior_1.append(x_raw);
+        let mut active = VectorArray::new();
+        active.append(x_raw);
+        ctx_retire_err.has_in_flight_async_eval = true;
+        ctx_retire_err.async_eval_batches.push(active);
+        let retire_err = ctx_retire_err
+            .retire_prior_async_eval_batches(vec![prior_0, prior_1], |_| {
+                Err("injected retirement eval failure".into())
+            })
+            .expect_err("expected batch retirement failure");
+        assert!(
+            retire_err
+                .to_string()
+                .contains("intra-partition asynchronous evaluation retirement failed"),
+            "unexpected retirement error: {retire_err}"
+        );
+        assert!(
+            !ctx_retire_err.has_in_flight_async_eval,
+            "retirement failure must clear has_in_flight_async_eval"
+        );
+        assert!(
+            ctx_retire_err.async_eval_batches.is_empty(),
+            "retirement failure must drain active async_eval_batches"
+        );
+        drop(ctx_retire_err);
     }
 }
 

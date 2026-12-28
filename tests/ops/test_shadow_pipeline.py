@@ -51,7 +51,8 @@ def _chain_model_bytes() -> bytes:
     proto = ir.to_proto(model)
     entry = proto.metadata_props.add()
     entry.key = BOUNDARY_METADATA_KEY
-    entry.value = json.dumps(["h0", "h1"])
+    # Include the terminal stage output "y" so the final-tail merge keeps all 3 explicit stages.
+    entry.value = json.dumps(["h0", "h1", "y"])
     onnx.checker.check_model(proto, full_check=True)
     return proto.SerializeToString()
 
@@ -98,7 +99,9 @@ def _diamond_model_bytes() -> bytes:
     proto = ir.to_proto(model)
     entry = proto.metadata_props.add()
     entry.key = BOUNDARY_METADATA_KEY
-    entry.value = json.dumps(["h0", "branch_a", "branch_b"])
+    # Include the terminal merge output "y" so branch_b and y stay separate and ORT_PARALLEL
+    # exercises two genuinely independent middle branches.
+    entry.value = json.dumps(["h0", "branch_a", "branch_b", "y"])
     onnx.checker.check_model(proto, full_check=True)
     return proto.SerializeToString()
 
