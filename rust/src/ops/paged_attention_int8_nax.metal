@@ -4320,6 +4320,7 @@ struct Int8DecodeNaxFastParams {
   int scatter_inplace;
   float scale;
   float scale_log2e;
+  int record_fast_stats;
 };
 
 struct Int8PrefillNaxFastParams {
@@ -4329,6 +4330,7 @@ struct Int8PrefillNaxFastParams {
   int scatter_inplace;
   float scale;
   float scale_log2e;
+  int record_fast_stats;
 };
 
 [[kernel, max_total_threads_per_threadgroup(256)]]
@@ -4354,6 +4356,7 @@ void ort_mlx_int8_dec_prescale_q_fast(
   device half* out_lo = query_scaled + Q_SCALED_PLANE + size_t(row_all) * D;
   device float* q_row_scale_hi = q_row_scale;
   device float* q_row_scale_lo = q_row_scale + Q_SCALE_PLANE;
+  device float* q_qk_expm1 = q_row_scale + 2 * Q_SCALE_PLANE;
 
   if (q_idx >= params.nq) {
     #pragma unroll
@@ -4365,6 +4368,7 @@ void ort_mlx_int8_dec_prescale_q_fast(
     if (lane == 0) {
       q_row_scale_hi[row_all] = 0.0f;
       q_row_scale_lo[row_all] = 0.0f;
+      q_qk_expm1[row_all] = 0.0f;
     }
     return;
   }
@@ -4442,6 +4446,7 @@ void ort_mlx_int8_dec_prescale_q_fast(
     if (lane == 0) {
       q_row_scale_hi[row_all] = 0.0f;
       q_row_scale_lo[row_all] = 0.0f;
+      q_qk_expm1[row_all] = 0.0f;
       need_exact_row[size_t(h) * size_t(params.nq) + size_t(q_idx)] =
           need_exact ? uchar(1) : uchar(0);
     }
@@ -4478,6 +4483,7 @@ void ort_mlx_int8_dec_prescale_q_fast(
     if (lane == 0) {
       q_row_scale_hi[row_all] = row_scale;
       q_row_scale_lo[row_all] = 0.0f;
+      q_qk_expm1[row_all] = 0.0f;
       need_exact_row[size_t(h) * size_t(params.nq) + size_t(q_idx)] = uchar(0);
     }
     return;
@@ -4520,6 +4526,7 @@ void ort_mlx_int8_dec_prescale_q_fast(
     if (lane == 0) {
       q_row_scale_hi[row_all] = 0.0f;
       q_row_scale_lo[row_all] = 0.0f;
+      q_qk_expm1[row_all] = 0.0f;
       need_exact_row[size_t(h) * size_t(params.nq) + size_t(q_idx)] = uchar(1);
     }
     return;
@@ -4534,6 +4541,9 @@ void ort_mlx_int8_dec_prescale_q_fast(
   if (lane == 0) {
     q_row_scale_hi[row_all] = row_scale;
     q_row_scale_lo[row_all] = row_scale_lo;
+    q_qk_expm1[row_all] = (isfinite(qk_err_bound) && qk_err_bound <= 0.5f)
+        ? (fma(0.6f * qk_err_bound, qk_err_bound, qk_err_bound) * 1.0001f)
+        : INFINITY;
     need_exact_row[size_t(h) * size_t(params.nq) + size_t(q_idx)] = uchar(0);
   }
 }
@@ -4555,6 +4565,7 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
     device float* partial_prob_err [[buffer(12)]],
     const device float* value_scales [[buffer(13)]],
     constant Int8DecodeNaxFastParams& params [[buffer(14)]],
+    device uint* fast_stats [[buffer(15)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]],
@@ -4564,8 +4575,6 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
   constexpr int BK = 128;
   constexpr int BKS = BK / 32;
   constexpr float PROB_SHIFT = 10.0f;
-  constexpr float PE_SCALE = 1024.0f;
-  constexpr float INV_PE_SCALE = 1.0f / 1024.0f;
   constexpr size_t Q_SCALE_PLANE = size_t(KV) * M;
   constexpr size_t Q_SCALED_PLANE = Q_SCALE_PLANE * D;
   constexpr auto qk_desc = matmul2d_descriptor(M, BK, D, false, true, false);
@@ -4599,6 +4608,12 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
         partial_prob_err[idx] = 0.0f;
       }
     }
+    if (params.record_fast_stats != 0 && tid == 0) {
+      const size_t stat_base = (size_t(kh) * size_t(params.partitions) + size_t(partition)) * 3;
+      fast_stats[stat_base + 0] = 0u;
+      fast_stats[stat_base + 1] = 0u;
+      fast_stats[stat_base + 2] = 0u;
+    }
     return;
   }
 
@@ -4609,12 +4624,17 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
   } sp_tg;
   threadgroup float q_sc_tg[M];
   threadgroup float q_lo_sc_tg[M];
+  threadgroup float q_qk_expm1_tg[M];
   threadgroup float carry_tg[M];
   threadgroup float peak_tg[M];
   threadgroup float sum_tg[M];
   threadgroup float underflow_tg[M];
   threadgroup float prob_err_tg[M];
+  threadgroup float qk_err_tg[M];
+  threadgroup float row_err_diff_tg[M];
   threadgroup uchar rescale_sg[NSG];
+  threadgroup uchar qk2_sg[NSG];
+  threadgroup uchar pv2_sg[NSG];
   threadgroup float vs_sg_max[NSG];
   threadgroup uint q_lo_sg_flag[NSG];
 
@@ -4626,13 +4646,17 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
   if (tid < M) {
     const float qs_hi = q_row_scale[kh * M + int(tid)];
     const float qs_lo = q_row_scale[Q_SCALE_PLANE + kh * M + int(tid)];
+    const float qk_expm1 = q_row_scale[2 * Q_SCALE_PLANE + kh * M + int(tid)];
     q_sc_tg[tid] = qs_hi;
     q_lo_sc_tg[tid] = qs_lo;
+    q_qk_expm1_tg[tid] = qk_expm1;
     if (qs_lo != 0.0f) local_q_lo = 1u;
     peak_tg[tid] = -INFINITY;
     sum_tg[tid] = 0.0f;
     underflow_tg[tid] = 0.0f;
     prob_err_tg[tid] = 0.0f;
+    qk_err_tg[tid] = 0.0f;
+    row_err_diff_tg[tid] = 0.0f;
   }
   {
     const uint sg_q_lo = simd_or(local_q_lo);
@@ -4649,6 +4673,9 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
   }
   const bool tile_has_q_lo = (any_q_lo != 0u);
   const bool need_pv2 = (kh_vs_hi > 0.075f);
+  uint stat_total_tiles = 0u;
+  uint stat_qk2_tiles = 0u;
+  uint stat_pv2_tiles = 0u;
 
   auto ta = tensor<device half, dextents<int, 2>, tensor_inline>(
       const_cast<device half*>(query_scaled) + kh * M * D,
@@ -4674,11 +4701,13 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
   for (uint i = 0; i < out.get_capacity(); ++i) out[i] = 0.0f;
 
   for (int pos = begin; pos < end; pos += BK) {
+    stat_total_tiles += 1u;
     const bool full = (params.scatter_inplace != 0)
         || ((pos + BK <= past) && ((pos / PAGE) == ((pos + BK - 1) / PAGE)));
     const size_t page_base = full
         ? (size_t(row_table[pos / PAGE]) * PAGE + (pos % PAGE)) * KV * D + channel
         : 0;
+    bool tile_did_qk2 = false;
 
     if (full) {
       auto tk = tensor<device int8_t, dextents<int, 2>, tensor_inline>(
@@ -4688,30 +4717,84 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
       auto prod = qk.template get_destination_cooperative_tensor<
           decltype(ta), decltype(tk), float>();
       qk.run(ta, tk, prod);
+      prod.store(t_scores);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
       if (tile_has_q_lo) {
-        #pragma unroll
-        for (uint i = 0; i < prod.get_capacity(); ++i) {
-          if (prod.is_valid_element(i)) {
-            const float qs = q_sc_tg[prod.get_multidimensional_index(i)[1]];
-            prod[i] *= isfinite(qs) ? qs : 0.0f;
+        uchar local_qk2 = uchar(0);
+        for (int r = int(simd); r < M; r += NSG) {
+          const float expm1_r = q_qk_expm1_tg[r];
+          const float qs = q_sc_tg[r];
+          if (!(expm1_r > 0.0f) || !isfinite(qs)) continue;
+          const int q_idx = r % 8;
+          const int visible = (q_idx < nq) ? (past + q_idx + 1) : 0;
+          float s[BKS];
+          float lmax = -INFINITY;
+          #pragma unroll
+          for (int b = 0; b < BKS; ++b) {
+            const int col = b * 32 + int(lane);
+            const bool vis = (pos + col) < visible;
+            s[b] = vis ? (sp_tg.score[r * BK + col] * qs) : -INFINITY;
+            lmax = max(lmax, s[b]);
+          }
+          const float row_max = simd_max(lmax);
+          if (!(row_max > -INFINITY)) continue;
+          if (isinf(expm1_r)) {
+            if (lane == 0) local_qk2 = uchar(1);
+            continue;
+          }
+          float pk = peak_tg[r];
+          float c = 1.0f;
+          if (row_max > pk + (pk > -INFINITY ? 5.0f : 0.0f)) {
+            c = (pk > -INFINITY) ? fast_safe_exp2(pk - row_max) : 0.0f;
+            pk = row_max;
+          }
+          const float pk_shifted = pk - PROB_SHIFT;
+          float lsum = 0.0f;
+          #pragma unroll
+          for (int b = 0; b < BKS; ++b) {
+            const int col = b * 32 + int(lane);
+            if ((pos + col) < visible) {
+              lsum += fast_safe_exp2(s[b] - pk_shifted);
+            }
+          }
+          const float tile_sum_hi = simd_sum(lsum);
+          if (lane == 0 && tile_sum_hi > 0.0f) {
+            const float new_sum = c * sum_tg[r] + tile_sum_hi;
+            const float new_qk_err = c * qk_err_tg[r] + expm1_r * tile_sum_hi;
+            if (!isfinite(new_qk_err) || !isfinite(new_sum)
+                || (new_qk_err > 0.2f * new_sum)
+                || (2.5f * 127.0f * kh_vs_hi * new_qk_err > 0.015f * new_sum)) {
+              local_qk2 = uchar(1);
+            }
           }
         }
-        prod.store(t_scores);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        qk.run(ta_lo, tk, prod);
-        #pragma unroll
-        for (uint i = 0; i < prod.get_capacity(); ++i) {
-          if (prod.is_valid_element(i)) {
-            auto coord = prod.get_multidimensional_index(i);
-            const int r = coord[1];
-            const int c = coord[0];
-            sp_tg.score[r * BK + c] = fma(prod[i], q_lo_sc_tg[r], sp_tg.score[r * BK + c]);
+        if (lane == 0) qk2_sg[simd] = local_qk2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool do_qk2 = ((qk2_sg[0] | qk2_sg[1] | qk2_sg[2] | qk2_sg[3]
+            | qk2_sg[4] | qk2_sg[5] | qk2_sg[6] | qk2_sg[7]) != uchar(0));
+        if (do_qk2) {
+          tile_did_qk2 = true;
+          stat_qk2_tiles += 1u;
+          qk.run(ta_lo, tk, prod);
+          #pragma unroll
+          for (uint i = 0; i < prod.get_capacity(); ++i) {
+            if (prod.is_valid_element(i)) {
+              auto coord = prod.get_multidimensional_index(i);
+              const int r = coord[1];
+              const int c = coord[0];
+              const float qs = q_sc_tg[r];
+              const float hi_s = sp_tg.score[r * BK + c] * (isfinite(qs) ? qs : 0.0f);
+              sp_tg.score[r * BK + c] = fma(prod[i], q_lo_sc_tg[r], hi_s);
+            }
           }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-      } else {
-        prod.store(t_scores);
       }
     } else {
+      tile_did_qk2 = tile_has_q_lo;
+      if (tile_did_qk2) stat_qk2_tiles += 1u;
       for (int r = int(simd); r < M; r += NSG) {
         const int q_idx = r % 8;
         const float qs = q_sc_tg[r];
@@ -4746,10 +4829,11 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
               : acc;
         }
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     bool local_rescale = false;
+    uchar local_pv2 = uchar(0);
     for (int r = int(simd); r < M; r += NSG) {
       const int q_idx = r % 8;
       const int visible = (q_idx < nq) ? (past + q_idx + 1) : 0;
@@ -4762,7 +4846,7 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
         const int col = b * 32 + int(lane);
         const bool vis = (pos + col) < visible;
         const float raw_s = sp_tg.score[r * BK + col];
-        s[b] = (!row_nan && vis) ? (tile_has_q_lo ? raw_s : (raw_s * qs)) : -INFINITY;
+        s[b] = (!row_nan && vis) ? (tile_did_qk2 ? raw_s : (raw_s * qs)) : -INFINITY;
         lmax = max(lmax, s[b]);
       }
       simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -4777,6 +4861,7 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
           sum_tg[r] *= c;
           underflow_tg[r] *= c;
           prob_err_tg[r] *= c;
+          qk_err_tg[r] *= c;
         }
         local_rescale = true;
       }
@@ -4784,7 +4869,8 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
       const float pk_shifted = pk - PROB_SHIFT;
       float lsum = 0.0f;
       float luf = 0.0f;
-      float lerr = 0.0f;
+      float lerr_1p = 0.0f;
+      float lerr_2p = 0.0f;
       #pragma unroll
       for (int b = 0; b < BKS; ++b) {
         const int col = b * 32 + int(lane);
@@ -4799,34 +4885,57 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
           luf += p;
         }
         sp_tg.prob[r * (2 * BK) + col] = ph;
+        lerr_1p += fabs(rem_p);
         if (need_pv2) {
-          const half pe = half(rem_p * PE_SCALE);
-          lerr += fabs(fma(-float(pe), INV_PE_SCALE, rem_p));
+          const half pe = half(rem_p);
+          lerr_2p += fabs(rem_p - float(pe));
           sp_tg.prob[r * (2 * BK) + BK + col] = pe;
-        } else {
-          lerr += fabs(rem_p);
         }
       }
       const float row_sum = simd_sum(lsum);
       const float row_uf = simd_sum(luf);
-      const float row_err = simd_sum(lerr);
+      const float row_err_1p = simd_sum(lerr_1p);
+      const float row_err_2p = need_pv2 ? simd_sum(lerr_2p) : row_err_1p;
       if (lane == 0) {
         const float prev_sum = sum_tg[r];
-        if (row_sum > 0.0f && prev_sum > 0.0f) {
-          prob_err_tg[r] += min(row_sum, 1.0e-7f * (prev_sum + row_sum));
+        const float new_sum = prev_sum + row_sum;
+        const float row_sum_nz = max(0.0f, row_sum - row_uf);
+        float base_err = prob_err_tg[r];
+        if (row_sum_nz > 0.0f && prev_sum > 0.0f) {
+          base_err += min(row_sum_nz, 1.0e-7f * new_sum);
         }
-        sum_tg[r] = prev_sum + row_sum;
+        sum_tg[r] = new_sum;
         underflow_tg[r] += row_uf;
-        prob_err_tg[r] += row_err;
+        if (!tile_did_qk2 && row_sum > 0.0f) {
+          const float expm1_r = q_qk_expm1_tg[r];
+          if (expm1_r > 0.0f) {
+            qk_err_tg[r] += expm1_r * row_sum;
+          }
+        }
+        if (need_pv2 && full) {
+          if (row_err_1p > row_err_2p && new_sum > 0.0f
+              && (127.0f * kh_vs_hi * (base_err + row_err_1p) > 1.5e-3f * new_sum)) {
+            local_pv2 = uchar(1);
+          }
+          prob_err_tg[r] = base_err + row_err_1p;
+          row_err_diff_tg[r] = row_err_1p - row_err_2p;
+        } else {
+          prob_err_tg[r] = base_err + (need_pv2 ? row_err_2p : row_err_1p);
+          row_err_diff_tg[r] = 0.0f;
+        }
       }
     }
     if (lane == 0) {
       rescale_sg[simd] = local_rescale ? uchar(1) : uchar(0);
+      pv2_sg[simd] = local_pv2;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const bool any_rescale = ((rescale_sg[0] | rescale_sg[1] | rescale_sg[2] | rescale_sg[3]
         | rescale_sg[4] | rescale_sg[5] | rescale_sg[6] | rescale_sg[7]) != uchar(0));
+    const bool do_pv2 = need_pv2 && full
+        && ((pv2_sg[0] | pv2_sg[1] | pv2_sg[2] | pv2_sg[3]
+            | pv2_sg[4] | pv2_sg[5] | pv2_sg[6] | pv2_sg[7]) != uchar(0));
     if (any_rescale) {
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
@@ -4841,20 +4950,15 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
           dextents<int, 2>(D, BK),
           array<int, 2>{1, KV * D});
       pv.run(t_prob, tv, out);
-      if (need_pv2) {
-        auto tile_lo = pv.template get_destination_cooperative_tensor<
-            decltype(t_prob_lo), decltype(tv), float>();
-        #pragma unroll
-        for (uint i = 0; i < tile_lo.get_capacity(); ++i) tile_lo[i] = 0.0f;
-        pv.run(t_prob_lo, tv, tile_lo);
-        #pragma unroll
-        for (uint i = 0; i < out.get_capacity(); ++i) {
-          if (out.is_valid_element(i)) {
-            out[i] = fma(tile_lo[i], INV_PE_SCALE, out[i]);
-          }
+      if (do_pv2) {
+        stat_pv2_tiles += 1u;
+        pv.run(t_prob_lo, tv, out);
+        if (tid < M) {
+          prob_err_tg[tid] = max(0.0f, prob_err_tg[tid] - row_err_diff_tg[tid]);
         }
       }
     } else {
+      if (need_pv2) stat_pv2_tiles += 1u;
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
         if (out.is_valid_element(i)) {
@@ -4871,8 +4975,7 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
                   ? values[(size_t(row_table[tok / PAGE]) * PAGE + (tok % PAGE)) * KV * D + channel + d]
                   : new_value[size_t(tok - past) * KV * D + channel + d];
               const float pw = need_pv2
-                  ? fma(float(sp_tg.prob[r * (2 * BK) + BK + k]), INV_PE_SCALE,
-                        float(sp_tg.prob[r * (2 * BK) + k]))
+                  ? (float(sp_tg.prob[r * (2 * BK) + k]) + float(sp_tg.prob[r * (2 * BK) + BK + k]))
                   : float(sp_tg.prob[r * (2 * BK) + k]);
               acc += pw * float(v);
             }
@@ -4882,6 +4985,13 @@ void ort_mlx_int8_dec_nax_fast_8sg_128(
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (params.record_fast_stats != 0 && tid == 0) {
+    const size_t stat_base = (size_t(kh) * size_t(params.partitions) + size_t(partition)) * 3;
+    fast_stats[stat_base + 0] = stat_total_tiles;
+    fast_stats[stat_base + 1] = stat_qk2_tiles;
+    fast_stats[stat_base + 2] = stat_pv2_tiles;
   }
 
   if (tid < M) {
@@ -5084,6 +5194,7 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
   device half* out_lo = query_scaled + q_scaled_plane + row_all * D;
   device float* q_row_scale_hi = q_row_scale;
   device float* q_row_scale_lo = q_row_scale + q_scale_plane;
+  device float* q_qk_expm1 = q_row_scale + 2 * q_scale_plane;
 
   if (r >= params.nq) {
     #pragma unroll
@@ -5095,6 +5206,7 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
     if (lane == 0) {
       q_row_scale_hi[row_all] = 0.0f;
       q_row_scale_lo[row_all] = 0.0f;
+      q_qk_expm1[row_all] = 0.0f;
     }
     return;
   }
@@ -5169,6 +5281,7 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
     if (lane == 0) {
       q_row_scale_hi[row_all] = 0.0f;
       q_row_scale_lo[row_all] = 0.0f;
+      q_qk_expm1[row_all] = 0.0f;
       need_exact_row[size_t(h) * size_t(params.nq) + size_t(r)] =
           need_exact ? uchar(1) : uchar(0);
     }
@@ -5205,6 +5318,7 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
     if (lane == 0) {
       q_row_scale_hi[row_all] = row_scale;
       q_row_scale_lo[row_all] = 0.0f;
+      q_qk_expm1[row_all] = 0.0f;
       need_exact_row[size_t(h) * size_t(params.nq) + size_t(r)] = uchar(0);
     }
     return;
@@ -5247,6 +5361,7 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
     if (lane == 0) {
       q_row_scale_hi[row_all] = 0.0f;
       q_row_scale_lo[row_all] = 0.0f;
+      q_qk_expm1[row_all] = 0.0f;
       need_exact_row[size_t(h) * size_t(params.nq) + size_t(r)] = uchar(1);
     }
     return;
@@ -5261,6 +5376,9 @@ void ort_mlx_int8_pref_prescale_q_fast_gqa6(
   if (lane == 0) {
     q_row_scale_hi[row_all] = row_scale;
     q_row_scale_lo[row_all] = row_scale_lo;
+    q_qk_expm1[row_all] = (isfinite(qk_err_bound) && qk_err_bound <= 0.5f)
+        ? (fma(0.6f * qk_err_bound, qk_err_bound, qk_err_bound) * 1.0001f)
+        : INFINITY;
     need_exact_row[size_t(h) * size_t(params.nq) + size_t(r)] = uchar(0);
   }
 }
@@ -5279,6 +5397,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
     device half* output [[buffer(9)]],
     device uchar* need_exact_row [[buffer(10)]],
     constant Int8PrefillNaxFastParams& params [[buffer(11)]],
+    device uint* fast_stats [[buffer(12)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]],
@@ -5288,8 +5407,6 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
   constexpr int BQ = BQ_TOK * G;
   constexpr int BK = 128;
   constexpr float PROB_SHIFT = 10.0f;
-  constexpr float PE_SCALE = 1024.0f;
-  constexpr float INV_PE_SCALE = 1.0f / 1024.0f;
   constexpr auto qk_desc = matmul2d_descriptor(BQ, BK, D, false, true, false);
   constexpr auto pv_desc = matmul2d_descriptor(
       BQ, D, BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -5299,7 +5416,15 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
   const int q_blk = int(gid.x);
   const int kh = int(gid.y);
   const int qt_start = q_blk * BQ_TOK;
-  if (qt_start >= params.nq) return;
+  if (qt_start >= params.nq) {
+    if (params.record_fast_stats != 0 && tid == 0) {
+      const size_t stat_base = (size_t(q_blk) * size_t(KV) + size_t(kh)) * 3;
+      fast_stats[stat_base + 0] = 0u;
+      fast_stats[stat_base + 1] = 0u;
+      fast_stats[stat_base + 2] = 0u;
+    }
+    return;
+  }
   const int qt_end = min(qt_start + BQ_TOK, params.nq);
   const int past = position[0];
   const device int* row_table = table + size_t(position[1]) * params.table_width;
@@ -5316,13 +5441,18 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
   } sp_tg;
   threadgroup float q_sc_tg[BQ];
   threadgroup float q_lo_sc_tg[BQ];
+  threadgroup float q_qk_expm1_tg[BQ];
   threadgroup float carry_tg[BQ];
   threadgroup float peak_tg[BQ];
   threadgroup float sum_tg[BQ];
   threadgroup float underflow_tg[BQ];
   threadgroup float prob_err_tg[BQ];
   threadgroup float fp32_err_tg[BQ];
+  threadgroup float qk_err_tg[BQ];
+  threadgroup float row_err_diff_tg[BQ];
   threadgroup uchar rescale_sg[NSG];
+  threadgroup uchar qk2_sg[NSG];
+  threadgroup uchar pv2_sg[NSG];
   threadgroup float vs_sg_max[NSG];
   threadgroup uint q_lo_sg_flag[NSG];
 
@@ -5334,14 +5464,18 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
   for (int r = int(tid); r < BQ; r += NSG * 32) {
     const float qs_hi = q_row_scale[q_row_base + r];
     const float qs_lo = q_row_scale[q_scale_plane + q_row_base + r];
+    const float qk_expm1 = q_row_scale[2 * q_scale_plane + q_row_base + r];
     q_sc_tg[r] = qs_hi;
     q_lo_sc_tg[r] = qs_lo;
+    q_qk_expm1_tg[r] = qk_expm1;
     if (qs_lo != 0.0f) local_q_lo = 1u;
     peak_tg[r] = -INFINITY;
     sum_tg[r] = 0.0f;
     underflow_tg[r] = 0.0f;
     prob_err_tg[r] = 0.0f;
     fp32_err_tg[r] = 0.0f;
+    qk_err_tg[r] = 0.0f;
+    row_err_diff_tg[r] = 0.0f;
   }
   {
     const uint sg_q_lo = simd_or(local_q_lo);
@@ -5358,6 +5492,9 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
   }
   const bool tile_has_q_lo = (any_q_lo != 0u);
   const bool need_pv2 = (kh_vs_hi > 0.075f);
+  uint stat_total_tiles = 0u;
+  uint stat_qk2_tiles = 0u;
+  uint stat_pv2_tiles = 0u;
 
   auto ta = tensor<device half, dextents<int, 2>, tensor_inline>(
       const_cast<device half*>(query_scaled) + q_row_base * D,
@@ -5383,11 +5520,14 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
   for (uint i = 0; i < out.get_capacity(); ++i) out[i] = 0.0f;
 
   for (int pos = 0; pos < total_end; pos += BK) {
+    stat_total_tiles += 1u;
     const bool in_past_full = (params.scatter_inplace != 0)
         || ((pos + BK <= past) && ((pos / PAGE) == ((pos + BK - 1) / PAGE)));
     const bool in_new_full = (params.scatter_inplace == 0)
         && (pos >= past) && (pos + BK <= past + params.nq);
     const bool fast_tile = (params.scatter_inplace != 0) || in_past_full || in_new_full;
+    const bool needs_causal = (pos + BK > past + qt_start);
+    bool tile_did_qk2 = false;
 
     const device int8_t* k_ptr = nullptr;
     const device int8_t* v_ptr = nullptr;
@@ -5409,30 +5549,117 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
       auto prod = qk.template get_destination_cooperative_tensor<
           decltype(ta), decltype(tk), float>();
       qk.run(ta, tk, prod);
+      prod.store(t_fscores);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
       if (tile_has_q_lo) {
-        #pragma unroll
-        for (uint i = 0; i < prod.get_capacity(); ++i) {
-          if (prod.is_valid_element(i)) {
-            const float qs = q_sc_tg[prod.get_multidimensional_index(i)[1]];
-            prod[i] *= isfinite(qs) ? qs : 0.0f;
+        uchar local_qk2 = uchar(0);
+        if (!needs_causal) {
+          for (int r = int(simd); r < BQ; r += NSG) {
+            const float expm1_r = q_qk_expm1_tg[r];
+            const float qs = q_sc_tg[r];
+            if (!(expm1_r > 0.0f) || !isfinite(qs)) continue;
+            const float4 sv = reinterpret_cast<threadgroup float4*>(sp_tg.fscore + r * 128)[lane] * qs;
+            const float row_max = simd_max(max(max(sv.x, sv.y), max(sv.z, sv.w)));
+            if (!(row_max > -INFINITY)) continue;
+            if (isinf(expm1_r)) {
+              if (lane == 0) local_qk2 = uchar(1);
+              continue;
+            }
+            float pk = peak_tg[r];
+            float c = 1.0f;
+            if (row_max > pk + (pk > -INFINITY ? 5.0f : 0.0f)) {
+              c = (pk > -INFINITY) ? fast_safe_exp2(pk - row_max) : 0.0f;
+              pk = row_max;
+            }
+            const float4 pv4 = fast_safe_exp2_4(sv - (pk - PROB_SHIFT));
+            const float tile_sum_hi = simd_sum((pv4.x + pv4.y) + (pv4.z + pv4.w));
+            if (lane == 0 && tile_sum_hi > 0.0f) {
+              const float new_sum = c * sum_tg[r] + tile_sum_hi;
+              const float new_qk_err = c * qk_err_tg[r] + expm1_r * tile_sum_hi;
+              if (!isfinite(new_qk_err) || !isfinite(new_sum)
+                  || (new_qk_err > 0.2f * new_sum)
+                  || (2.5f * 127.0f * kh_vs_hi * new_qk_err > 0.015f * new_sum)) {
+                local_qk2 = uchar(1);
+              }
+            }
+          }
+        } else {
+          constexpr int BKS = BK / 32;
+          for (int r = int(simd); r < BQ; r += NSG) {
+            const float expm1_r = q_qk_expm1_tg[r];
+            const float qs = q_sc_tg[r];
+            if (!(expm1_r > 0.0f) || !isfinite(qs)) continue;
+            const int qt = qt_start + (r / G);
+            const int visible = (qt < params.nq) ? (past + qt + 1) : 0;
+            float s[BKS];
+            float lmax = -INFINITY;
+            #pragma unroll
+            for (int b = 0; b < BKS; ++b) {
+              const int col = b * 32 + int(lane);
+              const bool vis = (pos + col) < visible;
+              s[b] = vis ? (sp_tg.fscore[r * BK + col] * qs) : -INFINITY;
+              lmax = max(lmax, s[b]);
+            }
+            const float row_max = simd_max(lmax);
+            if (!(row_max > -INFINITY)) continue;
+            if (isinf(expm1_r)) {
+              if (lane == 0) local_qk2 = uchar(1);
+              continue;
+            }
+            float pk = peak_tg[r];
+            float c = 1.0f;
+            if (row_max > pk + (pk > -INFINITY ? 5.0f : 0.0f)) {
+              c = (pk > -INFINITY) ? fast_safe_exp2(pk - row_max) : 0.0f;
+              pk = row_max;
+            }
+            const float pk_shifted = pk - PROB_SHIFT;
+            float lsum = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < BKS; ++b) {
+              const int col = b * 32 + int(lane);
+              if ((pos + col) < visible) {
+                lsum += fast_safe_exp2(s[b] - pk_shifted);
+              }
+            }
+            const float tile_sum_hi = simd_sum(lsum);
+            if (lane == 0 && tile_sum_hi > 0.0f) {
+              const float new_sum = c * sum_tg[r] + tile_sum_hi;
+              const float new_qk_err = c * qk_err_tg[r] + expm1_r * tile_sum_hi;
+              if (!isfinite(new_qk_err) || !isfinite(new_sum)
+                  || (new_qk_err > 0.2f * new_sum)
+                  || (2.5f * 127.0f * kh_vs_hi * new_qk_err > 0.015f * new_sum)) {
+                local_qk2 = uchar(1);
+              }
+            }
           }
         }
-        prod.store(t_fscores);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        qk.run(ta_lo, tk, prod);
-        #pragma unroll
-        for (uint i = 0; i < prod.get_capacity(); ++i) {
-          if (prod.is_valid_element(i)) {
-            auto coord = prod.get_multidimensional_index(i);
-            const int r = coord[1];
-            const int c = coord[0];
-            sp_tg.fscore[r * BK + c] = fma(prod[i], q_lo_sc_tg[r], sp_tg.fscore[r * BK + c]);
+        if (lane == 0) qk2_sg[simd] = local_qk2;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool do_qk2 = ((qk2_sg[0] | qk2_sg[1] | qk2_sg[2] | qk2_sg[3]
+            | qk2_sg[4] | qk2_sg[5] | qk2_sg[6] | qk2_sg[7]) != uchar(0));
+        if (do_qk2) {
+          tile_did_qk2 = true;
+          stat_qk2_tiles += 1u;
+          qk.run(ta_lo, tk, prod);
+          #pragma unroll
+          for (uint i = 0; i < prod.get_capacity(); ++i) {
+            if (prod.is_valid_element(i)) {
+              auto coord = prod.get_multidimensional_index(i);
+              const int r = coord[1];
+              const int c = coord[0];
+              const float qs = q_sc_tg[r];
+              const float hi_s = sp_tg.fscore[r * BK + c] * (isfinite(qs) ? qs : 0.0f);
+              sp_tg.fscore[r * BK + c] = fma(prod[i], q_lo_sc_tg[r], hi_s);
+            }
           }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-      } else {
-        prod.store(t_fscores);
       }
     } else {
+      tile_did_qk2 = tile_has_q_lo;
+      if (tile_did_qk2) stat_qk2_tiles += 1u;
       for (int r = int(simd); r < BQ; r += NSG) {
         const int qt = qt_start + (r / G);
         const float qs = q_sc_tg[r];
@@ -5466,17 +5693,17 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
               : acc;
         }
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const bool needs_causal = (pos + BK > past + qt_start);
     bool local_rescale = false;
+    uchar local_pv2 = uchar(0);
     if (!needs_causal) {
       for (int r = int(simd); r < BQ; r += NSG) {
         const float qs = q_sc_tg[r];
         const bool row_nan = !isfinite(qs);
         const float4 raw_sv = reinterpret_cast<threadgroup float4*>(sp_tg.fscore + r * 128)[lane];
-        const float4 sv = row_nan ? float4(-INFINITY) : (tile_has_q_lo ? raw_sv : (raw_sv * qs));
+        const float4 sv = row_nan ? float4(-INFINITY) : (tile_did_qk2 ? raw_sv : (raw_sv * qs));
         simdgroup_barrier(mem_flags::mem_threadgroup);
         const float row_max = simd_max(max(max(sv.x, sv.y), max(sv.z, sv.w)));
         float pk = peak_tg[r];
@@ -5490,6 +5717,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
             underflow_tg[r] *= c;
             prob_err_tg[r] *= c;
             fp32_err_tg[r] *= c;
+            qk_err_tg[r] *= c;
           }
           local_rescale = true;
         }
@@ -5498,13 +5726,12 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
         const float4 pv4 = row_nan ? float4(0.0f) : fast_safe_exp2_4(sv - pk_shifted);
         const half4 ph4 = half4(pv4);
         const float4 rem4 = pv4 - float4(ph4);
-        float4 err4;
+        const float4 err1_4 = fabs(rem4);
+        float4 err2_4 = err1_4;
         if (need_pv2) {
-          const half4 pe4 = half4(rem4 * PE_SCALE);
-          err4 = fabs(fma(-float4(pe4), float4(INV_PE_SCALE), rem4));
+          const half4 pe4 = half4(rem4);
+          err2_4 = fabs(rem4 - float4(pe4));
           reinterpret_cast<threadgroup half4*>(sp_tg.prob + r * 256 + 128)[lane] = pe4;
-        } else {
-          err4 = fabs(rem4);
         }
         const float luf = ((pv4.x > 0.0f && ph4.x == half(0)) ? pv4.x : 0.0f)
             + ((pv4.y > 0.0f && ph4.y == half(0)) ? pv4.y : 0.0f)
@@ -5512,15 +5739,36 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
             + ((pv4.w > 0.0f && ph4.w == half(0)) ? pv4.w : 0.0f);
         const float row_sum = simd_sum((pv4.x + pv4.y) + (pv4.z + pv4.w));
         const float row_uf = simd_sum(luf);
-        const float row_err = simd_sum((err4.x + err4.y) + (err4.z + err4.w));
+        const float row_err_1p = simd_sum((err1_4.x + err1_4.y) + (err1_4.z + err1_4.w));
+        const float row_err_2p =
+            need_pv2 ? simd_sum((err2_4.x + err2_4.y) + (err2_4.z + err2_4.w)) : row_err_1p;
         if (lane == 0) {
           const float prev_sum = sum_tg[r];
-          if (row_sum > 0.0f && prev_sum > 0.0f) {
-            fp32_err_tg[r] += min(row_sum, 1.0e-7f * (prev_sum + row_sum));
+          const float new_sum = prev_sum + row_sum;
+          const float row_sum_nz = max(0.0f, row_sum - row_uf);
+          if (row_sum_nz > 0.0f && prev_sum > 0.0f) {
+            fp32_err_tg[r] += min(row_sum_nz, 1.0e-7f * new_sum);
           }
-          sum_tg[r] = prev_sum + row_sum;
+          sum_tg[r] = new_sum;
           underflow_tg[r] += row_uf;
-          prob_err_tg[r] += row_err;
+          if (!tile_did_qk2 && row_sum > 0.0f) {
+            const float expm1_r = q_qk_expm1_tg[r];
+            if (expm1_r > 0.0f) {
+              qk_err_tg[r] += expm1_r * row_sum;
+            }
+          }
+          const float base_err = prob_err_tg[r];
+          if (need_pv2 && fast_tile) {
+            if (row_err_1p > row_err_2p && new_sum > 0.0f
+                && (127.0f * kh_vs_hi * (base_err + row_err_1p) > 1.5e-3f * new_sum)) {
+              local_pv2 = uchar(1);
+            }
+            prob_err_tg[r] = base_err + row_err_1p;
+            row_err_diff_tg[r] = row_err_1p - row_err_2p;
+          } else {
+            prob_err_tg[r] = base_err + (need_pv2 ? row_err_2p : row_err_1p);
+            row_err_diff_tg[r] = 0.0f;
+          }
         }
         reinterpret_cast<threadgroup half4*>(sp_tg.prob + r * 256)[lane] = ph4;
       }
@@ -5538,7 +5786,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
           const int col = b * 32 + int(lane);
           const bool vis = (pos + col) < visible;
           const float raw_s = sp_tg.fscore[r * BK + col];
-          s[b] = (!row_nan && vis) ? (tile_has_q_lo ? raw_s : (raw_s * qs)) : -INFINITY;
+          s[b] = (!row_nan && vis) ? (tile_did_qk2 ? raw_s : (raw_s * qs)) : -INFINITY;
           lmax = max(lmax, s[b]);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -5554,6 +5802,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
             underflow_tg[r] *= c;
             prob_err_tg[r] *= c;
             fp32_err_tg[r] *= c;
+            qk_err_tg[r] *= c;
           }
           local_rescale = true;
         }
@@ -5561,7 +5810,8 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
         const float pk_shifted = pk - PROB_SHIFT;
         float lsum = 0.0f;
         float luf = 0.0f;
-        float lerr = 0.0f;
+        float lerr_1p = 0.0f;
+        float lerr_2p = 0.0f;
         #pragma unroll
         for (int b = 0; b < BKS; ++b) {
           const int col = b * 32 + int(lane);
@@ -5576,35 +5826,58 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
             luf += p;
           }
           sp_tg.prob[r * (2 * BK) + col] = ph;
+          lerr_1p += fabs(rem_p);
           if (need_pv2) {
-            const half pe = half(rem_p * PE_SCALE);
-            lerr += fabs(fma(-float(pe), INV_PE_SCALE, rem_p));
+            const half pe = half(rem_p);
+            lerr_2p += fabs(rem_p - float(pe));
             sp_tg.prob[r * (2 * BK) + BK + col] = pe;
-          } else {
-            lerr += fabs(rem_p);
           }
         }
         const float row_sum = simd_sum(lsum);
         const float row_uf = simd_sum(luf);
-        const float row_err = simd_sum(lerr);
+        const float row_err_1p = simd_sum(lerr_1p);
+        const float row_err_2p = need_pv2 ? simd_sum(lerr_2p) : row_err_1p;
         if (lane == 0) {
           const float prev_sum = sum_tg[r];
-          if (row_sum > 0.0f && prev_sum > 0.0f) {
-            fp32_err_tg[r] += min(row_sum, 1.0e-7f * (prev_sum + row_sum));
+          const float new_sum = prev_sum + row_sum;
+          const float row_sum_nz = max(0.0f, row_sum - row_uf);
+          if (row_sum_nz > 0.0f && prev_sum > 0.0f) {
+            fp32_err_tg[r] += min(row_sum_nz, 1.0e-7f * new_sum);
           }
-          sum_tg[r] = prev_sum + row_sum;
+          sum_tg[r] = new_sum;
           underflow_tg[r] += row_uf;
-          prob_err_tg[r] += row_err;
+          if (!tile_did_qk2 && row_sum > 0.0f) {
+            const float expm1_r = q_qk_expm1_tg[r];
+            if (expm1_r > 0.0f) {
+              qk_err_tg[r] += expm1_r * row_sum;
+            }
+          }
+          const float base_err = prob_err_tg[r];
+          if (need_pv2 && fast_tile) {
+            if (row_err_1p > row_err_2p && new_sum > 0.0f
+                && (127.0f * kh_vs_hi * (base_err + row_err_1p) > 1.5e-3f * new_sum)) {
+              local_pv2 = uchar(1);
+            }
+            prob_err_tg[r] = base_err + row_err_1p;
+            row_err_diff_tg[r] = row_err_1p - row_err_2p;
+          } else {
+            prob_err_tg[r] = base_err + (need_pv2 ? row_err_2p : row_err_1p);
+            row_err_diff_tg[r] = 0.0f;
+          }
         }
       }
     }
     if (lane == 0) {
       rescale_sg[simd] = local_rescale ? uchar(1) : uchar(0);
+      pv2_sg[simd] = local_pv2;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const bool any_rescale = ((rescale_sg[0] | rescale_sg[1] | rescale_sg[2] | rescale_sg[3]
         | rescale_sg[4] | rescale_sg[5] | rescale_sg[6] | rescale_sg[7]) != uchar(0));
+    const bool do_pv2 = need_pv2 && fast_tile
+        && ((pv2_sg[0] | pv2_sg[1] | pv2_sg[2] | pv2_sg[3]
+            | pv2_sg[4] | pv2_sg[5] | pv2_sg[6] | pv2_sg[7]) != uchar(0));
     if (any_rescale) {
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
@@ -5619,20 +5892,15 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
           dextents<int, 2>(D, BK),
           array<int, 2>{1, KV * D});
       pv.run(t_prob, tv, out);
-      if (need_pv2) {
-        auto tile_lo = pv.template get_destination_cooperative_tensor<
-            decltype(t_prob_lo), decltype(tv), float>();
-        #pragma unroll
-        for (uint i = 0; i < tile_lo.get_capacity(); ++i) tile_lo[i] = 0.0f;
-        pv.run(t_prob_lo, tv, tile_lo);
-        #pragma unroll
-        for (uint i = 0; i < out.get_capacity(); ++i) {
-          if (out.is_valid_element(i)) {
-            out[i] = fma(tile_lo[i], INV_PE_SCALE, out[i]);
-          }
+      if (do_pv2) {
+        stat_pv2_tiles += 1u;
+        pv.run(t_prob_lo, tv, out);
+        if (tid < BQ) {
+          prob_err_tg[tid] = max(0.0f, prob_err_tg[tid] - row_err_diff_tg[tid]);
         }
       }
     } else {
+      if (need_pv2) stat_pv2_tiles += 1u;
       #pragma unroll
       for (uint i = 0; i < out.get_capacity(); ++i) {
         if (out.is_valid_element(i)) {
@@ -5649,8 +5917,7 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
                   ? values[(size_t(row_table[tok / PAGE]) * PAGE + (tok % PAGE)) * KV * D + channel + d]
                   : new_value[size_t(tok - past) * KV * D + channel + d];
               const float pw = need_pv2
-                  ? fma(float(sp_tg.prob[r * (2 * BK) + BK + k]), INV_PE_SCALE,
-                        float(sp_tg.prob[r * (2 * BK) + k]))
+                  ? (float(sp_tg.prob[r * (2 * BK) + k]) + float(sp_tg.prob[r * (2 * BK) + BK + k]))
                   : float(sp_tg.prob[r * (2 * BK) + k]);
               acc += pw * float(v);
             }
@@ -5660,6 +5927,13 @@ void ort_mlx_int8_pref_fast_48x128_8sg(
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (params.record_fast_stats != 0 && tid == 0) {
+    const size_t stat_base = (size_t(q_blk) * size_t(KV) + size_t(kh)) * 3;
+    fast_stats[stat_base + 0] = stat_total_tiles;
+    fast_stats[stat_base + 1] = stat_qk2_tiles;
+    fast_stats[stat_base + 2] = stat_pv2_tiles;
   }
 
   #pragma unroll

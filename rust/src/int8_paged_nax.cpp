@@ -74,6 +74,7 @@ struct Int8DecodeNaxFastParams {
   int scatter_inplace;
   float scale;
   float scale_log2e;
+  int record_fast_stats;
 };
 
 struct Int8PrefillNaxFastParams {
@@ -83,6 +84,7 @@ struct Int8PrefillNaxFastParams {
   int scatter_inplace;
   float scale;
   float scale_log2e;
+  int record_fast_stats;
 };
 
 struct NaxPipelines {
@@ -304,14 +306,16 @@ class Int8PagedDecodeNax : public mx::Primitive {
       bool scatter_inplace,
       int pv_mode,
       bool record_pv_stats = false,
-      bool record_need_exact = false)
+      bool record_need_exact = false,
+      bool record_fast_stats = false)
       : Primitive(stream),
         scale_(scale),
         partitions_(partitions),
         scatter_inplace_(scatter_inplace),
         pv_mode_(pv_mode),
         record_pv_stats_(record_pv_stats),
-        record_need_exact_(record_need_exact) {}
+        record_need_exact_(record_need_exact),
+        record_fast_stats_(record_fast_stats) {}
 
   const char* name() const override { return "OrtMlxInt8PagedDecodeNax"; }
 
@@ -320,13 +324,17 @@ class Int8PagedDecodeNax : public mx::Primitive {
     return dec && dec->scale_ == scale_ && dec->partitions_ == partitions_ &&
            dec->scatter_inplace_ == scatter_inplace_ && dec->pv_mode_ == pv_mode_ &&
            dec->record_pv_stats_ == record_pv_stats_ &&
-           dec->record_need_exact_ == record_need_exact_;
+           dec->record_need_exact_ == record_need_exact_ &&
+           dec->record_fast_stats_ == record_fast_stats_;
   }
 
   std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
     const mx::Shape out_shape{inputs[0].shape(2), inputs[0].shape(1) * inputs[0].shape(3)};
     if (record_pv_stats_) {
       return {out_shape, {kKvHeads * partitions_, 3}, {kQueryHeads, inputs[0].shape(2)}};
+    }
+    if (record_fast_stats_) {
+      return {out_shape, {kQueryHeads, inputs[0].shape(2)}, {kKvHeads * partitions_, 3}};
     }
     if (record_need_exact_) {
       return {out_shape, {kQueryHeads, inputs[0].shape(2)}};
@@ -349,7 +357,11 @@ class Int8PagedDecodeNax : public mx::Primitive {
     if (record_pv_stats_ && (pv_mode_ != 0 || outputs.size() != 3 || record_need_exact_)) {
       throw std::runtime_error("INT8 NAX paged decode pv_stats requires pv_mode == 0 and 3 outputs");
     }
-    if (record_need_exact_ && (pv_mode_ != 3 || outputs.size() != 2)) {
+    if (record_fast_stats_ && (pv_mode_ != 3 || outputs.size() != 3 || !record_need_exact_)) {
+      throw std::runtime_error(
+          "INT8 NAX paged decode fast_stats requires pv_mode == 3, record_need_exact, and 3 outputs");
+    }
+    if (record_need_exact_ && !record_fast_stats_ && (pv_mode_ != 3 || outputs.size() != 2)) {
       throw std::runtime_error(
           "INT8 NAX paged decode fast probe requires pv_mode == 3 and 2 outputs");
     }
@@ -523,14 +535,28 @@ class Int8PagedDecodeNax : public mx::Primitive {
     if (effective_pv_mode == 3) {
       if (const auto* fast = try_load_nax_fast_pipelines(device)) {
         const Int8DecodeNaxFastParams fast_params{
-            nq, table_width, partitions_, scatter_inplace_ ? 1 : 0, scale_, scale_ * kLog2E};
+            nq,
+            table_width,
+            partitions_,
+            scatter_inplace_ ? 1 : 0,
+            scale_,
+            scale_ * kLog2E,
+            record_fast_stats_ ? 1 : 0};
         mx::array q_scaled({2, kKvHeads, 48, kHeadDim}, mx::float16, nullptr, {});
-        mx::array q_row_scale({2, kKvHeads, 48}, mx::float32, nullptr, {});
+        mx::array q_row_scale({3, kKvHeads, 48}, mx::float32, nullptr, {});
         mx::array partials({kQueryHeads, nq, partitions_, kHeadDim}, mx::float32, nullptr, {});
         mx::array sums({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
         mx::array maxima({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
         mx::array partial_underflow({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
         mx::array partial_prob_err({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
+        mx::array fast_stats_tmp({4}, mx::uint32, nullptr, {});
+        if (record_fast_stats_) {
+          outputs[2].set_data(mx::allocator::malloc(outputs[2].nbytes()));
+        } else {
+          fast_stats_tmp.set_data(mx::allocator::malloc(fast_stats_tmp.nbytes()));
+          encoder.add_temporary(fast_stats_tmp);
+        }
+        mx::array& fast_stats = record_fast_stats_ ? outputs[2] : fast_stats_tmp;
         q_scaled.set_data(mx::allocator::malloc(q_scaled.nbytes()));
         encoder.add_temporary(q_scaled);
         q_row_scale.set_data(mx::allocator::malloc(q_row_scale.nbytes()));
@@ -578,6 +604,7 @@ class Int8PagedDecodeNax : public mx::Primitive {
         encoder.set_output_array(partial_prob_err, 12);
         encoder.set_input_array(aligned[8], 13);
         encoder.set_bytes(fast_params, 14);
+        encoder.set_output_array(fast_stats, 15);
         encoder.dispatch_threadgroups({kKvHeads, 1, static_cast<size_t>(partitions_)}, {256, 1, 1});
 
         encoder.set_compute_pipeline_state(fast->dec_reduce_fast);
@@ -750,6 +777,7 @@ class Int8PagedDecodeNax : public mx::Primitive {
   int pv_mode_;
   bool record_pv_stats_;
   bool record_need_exact_;
+  bool record_fast_stats_;
 };
 
 class Int8PagedPrefillNax : public mx::Primitive {
@@ -760,13 +788,15 @@ class Int8PagedPrefillNax : public mx::Primitive {
       bool scatter_inplace,
       int pv_mode,
       bool record_pv_stats = false,
-      bool record_need_exact = false)
+      bool record_need_exact = false,
+      bool record_fast_stats = false)
       : Primitive(stream),
         scale_(scale),
         scatter_inplace_(scatter_inplace),
         pv_mode_(pv_mode),
         record_pv_stats_(record_pv_stats),
-        record_need_exact_(record_need_exact) {}
+        record_need_exact_(record_need_exact),
+        record_fast_stats_(record_fast_stats) {}
 
   const char* name() const override { return "OrtMlxInt8PagedPrefillNax"; }
 
@@ -774,7 +804,8 @@ class Int8PagedPrefillNax : public mx::Primitive {
     const auto* pref = dynamic_cast<const Int8PagedPrefillNax*>(&other);
     return pref && pref->scale_ == scale_ && pref->scatter_inplace_ == scatter_inplace_ &&
            pref->pv_mode_ == pv_mode_ && pref->record_pv_stats_ == record_pv_stats_ &&
-           pref->record_need_exact_ == record_need_exact_;
+           pref->record_need_exact_ == record_need_exact_ &&
+           pref->record_fast_stats_ == record_fast_stats_;
   }
 
   std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
@@ -782,6 +813,10 @@ class Int8PagedPrefillNax : public mx::Primitive {
     if (record_pv_stats_) {
       const int nq_pad = ((inputs[0].shape(2) + 7) / 8) * 8;
       return {out_shape, {(nq_pad / 8) * kKvHeads, 3}, {kQueryHeads, inputs[0].shape(2)}};
+    }
+    if (record_fast_stats_) {
+      const int nq_pad = ((inputs[0].shape(2) + 7) / 8) * 8;
+      return {out_shape, {kQueryHeads, inputs[0].shape(2)}, {(nq_pad / 8) * kKvHeads, 3}};
     }
     if (record_need_exact_) {
       return {out_shape, {kQueryHeads, inputs[0].shape(2)}};
@@ -802,7 +837,11 @@ class Int8PagedPrefillNax : public mx::Primitive {
       throw std::runtime_error(
           "INT8 NAX paged prefill pv_stats requires pv_mode == 0 and 3 outputs");
     }
-    if (record_need_exact_ && (pv_mode_ != 3 || outputs.size() != 2)) {
+    if (record_fast_stats_ && (pv_mode_ != 3 || outputs.size() != 3 || !record_need_exact_)) {
+      throw std::runtime_error(
+          "INT8 NAX paged prefill fast_stats requires pv_mode == 3, record_need_exact, and 3 outputs");
+    }
+    if (record_need_exact_ && !record_fast_stats_ && (pv_mode_ != 3 || outputs.size() != 2)) {
       throw std::runtime_error(
           "INT8 NAX paged prefill fast probe requires pv_mode == 3 and 2 outputs");
     }
@@ -887,9 +926,23 @@ class Int8PagedPrefillNax : public mx::Primitive {
     if (effective_pv_mode == 3) {
       if (const auto* fast = try_load_nax_fast_pipelines(device)) {
         const Int8PrefillNaxFastParams fast_params{
-            nq, nq_pad, table_width, scatter_inplace_ ? 1 : 0, scale_, scale_ * kLog2E};
+            nq,
+            nq_pad,
+            table_width,
+            scatter_inplace_ ? 1 : 0,
+            scale_,
+            scale_ * kLog2E,
+            record_fast_stats_ ? 1 : 0};
         mx::array q_scaled({2, kKvHeads, nq_pad * 6, kHeadDim}, mx::float16, nullptr, {});
-        mx::array q_row_scale({2, kKvHeads, nq_pad * 6}, mx::float32, nullptr, {});
+        mx::array q_row_scale({3, kKvHeads, nq_pad * 6}, mx::float32, nullptr, {});
+        mx::array fast_stats_tmp({4}, mx::uint32, nullptr, {});
+        if (record_fast_stats_) {
+          outputs[2].set_data(mx::allocator::malloc(outputs[2].nbytes()));
+        } else {
+          fast_stats_tmp.set_data(mx::allocator::malloc(fast_stats_tmp.nbytes()));
+          encoder.add_temporary(fast_stats_tmp);
+        }
+        mx::array& fast_stats = record_fast_stats_ ? outputs[2] : fast_stats_tmp;
         q_scaled.set_data(mx::allocator::malloc(q_scaled.nbytes()));
         encoder.add_temporary(q_scaled);
         q_row_scale.set_data(mx::allocator::malloc(q_row_scale.nbytes()));
@@ -921,6 +974,7 @@ class Int8PagedPrefillNax : public mx::Primitive {
         encoder.set_output_array(out, 9);
         encoder.set_output_array(need_exact_row, 10);
         encoder.set_bytes(fast_params, 11);
+        encoder.set_output_array(fast_stats, 12);
         encoder.dispatch_threadgroups({q_blks, kKvHeads, 1}, {256, 1, 1});
 
         encoder.barrier();
@@ -989,6 +1043,7 @@ class Int8PagedPrefillNax : public mx::Primitive {
   int pv_mode_;
   bool record_pv_stats_;
   bool record_need_exact_;
+  bool record_fast_stats_;
 };
 
 class Int8NaxPrescaleProbe : public mx::Primitive {
@@ -1008,7 +1063,7 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
     const int nq = inputs[0].shape(2);
     const int nq_pad = is_prefill_ ? ((nq + 7) / 8) * 8 : 8;
     const mx::Shape scale_shape =
-        fast_mode_ ? mx::Shape{2, kKvHeads, nq_pad * 6} : mx::Shape{kKvHeads, nq_pad * 6};
+        fast_mode_ ? mx::Shape{3, kKvHeads, nq_pad * 6} : mx::Shape{kKvHeads, nq_pad * 6};
     return {scale_shape, {kQueryHeads, nq}};
   }
 
@@ -1073,7 +1128,7 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
         throw std::runtime_error("INT8 NAX fast Metal 4.0 pipelines are unavailable");
       }
       if (is_prefill_) {
-        const Int8PrefillNaxFastParams params{nq, nq_pad, 1, 0, scale_, scale_ * kLog2E};
+        const Int8PrefillNaxFastParams params{nq, nq_pad, 1, 0, scale_, scale_ * kLog2E, 0};
         const size_t q_blks = static_cast<size_t>(nq_pad / 8);
         encoder.set_compute_pipeline_state(fast->pref_prescale_q_fast);
         encoder.set_input_array(aligned[0], 0);
@@ -1085,7 +1140,7 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
         encoder.set_bytes(params, 6);
         encoder.dispatch_threadgroups({kQueryHeads, q_blks, 1}, {256, 1, 1});
       } else {
-        const Int8DecodeNaxFastParams params{nq, 1, 1, 0, scale_, scale_ * kLog2E};
+        const Int8DecodeNaxFastParams params{nq, 1, 1, 0, scale_, scale_ * kLog2E, 0};
         encoder.set_compute_pipeline_state(fast->dec_prescale_q_fast);
         encoder.set_input_array(aligned[0], 0);
         encoder.set_input_array(aligned[1], 1);
@@ -1427,7 +1482,7 @@ extern "C" int onnxrt_mlx_int8_nax_prescale_probe_fast(
     const bool pref = (is_prefill != 0);
     const int nq_pad = pref ? ((nq + 7) / 8) * 8 : 8;
     auto outs = mx::array::make_arrays(
-        {{2, kKvHeads, nq_pad * 6}, {kQueryHeads, nq}},
+        {{3, kKvHeads, nq_pad * 6}, {kQueryHeads, nq}},
         {mx::float32, mx::uint8},
         std::make_shared<Int8NaxPrescaleProbe>(execution, scale, pref, /*fast_mode=*/true),
         std::move(inputs));
@@ -1539,6 +1594,98 @@ extern "C" int onnxrt_mlx_int8_nax_fast_probe(
   (void)is_prefill;
   (void)stream;
   write_error(error, error_len, "Metal 4.0 NAX fast probe was not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" int onnxrt_mlx_int8_nax_fast_stats_probe(
+    mlx_array* out_result,
+    mlx_array* out_need_exact,
+    mlx_array* out_fast_stats,
+    const mlx_array* arrays,
+    float scale,
+    int partitions,
+    int scatter_inplace,
+    int is_prefill,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    std::vector<mx::array> inputs;
+    inputs.reserve(9);
+    for (int i = 0; i < 9; ++i) {
+      const auto& raw = *static_cast<const mx::array*>(arrays[i].ctx);
+      if (scatter_inplace != 0 && (i == 1 || i == 2)) {
+        inputs.push_back(raw);
+      } else {
+        inputs.push_back(ensure_aligned_16(raw, execution));
+      }
+    }
+    const int nq = inputs[0].shape(2);
+    const mx::Shape out_shape{nq, inputs[0].shape(1) * inputs[0].shape(3)};
+    std::vector<mx::array> outs;
+    if (is_prefill != 0) {
+      const int nq_pad = ((nq + 7) / 8) * 8;
+      outs = mx::array::make_arrays(
+          {out_shape, {kQueryHeads, nq}, {(nq_pad / 8) * kKvHeads, 3}},
+          {mx::float16, mx::uint8, mx::uint32},
+          std::make_shared<Int8PagedPrefillNax>(
+              execution,
+              scale,
+              scatter_inplace != 0,
+              /*pv_mode=*/3,
+              /*record_pv_stats=*/false,
+              /*record_need_exact=*/true,
+              /*record_fast_stats=*/true),
+          std::move(inputs));
+    } else {
+      outs = mx::array::make_arrays(
+          {out_shape, {kQueryHeads, nq}, {kKvHeads * partitions, 3}},
+          {mx::float16, mx::uint8, mx::uint32},
+          std::make_shared<Int8PagedDecodeNax>(
+              execution,
+              scale,
+              partitions,
+              scatter_inplace != 0,
+              /*pv_mode=*/3,
+              /*record_pv_stats=*/false,
+              /*record_need_exact=*/true,
+              /*record_fast_stats=*/true),
+          std::move(inputs));
+    }
+    if (out_result->ctx) {
+      *static_cast<mx::array*>(out_result->ctx) = std::move(outs[0]);
+    } else {
+      out_result->ctx = new mx::array(std::move(outs[0]));
+    }
+    if (out_need_exact->ctx) {
+      *static_cast<mx::array*>(out_need_exact->ctx) = std::move(outs[1]);
+    } else {
+      out_need_exact->ctx = new mx::array(std::move(outs[1]));
+    }
+    if (out_fast_stats->ctx) {
+      *static_cast<mx::array*>(out_fast_stats->ctx) = std::move(outs[2]);
+    } else {
+      out_fast_stats->ctx = new mx::array(std::move(outs[2]));
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)out_result;
+  (void)out_need_exact;
+  (void)out_fast_stats;
+  (void)arrays;
+  (void)scale;
+  (void)partitions;
+  (void)scatter_inplace;
+  (void)is_prefill;
+  (void)stream;
+  write_error(error, error_len, "Metal 4.0 NAX fast stats probe was not compiled into this build");
   return 1;
 #endif
 }

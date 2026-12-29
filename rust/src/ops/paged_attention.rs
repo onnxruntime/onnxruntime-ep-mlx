@@ -2948,6 +2948,21 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 
     #[cfg(test)]
+    fn onnxrt_mlx_int8_nax_fast_stats_probe(
+        out_result: *mut mlx::mlx_array,
+        out_need_exact: *mut mlx::mlx_array,
+        out_fast_stats: *mut mlx::mlx_array,
+        arrays: *const mlx::mlx_array,
+        scale: f32,
+        partitions: std::ffi::c_int,
+        scatter_inplace: std::ffi::c_int,
+        is_prefill: std::ffi::c_int,
+        stream: mlx::mlx_stream,
+        error: *mut std::ffi::c_char,
+        error_len: usize,
+    ) -> std::ffi::c_int;
+
+    #[cfg(test)]
     fn onnxrt_mlx_int8_nax_set_force_fast_load_failure(enable: std::ffi::c_int);
 }
 
@@ -3880,9 +3895,10 @@ mod tests {
         TEST_INT8_NAX_PREFILL_DISPATCHES, c_error_string, f16_bits_to_f32, int8_attention,
         int8_gather_sdpa_safe, int8_nax_decode_parts, int8_scales_nax_mode,
         onnxrt_mlx_architecture_supports_nax, onnxrt_mlx_int8_nax_fast_probe,
-        onnxrt_mlx_int8_nax_prescale_probe, onnxrt_mlx_int8_nax_prescale_probe_fast,
-        onnxrt_mlx_int8_nax_pv_stats_probe, onnxrt_mlx_int8_nax_set_force_fast_load_failure,
-        partitions, prepare_nax_inputs, supports_metal4_nax,
+        onnxrt_mlx_int8_nax_fast_stats_probe, onnxrt_mlx_int8_nax_prescale_probe,
+        onnxrt_mlx_int8_nax_prescale_probe_fast, onnxrt_mlx_int8_nax_pv_stats_probe,
+        onnxrt_mlx_int8_nax_set_force_fast_load_failure, partitions, prepare_nax_inputs,
+        supports_metal4_nax,
     };
     use crate::engine::{Plan, TranslationContext};
     use crate::mlx::{self as mlx_wrap, Array, VectorArray};
@@ -11153,6 +11169,99 @@ mod tests {
         (out_vec, need_exact_rows)
     }
 
+    #[derive(Debug, Default, Clone, Copy)]
+    struct FastTileStats {
+        total_tiles: u64,
+        qk2_tiles: u64,
+        pv2_tiles: u64,
+    }
+
+    fn probe_nax_fast_stats(
+        ctx: &mut TranslationContext,
+        arrays: &[mlx::mlx_array; 9],
+        nq: i32,
+        scale: f32,
+        partitions: i32,
+        scatter_inplace: bool,
+        is_prefill: bool,
+    ) -> (Vec<f32>, usize, FastTileStats) {
+        let inputs = prepare_nax_inputs(ctx, arrays, scatter_inplace).expect("prepare_nax_inputs");
+        let mut out_arr = unsafe { mlx::mlx_array_new() };
+        let mut need_exact = unsafe { mlx::mlx_array_new() };
+        let mut fast_stats = unsafe { mlx::mlx_array_new() };
+        let mut err = [0 as std::ffi::c_char; 512];
+        let rc = unsafe {
+            onnxrt_mlx_int8_nax_fast_stats_probe(
+                &mut out_arr,
+                &mut need_exact,
+                &mut fast_stats,
+                inputs.as_ptr(),
+                scale,
+                partitions,
+                i32::from(scatter_inplace),
+                i32::from(is_prefill),
+                ctx.stream(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "onnxrt_mlx_int8_nax_fast_stats_probe failed: {}",
+            c_error_string(&err)
+        );
+        let out_f32 = ctx
+            .astype(out_arr, mlx::mlx_dtype__MLX_FLOAT32)
+            .expect("cast fast stats out f32");
+        let out_c = ctx.contiguous(out_f32).expect("contiguous fast stats out");
+        let ne_c = ctx
+            .contiguous(need_exact)
+            .expect("contiguous fast stats need_exact");
+        let st_c = ctx
+            .contiguous(fast_stats)
+            .expect("contiguous fast stats counters");
+        let mut vec = VectorArray::new();
+        vec.append(out_c);
+        vec.append(ne_c);
+        vec.append(st_c);
+        mlx_wrap::eval(&vec).expect("eval fast stats probe");
+
+        let out_len = (nq * INT8_HEADS * INT8_HEAD) as usize;
+        let out_ptr = unsafe { mlx::mlx_array_data_float32(out_c) };
+        assert!(!out_ptr.is_null());
+        let out_vec = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+
+        let ne_ptr = unsafe { mlx::mlx_array_data_uint8(ne_c) };
+        assert!(!ne_ptr.is_null());
+        let ne_raw = unsafe { std::slice::from_raw_parts(ne_ptr, (INT8_HEADS * nq) as usize) };
+        let need_exact_rows = ne_raw.iter().filter(|&&f| f != 0).count();
+
+        let st_len = unsafe { mlx::mlx_array_size(st_c) };
+        assert_eq!(st_len % 3, 0, "fast_stats length must be a multiple of 3");
+        let st_ptr = unsafe { mlx::mlx_array_data_uint32(st_c) };
+        assert!(!st_ptr.is_null());
+        let st_raw = unsafe { std::slice::from_raw_parts(st_ptr, st_len) };
+        let (chunks, remainder) = st_raw.as_chunks::<3>();
+        assert!(
+            remainder.is_empty(),
+            "fast_stats length must be a multiple of 3"
+        );
+        let mut stats = FastTileStats::default();
+        for &[total, qk2, pv2] in chunks {
+            stats.total_tiles += u64::from(total);
+            stats.qk2_tiles += u64::from(qk2);
+            stats.pv2_tiles += u64::from(pv2);
+        }
+
+        unsafe {
+            mlx::mlx_array_free(out_arr);
+            mlx::mlx_array_free(need_exact);
+            mlx::mlx_array_free(fast_stats);
+        }
+        (out_vec, need_exact_rows, stats)
+    }
+
     #[test]
     fn int8_nax_fast_env_toggle_and_decode_parts() {
         // Default (unset session option and unset env): single-pass fast path is ON.
@@ -12156,6 +12265,200 @@ mod tests {
             let actual_ep = eval_output_row_major_f32(&mut ctx, out, case.nq);
             assert_matches_oracle(&actual_ep, &expected, 1e-2, label);
             verify_inplace_scatter(&case, arrays_ep[1], arrays_ep[2]);
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_dynamic_tile_skip_preserves_single_plane_throughput() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("1")),
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let h = INT8_HEADS as usize;
+        let d = INT8_HEAD as usize;
+
+        // Structural performance-regression guard for Qwen3.8 sparse long-context regimes:
+        //   - High value scale (`vs_hi = 0.35 > 0.075`) arms 2-plane PV (`need_pv2 = true`).
+        //   - Large query/key-scale product arms 2-plane QK (`q_qk_expm1 > 0`).
+        //   - Attention is sparse across 32 tiles (4096 past tokens): an attention sink at tile 0
+        //     dominates softmax mass while the remaining 31 cold tiles sit ~12 log2 units lower.
+        // Dynamic per-tile QK2 and PV2 must skip almost all cold tiles (<25% of total tiles) while
+        // keeping `need_exact_rows == 0` and matching the FP64 oracle. Reverting to unconditional
+        // 2-plane QK or PV raises the ratio to 100% and fails this test.
+        for &(label, nq, past, parts, is_prefill) in &[
+            ("fast_dyn_skip_pref64_4k", 64i32, 4096i32, 1i32, true),
+            ("fast_dyn_skip_dec8_4k_p1", 8, 4096, 1, false),
+            ("fast_dyn_skip_dec1_4k_p1", 1, 4096, 1, false),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 7601 + nq as u64);
+            case.scale = 1.0 / (d as f32).sqrt();
+            // Arm both 2-plane PV (vs_hi = 0.35 > 0.075) and 2-plane QK (qk_err_bound ~ 0.04,
+            // well within <= 0.5 so q_qk_expm1 is finite and positive).
+            for kh in 0..kv {
+                for c in 0..d {
+                    case.key_scales[kh * d + c] = if c == 0 { 0.25 } else { 0.04 };
+                    case.value_scales[kh * d + c] = if c == 0 { 0.35 } else { 0.025 };
+                }
+            }
+            // Give channel 0 a dominant query weight (~42.0) and non-trivial secondary channels
+            // (~0.4) so FP16 prescale rounding exceeds 0.002/0.35 (arming QK2) without overflowing.
+            for qh in 0..h {
+                for qi in 0..nq as usize {
+                    let row = (qh * nq as usize + qi) * d;
+                    case.query_f32[row] = 42.0;
+                    for c in 1..d {
+                        case.query_f32[row + c] = if (c + qi) % 2 == 0 { 0.35 } else { -0.35 };
+                    }
+                }
+            }
+            // Tile 0 holds a sparse hot pair (sink at t=0 with k[0]=127 and non-dyadic runner-up
+            // at t=1 with k[0]=126, delta ~0.95 log2) so tile 0 arms and triggers BOTH QK2 and PV2.
+            // Tiles 1..31 sit at k[0]=103 (~22.7 log2 below sink: normal non-underflowing FP16
+            // probs ~1.5e-4, ~0.06% total background mass), so dynamic QK2 and PV2 must skip them.
+            for t in 0..case.past as usize {
+                let page = case.table[t / INT8_BLOCK as usize] as usize;
+                let off = t % INT8_BLOCK as usize;
+                for kh in 0..kv {
+                    let base = ((page * INT8_BLOCK as usize + off) * kv + kh) * d;
+                    case.keys[base] = match t {
+                        0 => 127,
+                        1 => 126,
+                        _ => 103,
+                    };
+                }
+            }
+            for r in 0..nq as usize {
+                for kh in 0..kv {
+                    let base = (r * kv + kh) * d;
+                    case.new_key[base] = 103;
+                }
+            }
+
+            let expected = case.reference_fp64();
+            let max_expected = expected
+                .iter()
+                .copied()
+                .map(f32::abs)
+                .fold(0.0f32, f32::max);
+            let arrays = case.build_arrays(&mut ctx);
+            let (actual, need_exact_rows, stats) = probe_nax_fast_stats(
+                &mut ctx, &arrays, case.nq, case.scale, parts, false, is_prefill,
+            );
+            assert_eq!(
+                need_exact_rows, 0,
+                "{label}: realistic Qwen3.8 sparse regime must stay on fast path (stats={stats:?})"
+            );
+            assert_matches_oracle(&actual, &expected, 2.5e-2 + 5e-3 * max_expected, label);
+            assert!(
+                stats.total_tiles >= 32,
+                "{label}: expected >= 32 tiles to exercise dynamic skip, got {stats:?}"
+            );
+            assert!(
+                stats.qk2_tiles > 0 && stats.qk2_tiles * 4 <= stats.total_tiles,
+                "{label}: QK2 regression — expected 0 < qk2_tiles <= 25% of total_tiles, got {stats:?}"
+            );
+            assert!(
+                stats.pv2_tiles > 0 && stats.pv2_tiles * 4 <= stats.total_tiles,
+                "{label}: PV2 regression — expected 0 < pv2_tiles <= 25% of total_tiles, got {stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn int8_nax_fast_dynamic_tile_escalation_triggers_when_precision_requires_it() {
+        let _guard = EnvGuard::set(&[
+            ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("1")),
+            ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+            ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+        ]);
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let kv = INT8_KV_HEADS as usize;
+        let h = INT8_HEADS as usize;
+        let d = INT8_HEAD as usize;
+
+        // Proves both dynamic per-tile gates actually escalate (non-zero qk2_tiles / pv2_tiles)
+        // and preserve FP64 parity when hot tiles carry precision-sensitive logits/probabilities.
+        for &(label, nq, is_prefill) in &[
+            ("fast_dyn_escalate_dec8", 8i32, false),
+            ("fast_dyn_escalate_pref16", 16, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, 512, 7701 + nq as u64);
+            case.scale = 1.0 / (d as f32).sqrt();
+            case.key_scales.fill(0.35);
+            case.value_scales.fill(0.5);
+            case.query_f32.fill(0.0);
+            case.keys.fill(0);
+            case.values.fill(0);
+            case.new_key.fill(0);
+            case.new_value.fill(0);
+            // Hot-tile QK tie + opposing V with non-dyadic Q residuals and non-power-of-two probs
+            // so BOTH QK2 and PV2 are needed on hot tiles while staying strictly on the fast path
+            // (`need_exact_rows == 0`).
+            for qh in 0..h {
+                for qi in 0..nq as usize {
+                    let row = (qh * nq as usize + qi) * d;
+                    case.query_f32[row] = 64.0;
+                    for c in 1..16 {
+                        case.query_f32[row + c] = 0.3;
+                    }
+                }
+            }
+            for t in 0..case.past as usize {
+                let page = case.table[t / INT8_BLOCK as usize] as usize;
+                let off = t % INT8_BLOCK as usize;
+                for kh in 0..kv {
+                    let base = ((page * INT8_BLOCK as usize + off) * kv + kh) * d;
+                    // All tokens tie on channel 0 and split slightly on channel 1 (non-power-of-two
+                    // probs) with alternating opposing V so 1-plane QK and 1-plane PV both fail
+                    // their tile budgets and trigger dynamic 2-plane escalation.
+                    case.keys[base] = 64;
+                    case.keys[base + 1] = if t % 2 == 0 { 20 } else { -20 };
+                    case.values[base] = if t % 2 == 0 { 127 } else { -127 };
+                    case.values[base + 1] = 127;
+                }
+            }
+            let expected = case.reference_fp64();
+            let arrays = case.build_arrays(&mut ctx);
+            let (actual, need_exact_rows, stats) =
+                probe_nax_fast_stats(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
+            assert_eq!(
+                need_exact_rows, 0,
+                "{label}: dynamic 2-plane escalation must resolve without exact-DF fallback ({stats:?})"
+            );
+            assert!(
+                stats.qk2_tiles > 0,
+                "{label}: expected dynamic QK2 gate to escalate on hot tie tiles, got {stats:?}"
+            );
+            assert!(
+                stats.pv2_tiles > 0,
+                "{label}: expected dynamic PV2 gate to escalate on high-vs non-dyadic tiles, got {stats:?}"
+            );
+            assert_matches_oracle(&actual, &expected, 2e-2, label);
         }
     }
 
