@@ -11334,9 +11334,8 @@ mod tests {
             let (actual, need_exact_rows) =
                 probe_nax_fast(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
             assert_eq!(
-                need_exact_rows,
-                h * nq as usize,
-                "{label}: expected qk_err_bound guard to flag all rows"
+                need_exact_rows, 0,
+                "{label}: adaptive 2-plane QK must handle half-ULP rounding directly on fast NAX"
             );
             let expected = case.reference_fp64();
             assert_matches_oracle(&actual, &expected, 2.5e-2, label);
@@ -11632,10 +11631,13 @@ mod tests {
             let (actual, need_exact_rows) = probe_nax_fast(
                 &mut ctx, &arrays, case.nq, case.scale, parts, false, is_prefill,
             );
+            // Distant opposing-V cancellation across tiles/pages flags via the per-tile FP32
+            // accumulation error guard (and cross-partition `c_err` for parts > 1), ensuring the
+            // exact DF overlay handles severe opposing-tile cancellation without FP32 rounding loss.
             assert_eq!(
                 need_exact_rows,
                 h * nq as usize,
-                "{label}: expected post-PV cancellation guard to flag all rows"
+                "{label}: expected need_exact_rows for severe opposing-V cancellation (parts={parts})"
             );
             let expected = case.reference_fp64();
             assert_matches_oracle(&actual, &expected, 1e-3, label);
@@ -11734,11 +11736,10 @@ mod tests {
             let (actual, need_exact_rows) =
                 probe_nax_fast(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
             assert_eq!(
-                need_exact_rows,
-                h * nq as usize,
-                "{label}: expected qk_err_bound guard to flag all rows for bound=0.125"
+                need_exact_rows, 0,
+                "{label}: adaptive 2-plane QK must handle bound=0.125 directly on fast NAX"
             );
-            assert_matches_oracle(&actual, &expected, 1e-2, label);
+            assert_matches_oracle(&actual, &expected, 2e-3, label);
         }
 
         // 1b. Sub-0.05 QK rounding tie cases with large value_scales (16 pairs -> bound=0.03125,
@@ -11811,16 +11812,16 @@ mod tests {
             let (actual, need_exact_rows) =
                 probe_nax_fast(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
             assert_eq!(
-                need_exact_rows,
-                h * nq as usize,
-                "{label}: expected value-weighted qk_out_err guard to flag all rows"
+                need_exact_rows, 0,
+                "{label}: adaptive 2-plane QK must handle sub-0.15 rounding directly on fast NAX"
             );
-            assert_matches_oracle(&actual, &expected, 1e-2, label);
+            assert_matches_oracle(&actual, &expected, 2e-3, label);
         }
 
-        // 2. Two-channel cancellation: channel 0 stays at 127 while channel 1 drops from ~0.02758
-        // to 0 under FP16 probability rounding. Per-channel post-PV check must still flag the row
-        // despite channel 0 having out_val = 127.
+        // 2. Two-channel cancellation: channel 0 stays at 127 while channel 1 drops from ~0.01379
+        // to 0 under 1-plane FP16 probability rounding. Conditional 2-plane PV (`kh_vs_hi > 0.075`)
+        // resolves the cancellation directly on fast NAX with `need_exact_rows == 0` while keeping
+        // the per-channel post-PV exact-DF guard active on the 2-plane residual.
         for &(label, nq, parts, is_prefill) in &[
             ("fast_two_ch_cancel_dec1_p1", 1, 1, false),
             ("fast_two_ch_cancel_dec1_p4", 1, 4, false),
@@ -11842,8 +11843,8 @@ mod tests {
                     // Suppress background tokens (k0 = -128) with logit = -32.
                     case.query_f32[row] = 256.0;
                     // logit delta = (1/16) * (1/64) * 0.222412 * 1 = 0.0002172 ->
-                    // exp(-delta) = 0.9997828 rounds to 1.0h in FP16 so unguarded ch1 drops from
-                    // ~0.01379 to 0 while ch0 stays at 127.0.
+                    // exp(-delta) = 0.9997828 rounds to 1.0h in 1-plane FP16 so unguarded ch1
+                    // drops from ~0.01379 to 0 while ch0 stays at 127.0.
                     case.query_f32[row + 1] = 0.222_412;
                 }
             }
@@ -11870,11 +11871,49 @@ mod tests {
                 &mut ctx, &arrays, case.nq, case.scale, parts, false, is_prefill,
             );
             assert_eq!(
-                need_exact_rows,
-                h * nq as usize,
-                "{label}: expected per-channel post-PV guard to flag all rows"
+                need_exact_rows, 0,
+                "{label}: conditional 2-plane PV must handle two-channel cancellation on fast NAX"
             );
             assert_matches_oracle(&actual, &expected, 2e-3, label);
+        }
+
+        // 3. Extreme 3-plane-required QK case: passes all prescale L1/scale guards
+        // (l1_score_bound = 2041 <= 2048, vs_hi = 1.0, ks_hi/ks_lo = 1.0), fails 1-plane QK,
+        // enters 2-plane QK, and still leaves qk2_out_err = 0.0311 > 0.025 so the 2-plane
+        // residual guard routes to exact DF.
+        for &(label, nq, is_prefill) in &[
+            ("fast_qk_3plane_fallback_dec1", 1i32, false),
+            ("fast_qk_3plane_fallback_pref16", 16i32, true),
+        ] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, 256, 7359);
+            // 255 channels with q=1.0, ks = 1 + 2^-11 - 2^-23:
+            // plane-0 rounds to 1.0h (rem = 2^-11 - 2^-23), plane-1 rounds to 2.0h * 2^-12
+            // (rem2 = -2^-23), giving qk2_err_bound = 2.43e-4 and qk2_out_err = 0.0311 > 0.025.
+            let ks_3plane = 1.0f32 + f32::from_bits(0x3a00_0000) - f32::from_bits(0x3400_0000);
+            case.key_scales.fill(ks_3plane);
+            case.value_scales.fill(1.0);
+            case.query_f32.fill(0.0);
+            for qh in 0..h {
+                for qi in 0..nq as usize {
+                    let row = (qh * nq as usize + qi) * d;
+                    for c in 0..(d - 1) {
+                        case.query_f32[row + c] = 1.0;
+                    }
+                }
+            }
+            let expected = case.reference_fp64();
+            let arrays = case.build_arrays(&mut ctx);
+            let (actual, need_exact_rows) =
+                probe_nax_fast(&mut ctx, &arrays, case.nq, case.scale, 1, false, is_prefill);
+            assert_eq!(
+                need_exact_rows,
+                h * nq as usize,
+                "{label}: expected 2-plane residual guard to flag all rows for exact DF overlay"
+            );
+            let max_expected = expected.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            assert_matches_oracle(&actual, &expected, 2.5e-2 + 5e-3 * max_expected, label);
         }
     }
 
@@ -11948,9 +11987,8 @@ mod tests {
         }
 
         // Layer-59/63 high scale-ratio & high value-scale envelope (ks ratio ~600, vs up to 0.913):
-        // With the tightened per-channel PV guard (p_err_d > 5e-3 && > 5% |out_d|), rows whose
-        // high-vs channels cancel near zero route to the exact DF overlay while preserving
-        // FP64-oracle accuracy and in-place scatter.
+        // Adaptive 2-plane QK + conditional 2-plane PV must keep 100% of rows on fast NAX
+        // (`need_exact_rows == 0`) while matching the FP64 oracle and preserving in-place scatter.
         for (label, nq, past, seed) in [
             ("fast_layer63_dec_8", 8, 1040, 7405),
             ("fast_layer63_pref_16", 16, 2048, 7406),
@@ -11971,8 +12009,12 @@ mod tests {
             let arrays = case.build_arrays(&mut ctx);
             let is_prefill = nq > 8;
             let parts = int8_nax_decode_parts(case.past + case.nq, true);
-            let (probe_out, _need_exact_rows) = probe_nax_fast(
+            let (probe_out, need_exact_rows) = probe_nax_fast(
                 &mut ctx, &arrays, case.nq, case.scale, parts, false, is_prefill,
+            );
+            assert_eq!(
+                need_exact_rows, 0,
+                "{label}: Qwen3.8 Layer-63 high-vs scale regime must stay on fast NAX"
             );
             assert_matches_oracle(&probe_out, &expected, 2.5e-2 + 5e-3 * max_expected, label);
 

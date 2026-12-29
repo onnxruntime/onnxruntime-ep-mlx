@@ -524,8 +524,8 @@ class Int8PagedDecodeNax : public mx::Primitive {
       if (const auto* fast = try_load_nax_fast_pipelines(device)) {
         const Int8DecodeNaxFastParams fast_params{
             nq, table_width, partitions_, scatter_inplace_ ? 1 : 0, scale_, scale_ * kLog2E};
-        mx::array q_scaled({kKvHeads, 48, kHeadDim}, mx::float16, nullptr, {});
-        mx::array q_row_scale({kKvHeads, 48}, mx::float32, nullptr, {});
+        mx::array q_scaled({2, kKvHeads, 48, kHeadDim}, mx::float16, nullptr, {});
+        mx::array q_row_scale({2, kKvHeads, 48}, mx::float32, nullptr, {});
         mx::array partials({kQueryHeads, nq, partitions_, kHeadDim}, mx::float32, nullptr, {});
         mx::array sums({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
         mx::array maxima({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
@@ -576,7 +576,8 @@ class Int8PagedDecodeNax : public mx::Primitive {
         encoder.set_output_array(maxima, 10);
         encoder.set_output_array(partial_underflow, 11);
         encoder.set_output_array(partial_prob_err, 12);
-        encoder.set_bytes(fast_params, 13);
+        encoder.set_input_array(aligned[8], 13);
+        encoder.set_bytes(fast_params, 14);
         encoder.dispatch_threadgroups({kKvHeads, 1, static_cast<size_t>(partitions_)}, {256, 1, 1});
 
         encoder.set_compute_pipeline_state(fast->dec_reduce_fast);
@@ -887,8 +888,8 @@ class Int8PagedPrefillNax : public mx::Primitive {
       if (const auto* fast = try_load_nax_fast_pipelines(device)) {
         const Int8PrefillNaxFastParams fast_params{
             nq, nq_pad, table_width, scatter_inplace_ ? 1 : 0, scale_, scale_ * kLog2E};
-        mx::array q_scaled({kKvHeads, nq_pad * 6, kHeadDim}, mx::float16, nullptr, {});
-        mx::array q_row_scale({kKvHeads, nq_pad * 6}, mx::float32, nullptr, {});
+        mx::array q_scaled({2, kKvHeads, nq_pad * 6, kHeadDim}, mx::float16, nullptr, {});
+        mx::array q_row_scale({2, kKvHeads, nq_pad * 6}, mx::float32, nullptr, {});
         q_scaled.set_data(mx::allocator::malloc(q_scaled.nbytes()));
         encoder.add_temporary(q_scaled);
         q_row_scale.set_data(mx::allocator::malloc(q_row_scale.nbytes()));
@@ -1006,7 +1007,9 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
   std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
     const int nq = inputs[0].shape(2);
     const int nq_pad = is_prefill_ ? ((nq + 7) / 8) * 8 : 8;
-    return {{kKvHeads, nq_pad * 6}, {kQueryHeads, nq}};
+    const mx::Shape scale_shape =
+        fast_mode_ ? mx::Shape{2, kKvHeads, nq_pad * 6} : mx::Shape{kKvHeads, nq_pad * 6};
+    return {scale_shape, {kQueryHeads, nq}};
   }
 
   void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
@@ -1056,7 +1059,7 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
 
     const int nq_pad = is_prefill_ ? ((nq + 7) / 8) * 8 : 8;
     mx::array q_scaled(
-        fast_mode_ ? mx::Shape{kKvHeads, nq_pad * 6, kHeadDim}
+        fast_mode_ ? mx::Shape{2, kKvHeads, nq_pad * 6, kHeadDim}
                    : mx::Shape{3, kKvHeads, nq_pad * 6, kHeadDim},
         mx::float16,
         nullptr,
@@ -1424,7 +1427,7 @@ extern "C" int onnxrt_mlx_int8_nax_prescale_probe_fast(
     const bool pref = (is_prefill != 0);
     const int nq_pad = pref ? ((nq + 7) / 8) * 8 : 8;
     auto outs = mx::array::make_arrays(
-        {{kKvHeads, nq_pad * 6}, {kQueryHeads, nq}},
+        {{2, kKvHeads, nq_pad * 6}, {kQueryHeads, nq}},
         {mx::float32, mx::uint8},
         std::make_shared<Int8NaxPrescaleProbe>(execution, scale, pref, /*fast_mode=*/true),
         std::move(inputs));
