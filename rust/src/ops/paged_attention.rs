@@ -2963,6 +2963,17 @@ unsafe extern "C" {
     ) -> std::ffi::c_int;
 
     #[cfg(test)]
+    fn onnxrt_mlx_int8_nax_fast_occupancy_probe(
+        stream: mlx::mlx_stream,
+        out_dec_max_threads: *mut u32,
+        out_dec_static_tg_bytes: *mut u32,
+        out_pref_max_threads: *mut u32,
+        out_pref_static_tg_bytes: *mut u32,
+        error: *mut std::ffi::c_char,
+        error_len: usize,
+    ) -> std::ffi::c_int;
+
+    #[cfg(test)]
     fn onnxrt_mlx_int8_nax_set_force_fast_load_failure(enable: std::ffi::c_int);
 }
 
@@ -3894,11 +3905,11 @@ mod tests {
         TEST_INT8_GATHER_DISPATCHES, TEST_INT8_NAX_DECODE_DISPATCHES,
         TEST_INT8_NAX_PREFILL_DISPATCHES, c_error_string, f16_bits_to_f32, int8_attention,
         int8_gather_sdpa_safe, int8_nax_decode_parts, int8_scales_nax_mode,
-        onnxrt_mlx_architecture_supports_nax, onnxrt_mlx_int8_nax_fast_probe,
-        onnxrt_mlx_int8_nax_fast_stats_probe, onnxrt_mlx_int8_nax_prescale_probe,
-        onnxrt_mlx_int8_nax_prescale_probe_fast, onnxrt_mlx_int8_nax_pv_stats_probe,
-        onnxrt_mlx_int8_nax_set_force_fast_load_failure, partitions, prepare_nax_inputs,
-        supports_metal4_nax,
+        onnxrt_mlx_architecture_supports_nax, onnxrt_mlx_int8_nax_fast_occupancy_probe,
+        onnxrt_mlx_int8_nax_fast_probe, onnxrt_mlx_int8_nax_fast_stats_probe,
+        onnxrt_mlx_int8_nax_prescale_probe, onnxrt_mlx_int8_nax_prescale_probe_fast,
+        onnxrt_mlx_int8_nax_pv_stats_probe, onnxrt_mlx_int8_nax_set_force_fast_load_failure,
+        partitions, prepare_nax_inputs, supports_metal4_nax,
     };
     use crate::engine::{Plan, TranslationContext};
     use crate::mlx::{self as mlx_wrap, Array, VectorArray};
@@ -12460,6 +12471,183 @@ mod tests {
             );
             assert_matches_oracle(&actual, &expected, 2e-2, label);
         }
+    }
+
+    #[test]
+    fn int8_nax_fast_pipeline_occupancy_and_tg_memory_guard() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        let mut plan = Plan::new(Vec::new());
+        let ctx = make_gpu_ctx(&mut plan, &stream);
+        if !require_nax_or_skip(&ctx) {
+            return;
+        }
+        let mut dec_max_threads = 0u32;
+        let mut dec_static_tg = 0u32;
+        let mut pref_max_threads = 0u32;
+        let mut pref_static_tg = 0u32;
+        let mut err = [0 as std::ffi::c_char; 512];
+        let rc = unsafe {
+            onnxrt_mlx_int8_nax_fast_occupancy_probe(
+                ctx.stream(),
+                &mut dec_max_threads,
+                &mut dec_static_tg,
+                &mut pref_max_threads,
+                &mut pref_static_tg,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "onnxrt_mlx_int8_nax_fast_occupancy_probe failed: {}",
+            c_error_string(&err)
+        );
+        // Permanent regression guard: keep both NAX fast kernels within a single 8-simdgroup
+        // threadgroup occupancy envelope (>= 256 max threads/TG, <= 28 KiB static TG memory) so
+        // future changes cannot reintroduce duplicated matmul2d register spills or TG bloat.
+        assert!(
+            dec_max_threads >= 256,
+            "decode fast PSO occupancy regressed: max_threads={dec_max_threads} < 256"
+        );
+        assert!(
+            pref_max_threads >= 256,
+            "prefill fast PSO occupancy regressed: max_threads={pref_max_threads} < 256"
+        );
+        assert!(
+            dec_static_tg <= 28672,
+            "decode fast PSO static TG memory regressed: {dec_static_tg} > 28672 bytes"
+        );
+        assert!(
+            pref_static_tg <= 28672,
+            "prefill fast PSO static TG memory regressed: {pref_static_tg} > 28672 bytes"
+        );
+    }
+
+    #[test]
+    fn int8_nax_fast_qwen38_regime_no_fallback_and_speedup_guard() {
+        let Some(stream) = require_gpu_stream_or_skip() else {
+            return;
+        };
+        {
+            let mut plan = Plan::new(Vec::new());
+            let ctx = make_gpu_ctx(&mut plan, &stream);
+            if !require_nax_or_skip(&ctx) {
+                return;
+            }
+        }
+        let d = INT8_HEAD as usize;
+        let scale = 1.0 / (d as f32).sqrt();
+
+        // 1. Verify realistic Qwen3.8 distributed-attention regimes (both L00-L06 low-vs where
+        //    vs <= 0.075 and L07-L15 mid-vs where vs > 0.075) stay strictly on the fast path
+        //    (`need_exact_rows == 0`) with FP64 parity.
+        for &(label, nq, past, vs_val, is_prefill) in &[
+            ("qwen38_low_vs_dec8", 8i32, 4096i32, 0.035f32, false),
+            ("qwen38_mid_vs_dec8", 8, 4096, 0.22, false),
+            ("qwen38_low_vs_pref64", 64, 2048, 0.035, true),
+            ("qwen38_mid_vs_pref64", 64, 2048, 0.22, true),
+        ] {
+            let _guard = EnvGuard::set(&[
+                ("ONNXRUNTIME_EP_MLX_INT8_NAX_FAST", Some("1")),
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case =
+                Int8Case::new(nq, past, 8801 + (nq as u64) * 31 + (vs_val * 1000.0) as u64);
+            case.scale = scale;
+            case.key_scales.fill(0.08);
+            case.value_scales.fill(vs_val);
+            let expected = case.reference_fp64();
+            let max_expected = expected.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let arrays = case.build_arrays(&mut ctx);
+            let parts = if is_prefill {
+                1
+            } else {
+                int8_nax_decode_parts(past + nq, true)
+            };
+            let (actual, need_exact_rows, stats) = probe_nax_fast_stats(
+                &mut ctx, &arrays, case.nq, case.scale, parts, false, is_prefill,
+            );
+            assert_eq!(
+                need_exact_rows, 0,
+                "{label}: normal Qwen3.8 distributed regime must not fall back to exact-DF ({stats:?})"
+            );
+            assert_matches_oracle(&actual, &expected, 2.5e-2 + 5e-3 * max_expected, label);
+        }
+
+        // 2. Permanent GPU latency/speedup regression guard: on realistic long-context decode
+        //    (nq=8, past=16384) and prefill (nq=1024, past=4096) in the Qwen3.8 regime, the fast
+        //    path (`FAST=1`) must remain strictly faster than compensated 2-plane NAX (`FAST=0`).
+        let bench_mode = |nq: i32, past: i32, vs_val: f32, fast: bool| -> f64 {
+            let _guard = EnvGuard::set(&[
+                (
+                    "ONNXRUNTIME_EP_MLX_INT8_NAX_FAST",
+                    Some(if fast { "1" } else { "0" }),
+                ),
+                ("ONNXRUNTIME_EP_MLX_INT8_DECODE_NAX", None),
+                ("ONNXRUNTIME_EP_MLX_INT8_PREFILL_NAX", None),
+                ("ONNXRUNTIME_EP_MLX_INT8_DEC_PARTS", None),
+            ]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = make_gpu_ctx(&mut plan, &stream);
+            let mut case = Int8Case::new(nq, past, 9901 + nq as u64);
+            case.scale = scale;
+            case.key_scales.fill(0.08);
+            case.value_scales.fill(vs_val);
+            let arrays = case.build_arrays(&mut ctx);
+            let run_once = |ctx: &mut TranslationContext| {
+                let (out, _scattered) =
+                    int8_attention(ctx, &arrays, nq, past + nq, scale, false).unwrap();
+                unsafe {
+                    mlx::mlx_array_eval(out);
+                }
+            };
+            TEST_INT8_NAX_DECODE_DISPATCHES.with(|c| c.set(0));
+            TEST_INT8_NAX_PREFILL_DISPATCHES.with(|c| c.set(0));
+            // Warmup GPU clocks & pipeline caches.
+            for _ in 0..3 {
+                run_once(&mut ctx);
+            }
+            if nq > 8 {
+                assert!(
+                    TEST_INT8_NAX_PREFILL_DISPATCHES.with(|c| c.get()) >= 3,
+                    "expected NAX prefill dispatch for nq={nq}, past={past}"
+                );
+            } else {
+                assert!(
+                    TEST_INT8_NAX_DECODE_DISPATCHES.with(|c| c.get()) >= 3,
+                    "expected NAX decode dispatch for nq={nq}, past={past}"
+                );
+            }
+            let mut samples = Vec::with_capacity(9);
+            for _ in 0..9 {
+                let t0 = std::time::Instant::now();
+                run_once(&mut ctx);
+                samples.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            samples.sort_by(|a, b| a.total_cmp(b));
+            samples[samples.len() / 2]
+        };
+
+        // Low-vs decode (nq=8, past=16384) and prefill (nq=1024, past=4096)
+        let dec_comp_ms = bench_mode(8, 16384, 0.035, false);
+        let dec_fast_ms = bench_mode(8, 16384, 0.035, true);
+        assert!(
+            dec_fast_ms * 1.15 <= dec_comp_ms,
+            "decode fast-path speedup regressed: fast={dec_fast_ms:.3} ms vs compensated={dec_comp_ms:.3} ms"
+        );
+
+        let pref_comp_ms = bench_mode(1024, 4096, 0.035, false);
+        let pref_fast_ms = bench_mode(1024, 4096, 0.035, true);
+        assert!(
+            pref_fast_ms * 1.15 <= pref_comp_ms,
+            "prefill fast-path speedup regressed: fast={pref_fast_ms:.3} ms vs compensated={pref_comp_ms:.3} ms"
+        );
     }
 
     #[test]

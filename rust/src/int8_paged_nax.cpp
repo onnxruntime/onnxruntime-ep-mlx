@@ -1690,6 +1690,55 @@ extern "C" int onnxrt_mlx_int8_nax_fast_stats_probe(
 #endif
 }
 
+extern "C" int onnxrt_mlx_int8_nax_fast_occupancy_probe(
+    mlx_stream stream,
+    uint32_t* out_dec_max_threads,
+    uint32_t* out_dec_static_tg_bytes,
+    uint32_t* out_pref_max_threads,
+    uint32_t* out_pref_static_tg_bytes,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    auto& device = mx::metal::device(execution.device);
+    const auto* fast = try_load_nax_fast_pipelines(device);
+    if (!fast || !fast->dec_nax_fast || !fast->pref_nax_fast) {
+      write_error(error, error_len, "INT8 NAX fast pipelines unavailable");
+      return 1;
+    }
+    if (out_dec_max_threads) {
+      *out_dec_max_threads =
+          static_cast<uint32_t>(fast->dec_nax_fast->maxTotalThreadsPerThreadgroup());
+    }
+    if (out_dec_static_tg_bytes) {
+      *out_dec_static_tg_bytes =
+          static_cast<uint32_t>(fast->dec_nax_fast->staticThreadgroupMemoryLength());
+    }
+    if (out_pref_max_threads) {
+      *out_pref_max_threads =
+          static_cast<uint32_t>(fast->pref_nax_fast->maxTotalThreadsPerThreadgroup());
+    }
+    if (out_pref_static_tg_bytes) {
+      *out_pref_static_tg_bytes =
+          static_cast<uint32_t>(fast->pref_nax_fast->staticThreadgroupMemoryLength());
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)stream;
+  (void)out_dec_max_threads;
+  (void)out_dec_static_tg_bytes;
+  (void)out_pref_max_threads;
+  (void)out_pref_static_tg_bytes;
+  write_error(error, error_len, "Metal 4.0 NAX occupancy probe was not compiled into this build");
+  return 1;
+#endif
+}
+
 extern "C" void onnxrt_mlx_int8_nax_set_force_fast_load_failure(int enable) {
 #ifdef ORT_MLX_HAS_METAL4_NAX
   g_force_nax_fast_load_failure.store(enable != 0, std::memory_order_release);
