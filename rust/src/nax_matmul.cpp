@@ -64,6 +64,18 @@ struct NaxMatMulParams {
   uint32_t Groups;
 };
 
+struct NaxWeightErrParams {
+  uint32_t total_rows;
+  uint32_t Groups;
+  uint32_t k_split;
+  uint32_t _pad;
+};
+
+struct NaxRowNormParams {
+  uint32_t M;
+  uint32_t K;
+};
+
 struct NaxQwen4QMoEParams {
   uint32_t T;
   uint32_t max_tiles;
@@ -324,6 +336,64 @@ MTL::ComputePipelineState* load_nax_copy_bytes_pso(mx::metal::Device& device) {
   return pso;
 }
 
+MTL::ComputePipelineState* load_nax_weight_err_pso(mx::metal::Device& device) {
+  static MTL::ComputePipelineState* pso = [&device] {
+    auto* lib = load_nax_matmul_library(device);
+    auto* k = device.get_kernel("ort_mlx_nax_compute_weight_err", lib);
+    if (!k) {
+      throw std::runtime_error("Failed to resolve NAX kernel: ort_mlx_nax_compute_weight_err");
+    }
+    return k;
+  }();
+  return pso;
+}
+
+MTL::ComputePipelineState* load_nax_row_norm2_pso(mx::metal::Device& device) {
+  static MTL::ComputePipelineState* pso = [&device] {
+    auto* lib = load_nax_matmul_library(device);
+    auto* k = device.get_kernel("ort_mlx_nax_row_norm2", lib);
+    if (!k) {
+      throw std::runtime_error("Failed to resolve NAX kernel: ort_mlx_nax_row_norm2");
+    }
+    return k;
+  }();
+  return pso;
+}
+
+inline void dispatch_row_norm2(
+    mx::metal::CommandEncoder& encoder,
+    MTL::ComputePipelineState* pso,
+    const mx::array& a,
+    int64_t a_offset,
+    mx::array& out_norm,
+    int64_t out_offset,
+    uint32_t m,
+    uint32_t k) {
+  const NaxRowNormParams p{m, k};
+  encoder.set_compute_pipeline_state(pso);
+  encoder.set_input_array(a, 0, a_offset);
+  encoder.set_output_array(out_norm, 1, out_offset);
+  encoder.set_bytes(p, 2);
+  encoder.dispatch_threadgroups({static_cast<size_t>(m), 1u, 1u}, {256u, 1u, 1u});
+}
+
+// Process-wide 4-byte shared Metal counter for cold-branch NAX prescale fixups.
+// Bound via `encoder.set_buffer` (bypassing MLX's output hazard tracker) so
+// concurrent projections never serialize on telemetry; atomic increments execute
+// only inside cold `noinline` exact-recomputation helpers.
+MTL::Buffer* get_prescale_fixup_counter_buf(mx::metal::Device& device) {
+  static auto buf = [&device]() {
+    auto b = NS::TransferPtr(
+        device.mtl_device()->newBuffer(sizeof(uint32_t), MTL::ResourceStorageModeShared));
+    if (!b) {
+      throw std::runtime_error("Failed to allocate NAX prescale fixup counter buffer");
+    }
+    *reinterpret_cast<uint32_t*>(b->contents()) = 0u;
+    return b;
+  }();
+  return buf.get();
+}
+
 // QMoE pipelines are loaded lazily on first QMoE evaluation so models without
 // QMoE never pay the pipeline-compilation cost during supports_nax_matmul().
 const NaxQMoEPipelines& load_nax_qmoe_pipelines(mx::metal::Device& device) {
@@ -551,6 +621,136 @@ mx::array materialize_aligned(
   return materialize_aligned(encoder, pipelines.copy_bytes, a, alignment, copied);
 }
 
+class NaxWeightErrPrim : public mx::Primitive {
+ public:
+  NaxWeightErrPrim(mx::Stream stream, uint32_t k_split)
+      : Primitive(stream), k_split_(std::max<uint32_t>(k_split, 1u)) {}
+
+  const char* name() const override { return "OrtMlxNaxWeightErr"; }
+
+  bool is_equivalent(const mx::Primitive& other) const override {
+    const auto* rhs = dynamic_cast<const NaxWeightErrPrim*>(&other);
+    return rhs && k_split_ == rhs->k_split_;
+  }
+
+  std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
+    const auto& s_shape = inputs[1].shape();
+    mx::Shape out(s_shape.begin(), s_shape.end() - 1);
+    return {std::move(out)};
+  }
+
+  void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+    throw std::runtime_error("OrtMlxNaxWeightErr is GPU-only");
+  }
+
+  void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    if (inputs.size() != 2) {
+      throw std::runtime_error("OrtMlxNaxWeightErr expects 2 inputs");
+    }
+    const auto& w = inputs[0];
+    const auto& s = inputs[1];
+    if (w.ndim() != s.ndim() || w.ndim() < 2 || w.dtype() != mx::uint32 ||
+        s.dtype() != mx::float16 || !w.flags().row_contiguous || !s.flags().row_contiguous ||
+        s.shape(-1) <= 0 || w.shape(-1) != s.shape(-1) * 4) {
+      throw std::runtime_error("OrtMlxNaxWeightErr invalid input tensor contract");
+    }
+    for (int i = 0; i < w.ndim() - 1; ++i) {
+      if (w.shape(i) != s.shape(i)) {
+        throw std::runtime_error("OrtMlxNaxWeightErr leading shape mismatch");
+      }
+    }
+
+    auto& out = outputs[0];
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+    const size_t total_rows = out.size();
+    if (total_rows == 0) {
+      return;
+    }
+    if (total_rows > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+      throw std::runtime_error("OrtMlxNaxWeightErr row count overflow");
+    }
+
+    auto& st = stream();
+    auto& device = mx::metal::device(st.device);
+    auto* copy_pso = load_nax_copy_bytes_pso(device);
+    auto* err_pso = load_nax_weight_err_pso(device);
+    auto& encoder = mx::metal::get_command_encoder(st);
+
+    bool copied = false;
+    mx::array w_al = materialize_aligned(encoder, copy_pso, w, 16, copied);
+    if (copied) {
+      encoder.barrier();
+    }
+
+    const NaxWeightErrParams params{
+        static_cast<uint32_t>(total_rows),
+        static_cast<uint32_t>(s.shape(-1)),
+        k_split_,
+        0u};
+    encoder.set_compute_pipeline_state(err_pso);
+    encoder.set_input_array(w_al, 0);
+    encoder.set_input_array(s, 1);
+    encoder.set_output_array(out, 2);
+    encoder.set_bytes(params, 3);
+    encoder.dispatch_threadgroups({total_rows, 1, 1}, {64, 1, 1});
+  }
+
+ private:
+  uint32_t k_split_;
+};
+
+mx::array make_weight_err_array(
+    const mx::array& w,
+    const mx::array& s,
+    uint32_t k_split,
+    mx::Stream execution) {
+  if (w.ndim() != s.ndim() || w.ndim() < 2 || w.dtype() != mx::uint32 ||
+      s.dtype() != mx::float16 || s.shape(-1) <= 0 || w.shape(-1) != s.shape(-1) * 4) {
+    throw std::invalid_argument("OrtMlxNaxWeightErr invalid input tensor contract");
+  }
+  for (int i = 0; i < w.ndim() - 1; ++i) {
+    if (w.shape(i) != s.shape(i)) {
+      throw std::invalid_argument("OrtMlxNaxWeightErr leading shape mismatch");
+    }
+  }
+  if (execution.device == mx::Device::gpu) {
+    auto& device = mx::metal::device(execution.device);
+    load_nax_weight_err_pso(device);
+  }
+  mx::Shape out_shape(s.shape().begin(), s.shape().end() - 1);
+  return mx::array(
+      std::move(out_shape),
+      mx::float16,
+      std::make_shared<NaxWeightErrPrim>(execution, k_split),
+      {w, s});
+}
+
+mx::array resolve_optional_weight_err(
+    mlx_array cw_in,
+    const mx::array& w,
+    const mx::array& s,
+    uint32_t k_split,
+    bool prescale,
+    mx::Stream execution,
+    const char* op_name) {
+  if (!prescale) {
+    return s;
+  }
+  if (cw_in.ctx != nullptr) {
+    auto cw = mx::contiguous(*static_cast<const mx::array*>(cw_in.ctx), false, execution);
+    if (cw.dtype() != mx::float16 || cw.ndim() != s.ndim() - 1) {
+      throw std::invalid_argument(std::string(op_name) + ": invalid c_w rank or dtype");
+    }
+    for (int i = 0; i < cw.ndim(); ++i) {
+      if (cw.shape(i) != s.shape(i)) {
+        throw std::invalid_argument(std::string(op_name) + ": c_w shape mismatch");
+      }
+    }
+    return cw;
+  }
+  return make_weight_err_array(w, s, k_split, execution);
+}
+
 class NaxStdInt4MatMul : public mx::Primitive {
  public:
   NaxStdInt4MatMul(mx::Stream stream, int n, int k, bool prescale)
@@ -572,8 +772,9 @@ class NaxStdInt4MatMul : public mx::Primitive {
   }
 
   void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
-    if (inputs.size() != 3) {
-      throw std::runtime_error("OrtMlxNaxStdInt4MatMul expects 3 inputs");
+    const size_t expected_inputs = prescale_ ? 4u : 3u;
+    if (inputs.size() < expected_inputs || inputs.size() > 4u) {
+      throw std::runtime_error("OrtMlxNaxStdInt4MatMul unexpected input count");
     }
     if (n_ <= 0 || (n_ % 4) != 0 || k_ <= 0 || (k_ % 32) != 0) {
       throw std::runtime_error(
@@ -588,6 +789,13 @@ class NaxStdInt4MatMul : public mx::Primitive {
         s.shape(1) != k_ / 32 || !s.flags().row_contiguous) {
       throw std::runtime_error("OrtMlxNaxStdInt4MatMul invalid input tensor contract");
     }
+    if (prescale_) {
+      const auto& cw = inputs[3];
+      if (cw.ndim() != 1 || cw.dtype() != mx::float16 || cw.shape(0) != n_ ||
+          !cw.flags().row_contiguous) {
+        throw std::runtime_error("OrtMlxNaxStdInt4MatMul invalid c_w tensor contract");
+      }
+    }
 
     auto& out = outputs[0];
     out.set_data(mx::allocator::malloc(out.nbytes()));
@@ -600,6 +808,7 @@ class NaxStdInt4MatMul : public mx::Primitive {
     auto& device = mx::metal::device(st.device);
     const auto& pipelines = load_nax_matmul_pipelines(device);
     MTL::ComputePipelineState* pipe = resolve_std_int4_pso(device, pipelines, m, n_, k_, prescale_);
+    auto* fixup_buf = get_prescale_fixup_counter_buf(device);
     auto& encoder = mx::metal::get_command_encoder(st);
 
     bool copied = false;
@@ -628,6 +837,8 @@ class NaxStdInt4MatMul : public mx::Primitive {
     encoder.set_input_array(s, 2);
     encoder.set_output_array(out, 3);
     encoder.set_bytes(params, 4);
+    encoder.set_input_array(prescale_ ? inputs[3] : s, 5);
+    encoder.set_buffer(fixup_buf, 6);
     encoder.dispatch_threadgroups({grid_x, grid_y, 1}, {32 * ks, 1, 1});
   }
 
@@ -817,8 +1028,8 @@ class NaxQwen4QMoE : public mx::Primitive {
   }
 
   void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
-    if (inputs.size() != 6) {
-      throw std::runtime_error("OrtMlxNaxQwen4QMoE expects 6 inputs");
+    if (inputs.size() != 8) {
+      throw std::runtime_error("OrtMlxNaxQwen4QMoE expects 8 inputs");
     }
     const auto& x = inputs[0];
     const auto& router = inputs[1];
@@ -826,6 +1037,8 @@ class NaxQwen4QMoE : public mx::Primitive {
     const auto& fc1_s = inputs[3];
     const auto& fc2_w = inputs[4];
     const auto& fc2_s = inputs[5];
+    const auto& fc1_cw = inputs[6];
+    const auto& fc2_cw = inputs[7];
     const int t = x.shape(0);
     if (x.ndim() != 2 || x.dtype() != mx::float16 || x.shape(1) != 2048 ||
         !x.flags().row_contiguous || router.ndim() != 2 || router.dtype() != mx::float16 ||
@@ -839,6 +1052,16 @@ class NaxQwen4QMoE : public mx::Primitive {
         fc2_s.ndim() != 3 || fc2_s.dtype() != mx::float16 || fc2_s.shape(0) != 256 ||
         fc2_s.shape(1) != 2048 || fc2_s.shape(2) != 16 || !fc2_s.flags().row_contiguous) {
       throw std::runtime_error("OrtMlxNaxQwen4QMoE invalid input tensor contract");
+    }
+    if (fc1_prescale_ &&
+        (fc1_cw.ndim() != 2 || fc1_cw.dtype() != mx::float16 || fc1_cw.shape(0) != 256 ||
+         fc1_cw.shape(1) != 1024 || !fc1_cw.flags().row_contiguous)) {
+      throw std::runtime_error("OrtMlxNaxQwen4QMoE invalid fc1_cw tensor contract");
+    }
+    if (fc2_prescale_ &&
+        (fc2_cw.ndim() != 2 || fc2_cw.dtype() != mx::float16 || fc2_cw.shape(0) != 256 ||
+         fc2_cw.shape(1) != 2048 || !fc2_cw.flags().row_contiguous)) {
+      throw std::runtime_error("OrtMlxNaxQwen4QMoE invalid fc2_cw tensor contract");
     }
 
     auto& out = outputs[0];
@@ -861,6 +1084,10 @@ class NaxQwen4QMoE : public mx::Primitive {
     const auto& qmoe_pipelines = load_nax_qmoe_pipelines(device);
     const auto qmoe_psos =
         resolve_qmoe_psos(device, qmoe_pipelines, tu, use_smallm, fc1_prescale_, fc2_prescale_);
+    const bool need_fc1_norm = !use_smallm && fc1_prescale_;
+    MTL::ComputePipelineState* norm_pso =
+        need_fc1_norm ? load_nax_row_norm2_pso(device) : nullptr;
+    auto* fixup_buf = get_prescale_fixup_counter_buf(device);
     auto& encoder = mx::metal::get_command_encoder(st);
 
     bool copied = false;
@@ -892,22 +1119,33 @@ class NaxQwen4QMoE : public mx::Primitive {
       off = align256(off + int64_t(routes) * 512 * 2);
       const int64_t off_c2 = off;
       off = align256(off + int64_t(routes) * 2048 * 2);
+      const int64_t off_x_norm = off;
+      if (need_fc1_norm) {
+        off = align256(off + int64_t(t) * 4);
+      }
 
       mx::array scratch({static_cast<int>(off)}, mx::uint8, nullptr, {});
       scratch.set_data(mx::allocator::malloc(static_cast<size_t>(off)));
       encoder.add_temporary(scratch);
 
       // 1. Fused exact top-8 routing + FP32 softmax + expert histogram + tile metadata + scatter
-      encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route_and_build_tiles);
-      encoder.set_input_array(router, 0);
-      encoder.set_output_array(scratch, 1, off_route_exp);
-      encoder.set_output_array(scratch, 2, off_tile_cnt);
-      encoder.set_output_array(scratch, 3, off_tile_meta);
-      encoder.set_output_array(scratch, 4, off_sorted_tok);
-      encoder.set_output_array(scratch, 5, off_sorted_slot);
-      encoder.set_output_array(scratch, 6, off_sorted_gate);
-      encoder.set_bytes(params, 7);
-      encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1});
+      //    (concurrent with x_norm when fc1_prescale_ is active — disjoint scratch subranges).
+      {
+        auto concurrent = encoder.start_concurrent();
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route_and_build_tiles);
+        encoder.set_input_array(router, 0);
+        encoder.set_output_array(scratch, 1, off_route_exp);
+        encoder.set_output_array(scratch, 2, off_tile_cnt);
+        encoder.set_output_array(scratch, 3, off_tile_meta);
+        encoder.set_output_array(scratch, 4, off_sorted_tok);
+        encoder.set_output_array(scratch, 5, off_sorted_slot);
+        encoder.set_output_array(scratch, 6, off_sorted_gate);
+        encoder.set_bytes(params, 7);
+        encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1});
+        if (need_fc1_norm) {
+          dispatch_row_norm2(encoder, norm_pso, x_al, 0, scratch, off_x_norm, tu, 2048u);
+        }
+      }
       encoder.barrier();
 
       if (use_smallm) {
@@ -945,10 +1183,17 @@ class NaxQwen4QMoE : public mx::Primitive {
         encoder.set_input_array(scratch, 4, off_tile_meta);
         encoder.set_input_array(scratch, 5, off_sorted_tok);
         encoder.set_output_array(scratch, 6, off_a2);
+        encoder.set_input_array(fc1_prescale_ ? fc1_cw : fc1_s, 7);
+        encoder.set_buffer(fixup_buf, 8);
+        if (need_fc1_norm) {
+          encoder.set_input_array(scratch, 9, off_x_norm);
+        } else {
+          encoder.set_input_array(x_al, 9);
+        }
         encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
         encoder.barrier();
 
-        // 3. Grouped NAX FC2 + weighted scatter (bm=8)
+        // 3. Grouped NAX FC2 + weighted scatter (bm=8); a2 norm2 computed in-kernel.
         encoder.set_compute_pipeline_state(qmoe_psos.fc2);
         encoder.set_input_array(scratch, 0, off_a2);
         encoder.set_input_array(fc2_w_al, 1);
@@ -958,6 +1203,8 @@ class NaxQwen4QMoE : public mx::Primitive {
         encoder.set_input_array(scratch, 5, off_sorted_slot);
         encoder.set_input_array(scratch, 6, off_sorted_gate);
         encoder.set_output_array(scratch, 7, off_c2);
+        encoder.set_input_array(fc2_prescale_ ? fc2_cw : fc2_s, 8);
+        encoder.set_buffer(fixup_buf, 9);
         encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
         encoder.barrier();
       }
@@ -989,13 +1236,17 @@ class NaxQwen4QMoE : public mx::Primitive {
     mx::array sorted_gate = make_tmp({ri}, mx::float16);
     mx::array a2 = make_tmp({ri, 512}, mx::float16);
     mx::array c2 = make_tmp({ri, 2048}, mx::float16);
+    mx::array x_norm = fc1_prescale_ ? make_tmp({t}, mx::float32) : x_al;
 
-    // 1. Exact top-8 routing + FP32 softmax
+    // 1. Exact top-8 routing + FP32 softmax (concurrent with x_norm when fc1_prescale_)
     encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route);
     encoder.set_input_array(router, 0);
     encoder.set_output_array(route_expert, 1);
     encoder.set_output_array(route_gate, 2);
     encoder.dispatch_threadgroups({1, static_cast<size_t>(t), 1}, {32, 1, 1});
+    if (fc1_prescale_) {
+      dispatch_row_norm2(encoder, norm_pso, x_al, 0, x_norm, 0, tu, 2048u);
+    }
     encoder.barrier();
 
     // 2. Expert-major histogram + tile metadata + route scatter
@@ -1020,10 +1271,13 @@ class NaxQwen4QMoE : public mx::Primitive {
     encoder.set_input_array(tile_meta, 4);
     encoder.set_input_array(sorted_token, 5);
     encoder.set_output_array(a2, 6);
+    encoder.set_input_array(fc1_prescale_ ? fc1_cw : fc1_s, 7);
+    encoder.set_buffer(fixup_buf, 8);
+    encoder.set_input_array(x_norm, 9);
     encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
     encoder.barrier();
 
-    // 4. Grouped NAX FC2 + weighted scatter
+    // 4. Grouped NAX FC2 + weighted scatter (a2 norm2 computed in-kernel).
     encoder.set_compute_pipeline_state(qmoe_psos.fc2);
     encoder.set_input_array(a2, 0);
     encoder.set_input_array(fc2_w_al, 1);
@@ -1033,6 +1287,8 @@ class NaxQwen4QMoE : public mx::Primitive {
     encoder.set_input_array(sorted_slot, 5);
     encoder.set_input_array(sorted_gate, 6);
     encoder.set_output_array(c2, 7);
+    encoder.set_input_array(fc2_prescale_ ? fc2_cw : fc2_s, 8);
+    encoder.set_buffer(fixup_buf, 9);
     encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
     encoder.barrier();
 
@@ -2240,6 +2496,193 @@ extern "C" int onnxrt_mlx_supports_nax_matmul(mlx_stream stream) {
 #endif
 }
 
+extern "C" int onnxrt_mlx_nax_compute_weight_err(
+    mlx_array* result,
+    mlx_array w_in,
+    mlx_array s_in,
+    uint32_t k_split,
+    mlx_stream stream,
+    char* error,
+    size_t error_len) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    auto w = mx::contiguous(*static_cast<const mx::array*>(w_in.ctx), false, execution);
+    auto s = mx::contiguous(*static_cast<const mx::array*>(s_in.ctx), false, execution);
+    auto out = make_weight_err_array(w, s, k_split, execution);
+    if (result->ctx) {
+      *static_cast<mx::array*>(result->ctx) = std::move(out);
+    } else {
+      result->ctx = new mx::array(std::move(out));
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    write_error(error, error_len, e.what());
+    return 1;
+  }
+#else
+  (void)result;
+  (void)w_in;
+  (void)s_in;
+  (void)k_split;
+  (void)stream;
+  write_error(error, error_len, "Metal 4.0 NAX MatMul was not compiled into this build");
+  return 1;
+#endif
+}
+
+extern "C" uint32_t onnxrt_mlx_nax_prescale_fixup_count(mlx_stream stream) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    if (execution.device != mx::Device::gpu) {
+      return 0u;
+    }
+    mx::synchronize(execution);
+    auto& device = mx::metal::device(execution.device);
+    auto* buf = get_prescale_fixup_counter_buf(device);
+    return __atomic_load_n(static_cast<const uint32_t*>(buf->contents()), __ATOMIC_ACQUIRE);
+  } catch (...) {
+    return 0u;
+  }
+#else
+  (void)stream;
+  return 0u;
+#endif
+}
+
+extern "C" void onnxrt_mlx_nax_prescale_fixup_count_reset(mlx_stream stream) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    if (execution.device != mx::Device::gpu) {
+      return;
+    }
+    mx::synchronize(execution);
+    auto& device = mx::metal::device(execution.device);
+    auto* buf = get_prescale_fixup_counter_buf(device);
+    __atomic_store_n(static_cast<uint32_t*>(buf->contents()), 0u, __ATOMIC_RELEASE);
+  } catch (...) {
+  }
+#else
+  (void)stream;
+#endif
+}
+
+extern "C" int onnxrt_mlx_nax_prescale_occupancy_probe(
+    uint32_t* out_max_threads,
+    uint32_t* out_simd_width,
+    uint32_t* out_tg_mem_bytes,
+    int variant,
+    mlx_stream stream) {
+#ifdef ORT_MLX_HAS_METAL4_NAX
+  try {
+    const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    if (execution.device != mx::Device::gpu) {
+      return 1;
+    }
+    auto& device = mx::metal::device(execution.device);
+    MTL::ComputePipelineState* pso = nullptr;
+    switch (variant) {
+      case 0: {
+        const auto& p = load_nax_matmul_pipelines(device);
+        pso = p.std_int4_ks8p_m8_prescale.get(device, p.lib);
+        break;
+      }
+      case 1: {
+        const auto& p = load_nax_matmul_pipelines(device);
+        pso = p.std_int4_ks8_k16_v2_m8_prescale.get(device, p.lib);
+        break;
+      }
+      case 2: {
+        const auto& p = load_nax_qmoe_pipelines(device);
+        pso = p.qmoe_fc1_bm8_prescale.get(device, p.lib);
+        break;
+      }
+      case 3: {
+        const auto& p = load_nax_qmoe_pipelines(device);
+        pso = p.qmoe_fc2_bm8_prescale.get(device, p.lib);
+        break;
+      }
+      case 4: {
+        const auto& p = load_nax_qwen4_fusion_pipelines(device);
+        pso = p.qwen4_mhc_down_act_m8_prescale.get(device, p.lib);
+        break;
+      }
+      case 5: {
+        const auto& p = load_nax_qwen4_fusion_pipelines(device);
+        pso = p.qwen4_mhc_up_premix_m8_prescale.get(device, p.lib);
+        break;
+      }
+      case 6: {
+        const auto& p = load_nax_qwen4_fusion_pipelines(device);
+        pso = p.qwen4_moe_pre_m8_prescale.get(device, p.lib);
+        break;
+      }
+      case 7: {
+        const auto& p = load_nax_matmul_pipelines(device);
+        pso = p.std_int4_ks8p_m16_prescale.get(device, p.lib);
+        break;
+      }
+      case 8: {
+        const auto& p = load_nax_matmul_pipelines(device);
+        pso = p.std_int4_ks8_k16_v2_m16_prescale.get(device, p.lib);
+        break;
+      }
+      case 9: {
+        const auto& p = load_nax_qmoe_pipelines(device);
+        pso = p.qmoe_fc1_bm32_prescale.get(device, p.lib);
+        break;
+      }
+      case 10: {
+        const auto& p = load_nax_qmoe_pipelines(device);
+        pso = p.qmoe_fc2_bm32_prescale.get(device, p.lib);
+        break;
+      }
+      case 11: {
+        const auto& p = load_nax_qwen4_fusion_pipelines(device);
+        pso = p.qwen4_mhc_down_act_m16_prescale.get(device, p.lib);
+        break;
+      }
+      case 12: {
+        const auto& p = load_nax_qwen4_fusion_pipelines(device);
+        pso = p.qwen4_mhc_up_premix_m16_prescale.get(device, p.lib);
+        break;
+      }
+      case 13: {
+        const auto& p = load_nax_qwen4_fusion_pipelines(device);
+        pso = p.qwen4_moe_pre_m16_prescale.get(device, p.lib);
+        break;
+      }
+      default:
+        return 1;
+    }
+    if (!pso) {
+      return 1;
+    }
+    if (out_max_threads) {
+      *out_max_threads = static_cast<uint32_t>(pso->maxTotalThreadsPerThreadgroup());
+    }
+    if (out_simd_width) {
+      *out_simd_width = static_cast<uint32_t>(pso->threadExecutionWidth());
+    }
+    if (out_tg_mem_bytes) {
+      *out_tg_mem_bytes = static_cast<uint32_t>(pso->staticThreadgroupMemoryLength());
+    }
+    return 0;
+  } catch (...) {
+    return 1;
+  }
+#else
+  (void)out_max_threads;
+  (void)out_simd_width;
+  (void)out_tg_mem_bytes;
+  (void)variant;
+  (void)stream;
+  return 1;
+#endif
+}
+
 extern "C" int onnxrt_mlx_nax_std_int4_matmul(
     mlx_array* result,
     mlx_array a_in,
@@ -2248,6 +2691,7 @@ extern "C" int onnxrt_mlx_nax_std_int4_matmul(
     int n,
     int k,
     int prescale,
+    mlx_array c_w_in,
     mlx_stream stream,
     char* error,
     size_t error_len) {
@@ -2271,12 +2715,20 @@ extern "C" int onnxrt_mlx_nax_std_int4_matmul(
       const auto& pipelines = load_nax_matmul_pipelines(device);
       resolve_std_int4_pso(device, pipelines, a.shape(0), n, k, prescale != 0);
     }
-    const mx::Shape out_shape{a.shape(0), n};
+    std::vector<mx::array> prim_inputs;
+    if (prescale != 0) {
+      auto cw = resolve_optional_weight_err(
+          c_w_in, w, s, 8u, true, execution, "OrtMlxNaxStdInt4MatMul");
+      prim_inputs = {std::move(a), std::move(w), std::move(s), std::move(cw)};
+    } else {
+      prim_inputs = {std::move(a), std::move(w), std::move(s)};
+    }
+    const mx::Shape out_shape{prim_inputs[0].shape(0), n};
     mx::array out(
         out_shape,
         mx::float16,
         std::make_shared<NaxStdInt4MatMul>(execution, n, k, prescale != 0),
-        {std::move(a), std::move(w), std::move(s)});
+        std::move(prim_inputs));
     if (result->ctx) {
       *static_cast<mx::array*>(result->ctx) = std::move(out);
     } else {
@@ -2295,6 +2747,7 @@ extern "C" int onnxrt_mlx_nax_std_int4_matmul(
   (void)n;
   (void)k;
   (void)prescale;
+  (void)c_w_in;
   (void)stream;
   write_error(error, error_len, "Metal 4.0 NAX MatMul was not compiled into this build");
   return 1;
@@ -2362,6 +2815,8 @@ extern "C" int onnxrt_mlx_nax_qwen4_qmoe(
     mlx_array fc2_s_in,
     int fc1_prescale,
     int fc2_prescale,
+    mlx_array fc1_cw_in,
+    mlx_array fc2_cw_in,
     mlx_stream stream,
     char* error,
     size_t error_len) {
@@ -2396,6 +2851,10 @@ extern "C" int onnxrt_mlx_nax_qwen4_qmoe(
           fc1_prescale != 0,
           fc2_prescale != 0);
     }
+    auto fc1_cw = resolve_optional_weight_err(
+        fc1_cw_in, fc1_w, fc1_s, 8u, fc1_prescale != 0, execution, "OrtMlxNaxQwen4QMoE");
+    auto fc2_cw = resolve_optional_weight_err(
+        fc2_cw_in, fc2_w, fc2_s, 8u, fc2_prescale != 0, execution, "OrtMlxNaxQwen4QMoE");
     const mx::Shape out_shape{x.shape(0), 2048};
     mx::array out(
         out_shape,
@@ -2406,7 +2865,9 @@ extern "C" int onnxrt_mlx_nax_qwen4_qmoe(
          std::move(fc1_w),
          std::move(fc1_s),
          std::move(fc2_w),
-         std::move(fc2_s)});
+         std::move(fc2_s),
+         std::move(fc1_cw),
+         std::move(fc2_cw)});
     if (result->ctx) {
       *static_cast<mx::array*>(result->ctx) = std::move(out);
     } else {
@@ -2427,6 +2888,8 @@ extern "C" int onnxrt_mlx_nax_qwen4_qmoe(
   (void)fc2_s_in;
   (void)fc1_prescale;
   (void)fc2_prescale;
+  (void)fc1_cw_in;
+  (void)fc2_cw_in;
   (void)stream;
   write_error(error, error_len, "Metal 4.0 NAX Qwen4 QMoE was not compiled into this build");
   return 1;
@@ -3384,6 +3847,21 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
     throw std::runtime_error("Qwen4MhcPre only supports Metal GPU");
   }
   void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+    if (inputs.size() != 7) {
+      throw std::runtime_error("Qwen4MhcPre expects 7 inputs");
+    }
+    const bool down_prescale = (prescale_mask_ & kMhcPrePrescaleDown) != 0u;
+    const bool up_prescale = (prescale_mask_ & kMhcPrePrescaleUp) != 0u;
+    if (down_prescale &&
+        (inputs[5].ndim() != 1 || inputs[5].dtype() != mx::float16 || inputs[5].shape(0) != 260 ||
+         !inputs[5].flags().row_contiguous)) {
+      throw std::runtime_error("Qwen4MhcPre invalid c_w_down tensor contract");
+    }
+    if (up_prescale &&
+        (inputs[6].ndim() != 1 || inputs[6].dtype() != mx::float16 || inputs[6].shape(0) != 8192 ||
+         !inputs[6].flags().row_contiguous)) {
+      throw std::runtime_error("Qwen4MhcPre invalid c_w_up tensor contract");
+    }
     auto& out_mixed = outputs[0];
     auto& out_inj = outputs[1];
     out_mixed.set_data(mx::allocator::malloc(out_mixed.nbytes()));
@@ -3395,6 +3873,7 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
     auto& device = mx::metal::device(s.device);
     const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     const auto mhc_psos = resolve_mhc_pre_psos(device, fusion_pipelines, t, prescale_mask_);
+    auto* fixup_buf = get_prescale_fixup_counter_buf(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool c_hn = false, c_wd = false, c_wu = false;
@@ -3410,8 +3889,9 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
     const size_t split_k = m_gt_8 ? 4u : 8u;
     const size_t down_threads = m_gt_8 ? 256u : 128u;
 
-    // Small [split_k, T, 260] FP32 split-K partial scratch (~66 KB at T=8, stays in L2 cache).
-    mx::array part_buf({static_cast<int>(split_k), static_cast<int>(t), 260}, mx::float32, nullptr, {});
+    // Small [split_k, T, 264] FP32 split-K partials (~67 KB at T=8, stays in L2 cache);
+    // slot 260 carries partial ||hc_norm||_2^2 written by tile 8 when down_prescale is active.
+    mx::array part_buf({static_cast<int>(split_k * t * 264u)}, mx::float32, nullptr, {});
     part_buf.set_data(mx::allocator::malloc(part_buf.nbytes()));
     encoder.add_temporary(part_buf);
 
@@ -3425,7 +3905,8 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
     encoder.dispatch_threadgroups({9u, split_k, m_tiles}, {down_threads, 1u, 1u});
     encoder.barrier();
 
-    NaxMatMulParams p_up{static_cast<uint32_t>(t), 256u, 8192u, 8u};
+    // `p_up.K` carries the runtime `down_prescaled` flag (1u when down ran with PRESCALE=true).
+    NaxMatMulParams p_up{static_cast<uint32_t>(t), down_prescale ? 1u : 0u, 8192u, 8u};
     encoder.set_compute_pipeline_state(mhc_psos.up);
     encoder.set_input_array(hn, 0);
     encoder.set_input_array(part_buf, 1);
@@ -3434,6 +3915,11 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
     encoder.set_output_array(out_mixed, 4);
     encoder.set_output_array(out_inj, 5);
     encoder.set_bytes(p_up, 6);
+    encoder.set_input_array(w_down, 7);
+    encoder.set_input_array(inputs[2], 8);
+    encoder.set_input_array(down_prescale ? inputs[5] : inputs[2], 9);
+    encoder.set_input_array(up_prescale ? inputs[6] : inputs[4], 10);
+    encoder.set_buffer(fixup_buf, 11);
     encoder.dispatch_threadgroups({64u, m_tiles, 1u}, {256u, 1u, 1u});
   }
 
@@ -3451,6 +3937,8 @@ extern "C" int onnxrt_mlx_qwen4_mhc_pre(
     mlx_array w_up_in,
     mlx_array s_up_in,
     uint32_t prescale_mask,
+    mlx_array c_w_down_in,
+    mlx_array c_w_up_in,
     mlx_stream stream,
     char* error,
     size_t error_len) {
@@ -3473,13 +3961,25 @@ extern "C" int onnxrt_mlx_qwen4_mhc_pre(
       const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
       resolve_mhc_pre_psos(device, fusion_pipelines, t, prescale_mask);
     }
+    const bool down_prescale = (prescale_mask & kMhcPrePrescaleDown) != 0u;
+    const bool up_prescale = (prescale_mask & kMhcPrePrescaleUp) != 0u;
+    auto cw_down = resolve_optional_weight_err(
+        c_w_down_in, wd, sd, 32u, down_prescale, execution, "Qwen4MhcPre");
+    auto cw_up = resolve_optional_weight_err(
+        c_w_up_in, wu, su, 2u, up_prescale, execution, "Qwen4MhcPre");
     mx::Shape s0{static_cast<int>(t), 2048};
     auto s1 = replace_last_dim(hn.shape(), 4);
     auto outs = mx::array::make_arrays(
         {std::move(s0), std::move(s1)},
         {mx::float16, mx::float16},
         std::make_shared<Qwen4MhcPrePrim>(execution, prescale_mask),
-        {std::move(hn), std::move(wd), std::move(sd), std::move(wu), std::move(su)});
+        {std::move(hn),
+         std::move(wd),
+         std::move(sd),
+         std::move(wu),
+         std::move(su),
+         std::move(cw_down),
+         std::move(cw_up)});
     store_mlx_array(out_mixed, std::move(outs[0]));
     store_mlx_array(out_inj, std::move(outs[1]));
     return 0;
@@ -3489,7 +3989,7 @@ extern "C" int onnxrt_mlx_qwen4_mhc_pre(
   }
 #else
   (void)out_mixed; (void)out_inj; (void)hc_norm_in; (void)w_down_in; (void)s_down_in;
-  (void)w_up_in; (void)s_up_in; (void)prescale_mask; (void)stream;
+  (void)w_up_in; (void)s_up_in; (void)prescale_mask; (void)c_w_down_in; (void)c_w_up_in; (void)stream;
   write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
   return 1;
 #endif
@@ -3557,9 +4057,18 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     //  [12] fc1_s      [256,1024,64]  f16
     //  [13] fc2_w      [256,2048,64]  u32
     //  [14] fc2_s      [256,2048,16]  f16
+    //  [15] sh_gu_cw   [1024]         f16 (or dummy when pre_prescale=false)
+    //  [16] router_cw  [256]          f16 (or dummy when pre_prescale=false)
+    //  [17] sh_dn_cw   [2048]         f16 (or dummy when sh_dn_prescale=false)
+    //  [18] fc1_cw     [256, 1024]    f16 (or dummy when fc1_prescale=false)
+    //  [19] fc2_cw     [256, 2048]    f16 (or dummy when fc2_prescale=false)
     //  if and_norm_:
-    //  [15] next_scale  [2048]     f16
-    //  [16] next_weight [8192]     f16
+    //  [20] next_scale  [2048]        f16
+    //  [21] next_weight [8192]        f16
+    const size_t expected_inputs = and_norm_ ? 22u : 20u;
+    if (inputs.size() != expected_inputs) {
+      throw std::runtime_error("Qwen4MoeBlockPrim unexpected input count");
+    }
     const auto& x = inputs[0];
     const auto& streams = inputs[1];
     const auto& inject_w = inputs[2];
@@ -3575,6 +4084,38 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     const auto& fc1_s = inputs[12];
     const auto& fc2_w = inputs[13];
     const auto& fc2_s = inputs[14];
+    const auto& sh_gu_cw = inputs[15];
+    const auto& router_cw = inputs[16];
+    const auto& sh_dn_cw = inputs[17];
+    const auto& fc1_cw = inputs[18];
+    const auto& fc2_cw = inputs[19];
+
+    const bool pre_prescale = (prescale_mask_ & kMoeBlockPrescalePre) != 0u;
+    const bool sh_dn_prescale = (prescale_mask_ & kMoeBlockPrescaleShDn) != 0u;
+    const bool fc1_prescale = (prescale_mask_ & kMoeBlockPrescaleFc1) != 0u;
+    const bool fc2_prescale = (prescale_mask_ & kMoeBlockPrescaleFc2) != 0u;
+    if (pre_prescale &&
+        (sh_gu_cw.ndim() != 1 || sh_gu_cw.dtype() != mx::float16 || sh_gu_cw.shape(0) != 1024 ||
+         !sh_gu_cw.flags().row_contiguous || router_cw.ndim() != 1 ||
+         router_cw.dtype() != mx::float16 || router_cw.shape(0) != 256 ||
+         !router_cw.flags().row_contiguous)) {
+      throw std::runtime_error("Qwen4MoeBlockPrim invalid pre c_w tensor contract");
+    }
+    if (sh_dn_prescale &&
+        (sh_dn_cw.ndim() != 1 || sh_dn_cw.dtype() != mx::float16 || sh_dn_cw.shape(0) != 2048 ||
+         !sh_dn_cw.flags().row_contiguous)) {
+      throw std::runtime_error("Qwen4MoeBlockPrim invalid sh_dn_cw tensor contract");
+    }
+    if (fc1_prescale &&
+        (fc1_cw.ndim() != 2 || fc1_cw.dtype() != mx::float16 || fc1_cw.shape(0) != 256 ||
+         fc1_cw.shape(1) != 1024 || !fc1_cw.flags().row_contiguous)) {
+      throw std::runtime_error("Qwen4MoeBlockPrim invalid fc1_cw tensor contract");
+    }
+    if (fc2_prescale &&
+        (fc2_cw.ndim() != 2 || fc2_cw.dtype() != mx::float16 || fc2_cw.shape(0) != 256 ||
+         fc2_cw.shape(1) != 2048 || !fc2_cw.flags().row_contiguous)) {
+      throw std::runtime_error("Qwen4MoeBlockPrim invalid fc2_cw tensor contract");
+    }
 
     auto& out_streams = outputs[0];
     out_streams.set_data(mx::allocator::malloc(out_streams.nbytes()));
@@ -3604,6 +4145,15 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
     const auto moe_psos = resolve_moe_block_psos(
         device, pipelines, qmoe_pipelines, fusion_pipelines, tu, use_smallm, prescale_mask_);
+    // When pre_prescale is active, moe_pre_nax's sh_gate TG (tgid.x == 24) writes x_norm_out
+    // for qmoe_fc1 inside the existing Stage 1 dispatch (zero extra dispatches/barriers).
+    // Only when !pre_prescale && need_fc1_x_norm do we run row_norm2 concurrently with Stage 2a.
+    const bool need_fc1_x_norm = !(tu <= 8u && use_smallm) && fc1_prescale;
+    const bool need_x_norm_buf = pre_prescale || need_fc1_x_norm;
+    const bool need_fallback_x_norm = !pre_prescale && need_fc1_x_norm;
+    MTL::ComputePipelineState* norm_pso =
+        need_fallback_x_norm ? load_nax_row_norm2_pso(device) : nullptr;
+    auto* fixup_buf = get_prescale_fixup_counter_buf(device);
     auto& encoder = mx::metal::get_command_encoder(s);
 
     bool copied = false;
@@ -3615,10 +4165,10 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     mx::array fc1_w_al = materialize_aligned(encoder, pipelines, fc1_w, 16, copied);
     mx::array fc2_w_al = materialize_aligned(encoder, pipelines, fc2_w, 16, copied);
     mx::array next_scale_al = and_norm_
-        ? materialize_aligned(encoder, pipelines, inputs[15], 8, copied)
+        ? materialize_aligned(encoder, pipelines, inputs[20], 8, copied)
         : x_al;
     mx::array next_weight_al = and_norm_
-        ? materialize_aligned(encoder, pipelines, inputs[16], 8, copied)
+        ? materialize_aligned(encoder, pipelines, inputs[21], 8, copied)
         : x_al;
     if (copied) {
       encoder.barrier();
@@ -3655,12 +4205,16 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
       off = align256(off + int64_t(routes) * 512 * 2);
       const int64_t off_c2 = off;
       off = align256(off + int64_t(routes) * 2048 * 2);
+      const int64_t off_x_norm = off;
+      if (need_x_norm_buf) {
+        off = align256(off + t * 4);
+      }
 
       mx::array scratch({static_cast<int>(off)}, mx::uint8, nullptr, {});
       scratch.set_data(mx::allocator::malloc(scratch.nbytes()));
       encoder.add_temporary(scratch);
 
-      // Stage 1: sh_gu+SwiGLU + router + sh_gate (1 dispatch, 25 TGs)
+      // Stage 1: sh_gu+SwiGLU + router + sh_gate [+ x_norm_out when pre_prescale] (1 dispatch, 25 TGs)
       encoder.set_compute_pipeline_state(moe_psos.pre);
       encoder.set_input_array(x_al, 0);
       encoder.set_input_array(sh_gu_w_al, 1);
@@ -3673,20 +4227,35 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
       encoder.set_output_array(scratch, 8, off_router_out);
       encoder.set_output_array(scratch, 9, off_gate_raw);
       encoder.set_bytes(tu, 10);
+      encoder.set_input_array(pre_prescale ? sh_gu_cw : sh_gu_s, 11);
+      encoder.set_input_array(pre_prescale ? router_cw : router_s, 12);
+      encoder.set_buffer(fixup_buf, 13);
+      if (pre_prescale) {
+        encoder.set_output_array(scratch, 14, off_x_norm);
+      } else {
+        encoder.set_output_array(scratch, 14, off_gate_raw);
+      }
       encoder.dispatch_threadgroups({25, 1, 1}, {256, 1, 1});
       encoder.barrier();
 
-      // Stage 2a: Fused top-8 routing + tile builder (1 TG)
-      encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route_and_build_tiles);
-      encoder.set_input_array(scratch, 0, off_router_out);
-      encoder.set_output_array(scratch, 1, off_route_exp);
-      encoder.set_output_array(scratch, 2, off_tile_cnt);
-      encoder.set_output_array(scratch, 3, off_tile_meta);
-      encoder.set_output_array(scratch, 4, off_sorted_tok);
-      encoder.set_output_array(scratch, 5, off_sorted_slot);
-      encoder.set_output_array(scratch, 6, off_sorted_gate);
-      encoder.set_bytes(qparams, 7);
-      encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1});
+      // Stage 2a: Fused top-8 routing + tile builder (1 TG), concurrent with fallback x_norm
+      // in the rare !pre_prescale && need_fc1_x_norm case (0 extra barriers).
+      {
+        auto concurrent = encoder.start_concurrent();
+        encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route_and_build_tiles);
+        encoder.set_input_array(scratch, 0, off_router_out);
+        encoder.set_output_array(scratch, 1, off_route_exp);
+        encoder.set_output_array(scratch, 2, off_tile_cnt);
+        encoder.set_output_array(scratch, 3, off_tile_meta);
+        encoder.set_output_array(scratch, 4, off_sorted_tok);
+        encoder.set_output_array(scratch, 5, off_sorted_slot);
+        encoder.set_output_array(scratch, 6, off_sorted_gate);
+        encoder.set_bytes(qparams, 7);
+        encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1});
+        if (need_fallback_x_norm) {
+          dispatch_row_norm2(encoder, norm_pso, x_al, 0, scratch, off_x_norm, tu, 2048u);
+        }
+      }
       encoder.barrier();
 
       // Stage 2b & Stage 3 CONCURRENT (sh_dn writes sh_out, fc1 writes a2 — disjoint subranges
@@ -3703,6 +4272,8 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
         encoder.set_input_array(sh_dn_s, 2);
         encoder.set_output_array(scratch, 3, off_sh_out);
         encoder.set_bytes(dn_params, 4);
+        encoder.set_input_array(sh_dn_prescale ? sh_dn_cw : sh_dn_s, 5);
+        encoder.set_buffer(fixup_buf, 6);
         encoder.dispatch_threadgroups({64, 1, 1}, {256, 1, 1});
 
         // Stage 3: QMoE FC1 + SwiGLU
@@ -3725,12 +4296,19 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
           encoder.set_input_array(scratch, 4, off_tile_meta);
           encoder.set_input_array(scratch, 5, off_sorted_tok);
           encoder.set_output_array(scratch, 6, off_a2);
+          encoder.set_input_array(fc1_prescale ? fc1_cw : fc1_s, 7);
+          encoder.set_buffer(fixup_buf, 8);
+          if (need_fc1_x_norm) {
+            encoder.set_input_array(scratch, 9, off_x_norm);
+          } else {
+            encoder.set_input_array(x_al, 9);
+          }
           encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
         }
       }
       encoder.barrier();
 
-      // Stage 4: QMoE FC2 + weighted scatter
+      // Stage 4: QMoE FC2 + weighted scatter (a2 norm2 computed in-kernel).
       if (use_smallm) {
         encoder.set_compute_pipeline_state(moe_psos.fc2);
         encoder.set_input_array(scratch, 0, off_a2);
@@ -3753,6 +4331,8 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
         encoder.set_input_array(scratch, 5, off_sorted_slot);
         encoder.set_input_array(scratch, 6, off_sorted_gate);
         encoder.set_output_array(scratch, 7, off_c2);
+        encoder.set_input_array(fc2_prescale ? fc2_cw : fc2_s, 8);
+        encoder.set_buffer(fixup_buf, 9);
         encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
         encoder.barrier();
       }
@@ -3813,8 +4393,9 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     mx::array sorted_gate = make_tmp({ri}, mx::float16);
     mx::array a2 = make_tmp({ri, 512}, mx::float16);
     mx::array c2 = make_tmp({ri, 2048}, mx::float16);
+    mx::array x_norm = need_x_norm_buf ? make_tmp({ti}, mx::float32) : gate_raw;
 
-    // Stage 1: sh_gu+SwiGLU + router + sh_gate (m16)
+    // Stage 1: sh_gu+SwiGLU + router + sh_gate [+ x_norm_out when pre_prescale] (m16)
     encoder.set_compute_pipeline_state(moe_psos.pre);
     encoder.set_input_array(x_al, 0);
     encoder.set_input_array(sh_gu_w_al, 1);
@@ -3827,26 +4408,25 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     encoder.set_output_array(router_out, 8);
     encoder.set_output_array(gate_raw, 9);
     encoder.set_bytes(tu, 10);
+    encoder.set_input_array(pre_prescale ? sh_gu_cw : sh_gu_s, 11);
+    encoder.set_input_array(pre_prescale ? router_cw : router_s, 12);
+    encoder.set_buffer(fixup_buf, 13);
+    encoder.set_output_array(x_norm, 14);
     encoder.dispatch_threadgroups({25, m_tiles, 1}, {256, 1, 1});
     encoder.barrier();
 
-    // Stage 2a & 2b CONCURRENT: qmoe_route + sh_dn (std_int4_ks8p_m16)
+    // Stage 2a: qmoe_route (concurrent with fallback x_norm if !pre_prescale && fc1_prescale)
     encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_route);
     encoder.set_input_array(router_out, 0);
     encoder.set_output_array(route_expert, 1);
     encoder.set_output_array(route_gate, 2);
     encoder.dispatch_threadgroups({1, static_cast<size_t>(t), 1}, {32, 1, 1});
-
-    encoder.set_compute_pipeline_state(moe_psos.sh_dn);
-    encoder.set_input_array(sh_act, 0);
-    encoder.set_input_array(sh_dn_w_al, 1);
-    encoder.set_input_array(sh_dn_s, 2);
-    encoder.set_output_array(sh_out, 3);
-    encoder.set_bytes(dn_params, 4);
-    encoder.dispatch_threadgroups({64, m_tiles, 1}, {256, 1, 1});
+    if (need_fallback_x_norm) {
+      dispatch_row_norm2(encoder, norm_pso, x_al, 0, x_norm, 0, tu, 2048u);
+    }
     encoder.barrier();
 
-    // Stage 2c: qmoe_build_tiles
+    // Stage 2b & 2c CONCURRENT: qmoe_build_tiles + sh_dn (std_int4_ks8p_m16)
     encoder.set_compute_pipeline_state(qmoe_pipelines.qmoe_build_tiles);
     encoder.set_input_array(route_expert, 0);
     encoder.set_input_array(route_gate, 1);
@@ -3857,6 +4437,16 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     encoder.set_output_array(sorted_gate, 6);
     encoder.set_bytes(qparams, 7);
     encoder.dispatch_threadgroups({1, 1, 1}, {256, 1, 1});
+
+    encoder.set_compute_pipeline_state(moe_psos.sh_dn);
+    encoder.set_input_array(sh_act, 0);
+    encoder.set_input_array(sh_dn_w_al, 1);
+    encoder.set_input_array(sh_dn_s, 2);
+    encoder.set_output_array(sh_out, 3);
+    encoder.set_bytes(dn_params, 4);
+    encoder.set_input_array(sh_dn_prescale ? sh_dn_cw : sh_dn_s, 5);
+    encoder.set_buffer(fixup_buf, 6);
+    encoder.dispatch_threadgroups({64, m_tiles, 1}, {256, 1, 1});
     encoder.barrier();
 
     // Stage 3: Grouped NAX FC1 + fused SwiGLU
@@ -3868,10 +4458,13 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     encoder.set_input_array(tile_meta, 4);
     encoder.set_input_array(sorted_token, 5);
     encoder.set_output_array(a2, 6);
+    encoder.set_input_array(fc1_prescale ? fc1_cw : fc1_s, 7);
+    encoder.set_buffer(fixup_buf, 8);
+    encoder.set_input_array(x_norm, 9);
     encoder.dispatch_threadgroups({32, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
     encoder.barrier();
 
-    // Stage 4: Grouped NAX FC2 + weighted scatter
+    // Stage 4: Grouped NAX FC2 + weighted scatter (a2 norm2 computed in-kernel).
     encoder.set_compute_pipeline_state(moe_psos.fc2);
     encoder.set_input_array(a2, 0);
     encoder.set_input_array(fc2_w_al, 1);
@@ -3881,6 +4474,8 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     encoder.set_input_array(sorted_slot, 5);
     encoder.set_input_array(sorted_gate, 6);
     encoder.set_output_array(c2, 7);
+    encoder.set_input_array(fc2_prescale ? fc2_cw : fc2_s, 8);
+    encoder.set_buffer(fixup_buf, 9);
     encoder.dispatch_threadgroups({64, static_cast<size_t>(max_tiles), 1}, {256, 1, 1});
     encoder.barrier();
 
@@ -3946,6 +4541,11 @@ extern "C" int onnxrt_mlx_qwen4_moe_block(
     int and_norm,
     float eps,
     uint32_t prescale_mask,
+    mlx_array sh_gu_cw_in,
+    mlx_array router_cw_in,
+    mlx_array sh_dn_cw_in,
+    mlx_array fc1_cw_in,
+    mlx_array fc2_cw_in,
     mlx_stream stream,
     char* error,
     size_t error_len) {
@@ -4004,6 +4604,21 @@ extern "C" int onnxrt_mlx_qwen4_moe_block(
           prescale_mask);
     }
 
+    const bool pre_prescale = (prescale_mask & kMoeBlockPrescalePre) != 0u;
+    const bool sh_dn_prescale = (prescale_mask & kMoeBlockPrescaleShDn) != 0u;
+    const bool fc1_prescale = (prescale_mask & kMoeBlockPrescaleFc1) != 0u;
+    const bool fc2_prescale = (prescale_mask & kMoeBlockPrescaleFc2) != 0u;
+    auto sh_gu_cw = resolve_optional_weight_err(
+        sh_gu_cw_in, sh_gu_w, sh_gu_s, 8u, pre_prescale, execution, "Qwen4MoeBlock");
+    auto router_cw = resolve_optional_weight_err(
+        router_cw_in, router_w, router_s, 8u, pre_prescale, execution, "Qwen4MoeBlock");
+    auto sh_dn_cw = resolve_optional_weight_err(
+        sh_dn_cw_in, sh_dn_w, sh_dn_s, 8u, sh_dn_prescale, execution, "Qwen4MoeBlock");
+    auto fc1_cw = resolve_optional_weight_err(
+        fc1_cw_in, fc1_w, fc1_s, 8u, fc1_prescale, execution, "Qwen4MoeBlock");
+    auto fc2_cw = resolve_optional_weight_err(
+        fc2_cw_in, fc2_w, fc2_s, 8u, fc2_prescale, execution, "Qwen4MoeBlock");
+
     std::vector<mx::array> prim_inputs = {
         std::move(x), std::move(streams), std::move(inject_w),
         std::move(sh_gu_w), std::move(sh_gu_s),
@@ -4012,6 +4627,8 @@ extern "C" int onnxrt_mlx_qwen4_moe_block(
         std::move(router_w), std::move(router_s),
         std::move(fc1_w), std::move(fc1_s),
         std::move(fc2_w), std::move(fc2_s),
+        std::move(sh_gu_cw), std::move(router_cw), std::move(sh_dn_cw),
+        std::move(fc1_cw), std::move(fc2_cw),
     };
     const mx::Shape out_shape = prim_inputs[1].shape();
     if (and_norm != 0) {
@@ -4048,6 +4665,7 @@ extern "C" int onnxrt_mlx_qwen4_moe_block(
   (void)sh_gate_w_in; (void)sh_gate_s_in; (void)router_w_in; (void)router_s_in;
   (void)fc1_w_in; (void)fc1_s_in; (void)fc2_w_in; (void)fc2_s_in;
   (void)next_scale_in; (void)next_weight_in; (void)and_norm; (void)eps; (void)prescale_mask;
+  (void)sh_gu_cw_in; (void)router_cw_in; (void)sh_dn_cw_in; (void)fc1_cw_in; (void)fc2_cw_in;
   (void)stream;
   write_error(error, error_len, "Qwen4 fused Metal kernels not compiled into this build");
   return 1;
