@@ -61,6 +61,12 @@ unsafe extern "C" {
         next_weight: mlx::mlx_array,
         and_norm: c_int,
         eps: f32,
+        prescale_mask: u32,
+        sh_gu_cw: mlx::mlx_array,
+        router_cw: mlx::mlx_array,
+        sh_dn_cw: mlx::mlx_array,
+        fc1_cw: mlx::mlx_array,
+        fc2_cw: mlx::mlx_array,
         stream: mlx::mlx_stream,
         error: *mut c_char,
         error_len: usize,
@@ -73,6 +79,9 @@ unsafe extern "C" {
         s_down: mlx::mlx_array,
         w_up: mlx::mlx_array,
         s_up: mlx::mlx_array,
+        prescale_mask: u32,
+        c_w_down: mlx::mlx_array,
+        c_w_up: mlx::mlx_array,
         stream: mlx::mlx_stream,
         error: *mut c_char,
         error_len: usize,
@@ -1038,13 +1047,24 @@ fn handle_mhc_pre(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
             "fp16",
         )?;
     if use_fused {
+        let null_arr = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
+        // At 1 <= M <= 16, mhc_down (K=8192, N=260) is memory-bandwidth bound, so exact post-scale
+        // matches prescale speed while eliminating 64x-replicated down-fixups and ||w_up||_2 error
+        // amplification into mhc_up. Prescale only mhc_up here.
+        let up_cw = crate::ops::quant::nax_prescale_weight_err(
+            ctx,
+            &n.inputs[3],
+            &n.inputs[4],
+            w_up,
+            s_up,
+            2,
+        )?;
+        let prescale_mask = u32::from(up_cw.is_some()) << 1;
         let mut err = [0 as c_char; 256];
-        let mut raw0 = mlx::mlx_array {
-            ctx: std::ptr::null_mut(),
-        };
-        let mut raw1 = mlx::mlx_array {
-            ctx: std::ptr::null_mut(),
-        };
+        let mut raw0 = null_arr;
+        let mut raw1 = null_arr;
         let rc = unsafe {
             onnxrt_mlx_qwen4_mhc_pre(
                 &mut raw0,
@@ -1054,6 +1074,9 @@ fn handle_mhc_pre(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxE
                 s_down,
                 w_up,
                 s_up,
+                prescale_mask,
+                null_arr,
+                up_cw.unwrap_or(null_arr),
                 ctx.stream(),
                 err.as_mut_ptr(),
                 err.len(),
@@ -1250,6 +1273,43 @@ fn handle_moe_block_impl(
     if can_fast {
         let fc1_w = crate::ops::quant::align_nax_qmoe_u32_weight(ctx, &n.inputs[11], fc1_raw)?;
         let fc2_w = crate::ops::quant::align_nax_qmoe_u32_weight(ctx, &n.inputs[13], fc2_raw)?;
+        let sh_gu_cw = crate::ops::quant::nax_prescale_weight_err(
+            ctx,
+            &n.inputs[3],
+            &n.inputs[4],
+            sh_gu_w,
+            sh_gu_s,
+            8,
+        )?;
+        let pre_prescale = sh_gu_cw.is_some();
+        let sh_dn_cw = crate::ops::quant::nax_prescale_weight_err(
+            ctx,
+            &n.inputs[5],
+            &n.inputs[6],
+            sh_dn_w,
+            sh_dn_s,
+            8,
+        )?;
+        let fc1_cw = crate::ops::quant::nax_prescale_weight_err(
+            ctx,
+            &n.inputs[11],
+            &n.inputs[12],
+            fc1_w,
+            fc1_s_raw,
+            8,
+        )?;
+        let fc2_cw = crate::ops::quant::nax_prescale_weight_err(
+            ctx,
+            &n.inputs[13],
+            &n.inputs[14],
+            fc2_w,
+            fc2_s_raw,
+            8,
+        )?;
+        let prescale_mask = u32::from(pre_prescale)
+            | (u32::from(sh_dn_cw.is_some()) << 1)
+            | (u32::from(fc1_cw.is_some()) << 2)
+            | (u32::from(fc2_cw.is_some()) << 3);
         let mut err = [0 as c_char; 256];
         let mut raw0 = null_arr;
         let mut raw1 = null_arr;
@@ -1276,6 +1336,16 @@ fn handle_moe_block_impl(
                 next_weight,
                 if and_norm { 1 } else { 0 },
                 eps,
+                prescale_mask,
+                if pre_prescale {
+                    sh_gu_cw.unwrap_or(null_arr)
+                } else {
+                    null_arr
+                },
+                null_arr,
+                sh_dn_cw.unwrap_or(null_arr),
+                fc1_cw.unwrap_or(null_arr),
+                fc2_cw.unwrap_or(null_arr),
                 ctx.stream(),
                 err.as_mut_ptr(),
                 err.len(),
@@ -3590,9 +3660,9 @@ mod tests {
                 mlx::mlx_dtype__MLX_FLOAT16,
             ));
 
-            // Reference: unfused 4 ops (exact w2g3b decode path)
+            // Reference: unfused 4 ops (exact w2g3b decode path, FP32 post-scale)
             let raw260 = crate::ops::packed_matmul::nax_std_int4_matmul(
-                &mut ctx, hn, w_down, s_down, 260, 8192,
+                &mut ctx, hn, w_down, s_down, 260, 8192, false, None,
             )
             .unwrap();
             let mut err = [0 as c_char; 256];
@@ -3618,7 +3688,7 @@ mod tests {
             let down = ctx.keep(Array::from_raw(d_raw));
             let ref_inj = ctx.keep(Array::from_raw(i_raw));
             let up_raw = crate::ops::packed_matmul::nax_std_int4_matmul(
-                &mut ctx, down, w_up, s_up, 8192, 256,
+                &mut ctx, down, w_up, s_up, 8192, 256, false, None,
             )
             .unwrap();
             let mut m_raw = mlx::mlx_array {
@@ -3638,46 +3708,60 @@ mod tests {
                 0
             );
             let ref_mixed = ctx.keep(Array::from_raw(m_raw));
-
-            // Fused: Qwen4MhcPre
-            let mut f_m = mlx::mlx_array {
-                ctx: std::ptr::null_mut(),
-            };
-            let mut f_i = mlx::mlx_array {
-                ctx: std::ptr::null_mut(),
-            };
-            assert_eq!(
-                unsafe {
-                    onnxrt_mlx_qwen4_mhc_pre(
-                        &mut f_m,
-                        &mut f_i,
-                        hn,
-                        w_down,
-                        s_down,
-                        w_up,
-                        s_up,
-                        stream.as_raw(),
-                        err.as_mut_ptr(),
-                        err.len(),
-                    )
-                },
-                0
-            );
-            let fus_mixed = ctx.keep(Array::from_raw(f_m));
-            let fus_inj = ctx.keep(Array::from_raw(f_i));
-
             let rm = eval_to_f16_bits(ref_mixed, m * 2048);
             let ri = eval_to_f16_bits(ref_inj, m * 4);
-            let fm = eval_to_f16_bits(fus_mixed, m * 2048);
-            let fi = eval_to_f16_bits(fus_inj, m * 4);
 
-            let (diff_m, max_m) = assert_f16_close(&rm, &fm, 1e-2, &format!("M={m} mixed"));
-            let (diff_i, max_i) = assert_f16_close(&ri, &fi, 1e-3, &format!("M={m} inj"));
-            eprintln!(
-                "M={m}: mixed diff={diff_m}/{} max_abs={max_m:.6} | inj diff={diff_i}/{} max_abs={max_i:.6}",
-                rm.len(),
-                ri.len()
-            );
+            // Fused: Qwen4MhcPre across all prescale_mask combinations (0..=3)
+            let null_arr = mlx::mlx_array {
+                ctx: std::ptr::null_mut(),
+            };
+            for prescale_mask in 0u32..=3u32 {
+                let mut f_m = null_arr;
+                let mut f_i = null_arr;
+                assert_eq!(
+                    unsafe {
+                        onnxrt_mlx_qwen4_mhc_pre(
+                            &mut f_m,
+                            &mut f_i,
+                            hn,
+                            w_down,
+                            s_down,
+                            w_up,
+                            s_up,
+                            prescale_mask,
+                            null_arr,
+                            null_arr,
+                            stream.as_raw(),
+                            err.as_mut_ptr(),
+                            err.len(),
+                        )
+                    },
+                    0
+                );
+                let fus_mixed = ctx.keep(Array::from_raw(f_m));
+                let fus_inj = ctx.keep(Array::from_raw(f_i));
+
+                let fm = eval_to_f16_bits(fus_mixed, m * 2048);
+                let fi = eval_to_f16_bits(fus_inj, m * 4);
+
+                let (diff_m, max_m) = assert_f16_close(
+                    &rm,
+                    &fm,
+                    1e-2,
+                    &format!("M={m} mask={prescale_mask:#x} mixed"),
+                );
+                let (diff_i, max_i) = assert_f16_close(
+                    &ri,
+                    &fi,
+                    1e-3,
+                    &format!("M={m} mask={prescale_mask:#x} inj"),
+                );
+                eprintln!(
+                    "M={m} mask={prescale_mask:#x}: mixed diff={diff_m}/{} max_abs={max_m:.6} | inj diff={diff_i}/{} max_abs={max_i:.6}",
+                    rm.len(),
+                    ri.len()
+                );
+            }
         }
     }
 
@@ -3745,13 +3829,12 @@ mod tests {
         let mut err = [0 as c_char; 256];
 
         // Warmup
+        let null_arr = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
         for _ in 0..10 {
-            let mut f_m = mlx::mlx_array {
-                ctx: std::ptr::null_mut(),
-            };
-            let mut f_i = mlx::mlx_array {
-                ctx: std::ptr::null_mut(),
-            };
+            let mut f_m = null_arr;
+            let mut f_i = null_arr;
             unsafe {
                 onnxrt_mlx_qwen4_mhc_pre(
                     &mut f_m,
@@ -3761,6 +3844,9 @@ mod tests {
                     s_down,
                     w_up,
                     s_up,
+                    0x3,
+                    null_arr,
+                    null_arr,
                     stream.as_raw(),
                     err.as_mut_ptr(),
                     err.len(),
@@ -3808,7 +3894,7 @@ mod tests {
             for i in 0..80 {
                 let k = i % n_unique;
                 let raw260 = crate::ops::packed_matmul::nax_std_int4_matmul(
-                    &mut ctx, hn, wd_list[k], sd_list[k], 260, 8192,
+                    &mut ctx, hn, wd_list[k], sd_list[k], 260, 8192, true, None,
                 )
                 .unwrap();
                 let mut d_raw = mlx::mlx_array {
@@ -3830,7 +3916,7 @@ mod tests {
                 let down = ctx.keep(Array::from_raw(d_raw));
                 let inj = ctx.keep(Array::from_raw(i_raw));
                 let up_raw = crate::ops::packed_matmul::nax_std_int4_matmul(
-                    &mut ctx, down, wu_list[k], su_list[k], 8192, 256,
+                    &mut ctx, down, wu_list[k], su_list[k], 8192, 256, true, None,
                 )
                 .unwrap();
                 let mut m_raw = mlx::mlx_array {
@@ -3862,12 +3948,8 @@ mod tests {
             let t = Instant::now();
             for i in 0..80 {
                 let k = i % n_unique;
-                let mut f_m = mlx::mlx_array {
-                    ctx: std::ptr::null_mut(),
-                };
-                let mut f_i = mlx::mlx_array {
-                    ctx: std::ptr::null_mut(),
-                };
+                let mut f_m = null_arr;
+                let mut f_i = null_arr;
                 unsafe {
                     onnxrt_mlx_qwen4_mhc_pre(
                         &mut f_m,
@@ -3877,6 +3959,9 @@ mod tests {
                         sd_list[k],
                         wu_list[k],
                         su_list[k],
+                        0x3,
+                        null_arr,
+                        null_arr,
                         stream.as_raw(),
                         err.as_mut_ptr(),
                         err.len(),
@@ -4023,10 +4108,10 @@ mod tests {
                 mlx::mlx_dtype__MLX_FLOAT16,
             ));
 
-            // Reference unfused pipeline
+            // Reference unfused pipeline (FP32 post-scale)
             let x2 = ctx.reshape(x, &[m, 2048]).unwrap();
             let sh_gu = crate::ops::packed_matmul::nax_std_int4_matmul(
-                &mut ctx, x2, sh_gu_w, sh_gu_s, 1024, 2048,
+                &mut ctx, x2, sh_gu_w, sh_gu_s, 1024, 2048, false, None,
             )
             .unwrap();
             let mut sw_raw = null_arr;
@@ -4044,17 +4129,30 @@ mod tests {
             );
             let sw = ctx.keep(Array::from_raw(sw_raw));
             let sh_dn = crate::ops::packed_matmul::nax_std_int4_matmul(
-                &mut ctx, sw, sh_dn_w, sh_dn_s, 2048, 512,
+                &mut ctx, sw, sh_dn_w, sh_dn_s, 2048, 512, false, None,
             )
             .unwrap();
             let router = crate::ops::packed_matmul::nax_std_int4_matmul(
-                &mut ctx, x2, router_w, router_s, 256, 2048,
+                &mut ctx, x2, router_w, router_s, 256, 2048, false, None,
             )
             .unwrap();
             let qmoe = crate::ops::packed_matmul::nax_qwen4_qmoe(
-                &mut ctx, x2, router, fc1_w, fc1_s, fc2_w, fc2_s,
+                &mut ctx, x2, router, fc1_w, fc1_s, fc2_w, fc2_s, false, false, None, None,
             )
             .unwrap();
+            // Also verify standalone nax_qwen4_qmoe with prescale=true matches post-scale reference
+            let qmoe_pre = crate::ops::packed_matmul::nax_qwen4_qmoe(
+                &mut ctx, x2, router, fc1_w, fc1_s, fc2_w, fc2_s, true, true, None, None,
+            )
+            .unwrap();
+            let qmoe_ref_bits = eval_to_f16_bits(qmoe, (m as usize) * 2048);
+            let qmoe_pre_bits = eval_to_f16_bits(qmoe_pre, (m as usize) * 2048);
+            assert_f16_close(
+                &qmoe_ref_bits,
+                &qmoe_pre_bits,
+                2.5e-2,
+                &format!("M={m} standalone nax_qwen4_qmoe prescale"),
+            );
             // MLX quantized_matmul for sh_gate [1, 2048] with symmetric int4 bias = -8 * scale
             let neg8 = ctx.scalar_f32(-8.0);
             let neg8_h = ctx.astype(neg8, mlx::mlx_dtype__MLX_FLOAT16).unwrap();
@@ -4137,69 +4235,82 @@ mod tests {
                 (ctx.keep(Array::from_raw(r0)), None)
             };
 
-            // Fused Qwen4MoeBlock
-            let mut f0 = null_arr;
-            let mut f1 = null_arr;
-            let rc = unsafe {
-                onnxrt_mlx_qwen4_moe_block(
-                    &mut f0,
-                    &mut f1,
-                    x,
-                    streams,
-                    inject_w,
-                    sh_gu_w,
-                    sh_gu_s,
-                    sh_dn_w,
-                    sh_dn_s,
-                    sh_gate_w,
-                    sh_gate_s,
-                    router_w,
-                    router_s,
-                    fc1_w,
-                    fc1_s,
-                    fc2_w,
-                    fc2_s,
-                    if and_norm { next_scale } else { null_arr },
-                    if and_norm { next_weight } else { null_arr },
-                    if and_norm { 1 } else { 0 },
-                    1e-6,
-                    stream.as_raw(),
-                    err.as_mut_ptr(),
-                    err.len(),
-                )
-            };
-            assert_eq!(rc, 0, "fused moe_block failed: {}", c_err_string(&err));
-            let fus_st = ctx.keep(Array::from_raw(f0));
-            let fus_nm = if and_norm {
-                Some(ctx.keep(Array::from_raw(f1)))
-            } else {
-                None
-            };
-
             let r_st = eval_to_f16_bits(ref_st, (m as usize) * 8192);
-            let f_st = eval_to_f16_bits(fus_st, (m as usize) * 8192);
-            let (_, max_st) = assert_f16_close(
-                &r_st,
-                &f_st,
-                2.5e-2,
-                &format!("Qwen4MoeBlock M={m} and_norm={and_norm} streams"),
-            );
-            let max_nm = if and_norm {
-                let r_nm = eval_to_f16_bits(ref_nm.unwrap(), (m as usize) * 8192);
-                let f_nm = eval_to_f16_bits(fus_nm.unwrap(), (m as usize) * 8192);
-                assert_f16_close(
-                    &r_nm,
-                    &f_nm,
+            let r_nm = ref_nm.map(|a| eval_to_f16_bits(a, (m as usize) * 8192));
+
+            // Fused Qwen4MoeBlock across post-scale (0x0), mixed (0x5), and full prescale (0xF)
+            for prescale_mask in [0x0u32, 0x4, 0x5, 0xF] {
+                let mut f0 = null_arr;
+                let mut f1 = null_arr;
+                let rc = unsafe {
+                    onnxrt_mlx_qwen4_moe_block(
+                        &mut f0,
+                        &mut f1,
+                        x,
+                        streams,
+                        inject_w,
+                        sh_gu_w,
+                        sh_gu_s,
+                        sh_dn_w,
+                        sh_dn_s,
+                        sh_gate_w,
+                        sh_gate_s,
+                        router_w,
+                        router_s,
+                        fc1_w,
+                        fc1_s,
+                        fc2_w,
+                        fc2_s,
+                        if and_norm { next_scale } else { null_arr },
+                        if and_norm { next_weight } else { null_arr },
+                        if and_norm { 1 } else { 0 },
+                        1e-6,
+                        prescale_mask,
+                        null_arr,
+                        null_arr,
+                        null_arr,
+                        null_arr,
+                        null_arr,
+                        stream.as_raw(),
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(rc, 0, "fused moe_block failed: {}", c_err_string(&err));
+                let fus_st = ctx.keep(Array::from_raw(f0));
+                let fus_nm = if and_norm {
+                    Some(ctx.keep(Array::from_raw(f1)))
+                } else {
+                    None
+                };
+
+                let f_st = eval_to_f16_bits(fus_st, (m as usize) * 8192);
+                let (_, max_st) = assert_f16_close(
+                    &r_st,
+                    &f_st,
                     2.5e-2,
-                    &format!("Qwen4MoeBlock M={m} and_norm={and_norm} norm"),
-                )
-                .1
-            } else {
-                0.0
-            };
-            eprintln!(
-                "Qwen4MoeBlock M={m} and_norm={and_norm}: max_streams_diff={max_st:.6}, max_norm_diff={max_nm:.6}"
-            );
+                    &format!(
+                        "Qwen4MoeBlock M={m} and_norm={and_norm} mask={prescale_mask:#x} streams"
+                    ),
+                );
+                let max_nm = if let Some(ref r_nm_bits) = r_nm {
+                    let f_nm = eval_to_f16_bits(fus_nm.unwrap(), (m as usize) * 8192);
+                    assert_f16_close(
+                        r_nm_bits,
+                        &f_nm,
+                        2.5e-2,
+                        &format!(
+                            "Qwen4MoeBlock M={m} and_norm={and_norm} mask={prescale_mask:#x} norm"
+                        ),
+                    )
+                    .1
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "Qwen4MoeBlock M={m} and_norm={and_norm} mask={prescale_mask:#x}: max_streams_diff={max_st:.6}, max_norm_diff={max_nm:.6}"
+                );
+            }
         }
     }
 
@@ -5340,12 +5451,11 @@ mod tests {
             mlx::mlx_dtype__MLX_FLOAT16,
         ));
         let mut err = [0 as c_char; 256];
-        let mut out_mix = mlx::mlx_array {
+        let null_arr = mlx::mlx_array {
             ctx: std::ptr::null_mut(),
         };
-        let mut out_inj = mlx::mlx_array {
-            ctx: std::ptr::null_mut(),
-        };
+        let mut out_mix = null_arr;
+        let mut out_inj = null_arr;
         let rc = unsafe {
             onnxrt_mlx_qwen4_mhc_pre(
                 &mut out_mix,
@@ -5355,6 +5465,9 @@ mod tests {
                 s_down,
                 w_up,
                 s_up,
+                0,
+                null_arr,
+                null_arr,
                 stream.as_raw(),
                 err.as_mut_ptr(),
                 err.len(),
@@ -5404,12 +5517,8 @@ mod tests {
             &[8192, 8],
             mlx::mlx_dtype__MLX_FLOAT16,
         ));
-        let mut out_mix = mlx::mlx_array {
-            ctx: std::ptr::null_mut(),
-        };
-        let mut out_inj = mlx::mlx_array {
-            ctx: std::ptr::null_mut(),
-        };
+        let mut out_mix = null_arr;
+        let mut out_inj = null_arr;
         let rc = unsafe {
             onnxrt_mlx_qwen4_mhc_pre(
                 &mut out_mix,
@@ -5419,6 +5528,9 @@ mod tests {
                 s_down,
                 w_up,
                 s_up,
+                0x1, // s_down=1.0 (prescale-safe), s_up=1025.0 (must stay FP32 post-scale)
+                null_arr,
+                null_arr,
                 stream.as_raw(),
                 err.as_mut_ptr(),
                 err.len(),
@@ -5608,6 +5720,12 @@ mod tests {
                     null_arr,
                     0,
                     1e-5,
+                    0,
+                    null_arr,
+                    null_arr,
+                    null_arr,
+                    null_arr,
+                    null_arr,
                     stream.as_raw(),
                     err.as_mut_ptr(),
                     err.len(),
@@ -5699,6 +5817,12 @@ mod tests {
                 null_arr,
                 0,
                 1e-5,
+                0,
+                null_arr,
+                null_arr,
+                null_arr,
+                null_arr,
+                null_arr,
                 stream.as_raw(),
                 err.as_mut_ptr(),
                 err.len(),
@@ -6320,6 +6444,12 @@ mod tests {
                         if and_norm { next_weight } else { null_arr },
                         if and_norm { 1 } else { 0 },
                         1e-6,
+                        0xF,
+                        null_arr,
+                        null_arr,
+                        null_arr,
+                        null_arr,
+                        null_arr,
                         stream.as_raw(),
                         err.as_mut_ptr(),
                         err.len(),
@@ -6345,6 +6475,1078 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn qwen4_fused_prescale_error_bound_recovers_cancellation_before_nonlinearities() {
+        let _fixup_lock = crate::ops::packed_matmul::FIXUP_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+            return;
+        }
+
+        // Verify error-bounded prescale recovers exact cancellation BEFORE sigmoid/silu in
+        // Qwen4MhcPre (w_down -> 2*sigmoid(0)=1.0) and before top-8 routing/SwiGLU in
+        // Qwen4MoeBlock, with s = 0x3BFF <= 1.0 and x = +/-32768.
+        let s_cancel = 0x3BFFu16;
+        let s1 = half::f16::from_f32(1.0).to_bits();
+        let zero_word = 0x8888_8888u32;
+        let pos_x = half::f16::from_f32(32768.0).to_bits();
+        let neg_x = half::f16::from_f32(-32768.0).to_bits();
+
+        // 1) Qwen4MhcPre down projection (K=8192, 256 groups):
+        //    Groups 0..32: q=15 (+7), x=+32768; Groups 32..256: q=9 (+1), x=-32768 -> exact = 0.0
+        //    (unguarded prescale would give -16384.0 -> 2*sigmoid(-16384) = 0.0 instead of 1.0!).
+        let mut hn_u16 = vec![neg_x; 8192];
+        for v in &mut hn_u16[..32 * 32] {
+            *v = pos_x;
+        }
+        let hn = ctx.keep(Array::from_data(
+            hn_u16.as_ptr().cast(),
+            &[1, 8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let mut w_down_u32 = vec![0x9999_9999u32; 260 * 1024];
+        for r in 0..260 {
+            for w in 0..(32 * 4) {
+                w_down_u32[r * 1024 + w] = 0xFFFF_FFFFu32;
+            }
+        }
+        let mut s_down_u16 = vec![s_cancel; 260 * 256];
+        w_down_u32[..1024].fill(zero_word);
+        w_down_u32[0] = 0x8888_8889;
+        s_down_u16[0] = half::f16::from_f32(1.0 / 8192.0).to_bits();
+        // The up projection's second row cancels across its two 4-group splits.
+        // A 7*x term rounds differently under prescale than seven -x terms.
+        for r in [32, 128, 129, 130, 131, 132, 133, 134] {
+            w_down_u32[r * 1024..(r + 1) * 1024].fill(zero_word);
+            w_down_u32[r * 1024] = 0x8888_8889;
+            s_down_u16[r * 256] = s1;
+        }
+        let mut w_up_u32 = vec![zero_word; 8192 * 32];
+        w_up_u32[0] = 0x8888_8889;
+        w_up_u32[32 + 4] = 0x8888_888F;
+        w_up_u32[32 + 16] = 0x7777_7777;
+        let mut s_up_u16 = vec![s1; 8192 * 8];
+        s_up_u16[0] = half::f16::from_f32(0.125).to_bits();
+        s_up_u16[8 + 1] = s_cancel;
+        s_up_u16[8 + 4] = s_cancel;
+        let w_down = ctx.keep(Array::from_data(
+            w_down_u32.as_ptr().cast(),
+            &[260, 1024],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let s_down = ctx.keep(Array::from_data(
+            s_down_u16.as_ptr().cast(),
+            &[260, 256],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let w_up = ctx.keep(Array::from_data(
+            w_up_u32.as_ptr().cast(),
+            &[8192, 32],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let s_up = ctx.keep(Array::from_data(
+            s_up_u16.as_ptr().cast(),
+            &[8192, 8],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let cw_down = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, w_down, s_down, 32).unwrap(),
+        );
+        let cw_up = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, w_up, s_up, 2 | (1u32 << 31))
+                .unwrap(),
+        );
+        let null_arr = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
+        let mut err = [0 as c_char; 256];
+        crate::ops::packed_matmul::nax_prescale_fixup_count_reset(stream.as_raw());
+        let mut f_m = null_arr;
+        let mut f_i = null_arr;
+        let rc = unsafe {
+            onnxrt_mlx_qwen4_mhc_pre(
+                &mut f_m,
+                &mut f_i,
+                hn,
+                w_down,
+                s_down,
+                w_up,
+                s_up,
+                0x3,
+                cw_down,
+                cw_up,
+                stream.as_raw(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "mhc_pre prescale cancel failed: {}",
+            c_err_string(&err)
+        );
+        let out_inj = ctx.keep(Array::from_raw(f_i));
+        let out_mix = ctx.keep(Array::from_raw(f_m));
+        let mut ref_m = null_arr;
+        let mut ref_i = null_arr;
+        let rc = unsafe {
+            onnxrt_mlx_qwen4_mhc_pre(
+                &mut ref_m,
+                &mut ref_i,
+                hn,
+                w_down,
+                s_down,
+                w_up,
+                s_up,
+                0,
+                null_arr,
+                null_arr,
+                stream.as_raw(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "mhc_pre post-scale reference: {}",
+            c_err_string(&err)
+        );
+        let ref_mix = ctx.keep(Array::from_raw(ref_m));
+        let ref_inj = ctx.keep(Array::from_raw(ref_i));
+        let mix_bits = eval_to_f16_bits(out_mix, 2048);
+        assert_eq!(mix_bits, eval_to_f16_bits(ref_mix, 2048));
+        assert_ne!(mix_bits[0], half::f16::from_f32(-8192.0).to_bits());
+        assert_eq!(mix_bits[1], half::f16::from_f32(-8192.0).to_bits());
+        let inj_bits = eval_to_f16_bits(out_inj, 4);
+        assert_eq!(inj_bits, eval_to_f16_bits(ref_inj, 4));
+        let fixups = crate::ops::packed_matmul::nax_prescale_fixup_count(stream.as_raw());
+        assert!(
+            fixups >= 1,
+            "mhc_pre cancellation rows in down and up must trigger exact replay"
+        );
+        for (i, &b) in inj_bits.iter().enumerate() {
+            let v = half::f16::from_bits(b).to_f32();
+            assert!(
+                (v - 1.0).abs() < 1e-3,
+                "mhc_pre prescale cancellation failed at inj[{i}]: got {v}, expected 1.0"
+            );
+        }
+
+        // 2) Qwen4MoeBlock router + sh_gu cancellation (K=2048, 64 groups, s=0x3BFF):
+        //    Groups 0..8: q=15 (+7), x=+32768; Groups 8..64: q=9 (+1), x=-32768 -> exact = 0.0
+        //    (unguarded prescale would give -4096.0 -> flips router top-8 or SwiGLU!).
+        let mut x_u16 = vec![neg_x; 2048];
+        for v in &mut x_u16[..8 * 32] {
+            *v = pos_x;
+        }
+        let mut sh_gu_u32 = vec![0x9999_9999u32; 1024 * 256];
+        for r in 0..1024 {
+            for w in 0..(8 * 4) {
+                sh_gu_u32[r * 256 + w] = 0xFFFF_FFFFu32;
+            }
+        }
+        let mut router_u32 = vec![0x9999_9999u32; 256 * 256];
+        for r in 0..256 {
+            for w in 0..(8 * 4) {
+                router_u32[r * 256 + w] = 0xFFFF_FFFFu32;
+            }
+        }
+        let x = ctx.keep(Array::from_data(
+            x_u16.as_ptr().cast(),
+            &[1, 2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let streams = ctx.keep(Array::from_data(
+            vec![0u16; 8192].as_ptr().cast(),
+            &[1, 8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let inject_w = ctx.keep(Array::from_data(
+            vec![s1; 4].as_ptr().cast(),
+            &[1, 4],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_gu_w = ctx.keep(Array::from_data(
+            sh_gu_u32.as_ptr().cast(),
+            &[1024, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_gu_s = ctx.keep(Array::from_data(
+            vec![s_cancel; 1024 * 64].as_ptr().cast(),
+            &[1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_dn_w = ctx.keep(Array::from_data(
+            vec![zero_word; 2048 * 64].as_ptr().cast(),
+            &[2048, 64],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_dn_s = ctx.keep(Array::from_data(
+            vec![s1; 2048 * 16].as_ptr().cast(),
+            &[2048, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_gate_w = ctx.keep(Array::from_data(
+            vec![zero_word; 256].as_ptr().cast(),
+            &[1, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_gate_s = ctx.keep(Array::from_data(
+            vec![s1; 64].as_ptr().cast(),
+            &[1, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let router_w = ctx.keep(Array::from_data(
+            router_u32.as_ptr().cast(),
+            &[256, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let router_s = ctx.keep(Array::from_data(
+            vec![s_cancel; 256 * 64].as_ptr().cast(),
+            &[256, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let mut fc1_u32 = vec![zero_word; 256 * 1024 * 256];
+        fc1_u32[0] = 0x8888_8889u32;
+        fc1_u32[512 * 256] = 0x8888_8889u32;
+        let mut fc2_u32 = vec![zero_word; 256 * 2048 * 64];
+        fc2_u32[0] = 0x8888_8889u32;
+        let fc1_w = ctx.keep(Array::from_data(
+            fc1_u32.as_ptr().cast(),
+            &[256, 1024, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let fc1_s = ctx.keep(Array::from_data(
+            vec![s1; 256 * 1024 * 64].as_ptr().cast(),
+            &[256, 1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let fc2_w = ctx.keep(Array::from_data(
+            fc2_u32.as_ptr().cast(),
+            &[256, 2048, 64],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let fc2_s = ctx.keep(Array::from_data(
+            vec![s1; 256 * 2048 * 16].as_ptr().cast(),
+            &[256, 2048, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+
+        let cw_sh_gu = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, sh_gu_w, sh_gu_s, 8).unwrap(),
+        );
+        let cw_router = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, router_w, router_s, 8).unwrap(),
+        );
+        let cw_sh_dn = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, sh_dn_w, sh_dn_s, 8).unwrap(),
+        );
+        let cw_fc1 = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, fc1_w, fc1_s, 8).unwrap(),
+        );
+        let cw_fc2 = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, fc2_w, fc2_s, 8).unwrap(),
+        );
+
+        let mut ref0 = null_arr;
+        let mut ref1 = null_arr;
+        assert_eq!(
+            unsafe {
+                onnxrt_mlx_qwen4_moe_block(
+                    &mut ref0,
+                    &mut ref1,
+                    x,
+                    streams,
+                    inject_w,
+                    sh_gu_w,
+                    sh_gu_s,
+                    sh_dn_w,
+                    sh_dn_s,
+                    sh_gate_w,
+                    sh_gate_s,
+                    router_w,
+                    router_s,
+                    fc1_w,
+                    fc1_s,
+                    fc2_w,
+                    fc2_s,
+                    null_arr,
+                    null_arr,
+                    0,
+                    1e-6,
+                    0x0,
+                    null_arr,
+                    null_arr,
+                    null_arr,
+                    null_arr,
+                    null_arr,
+                    stream.as_raw(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            0
+        );
+        let ref_st = ctx.keep(Array::from_raw(ref0));
+        let ref_bits = eval_to_f16_bits(ref_st, 8192);
+
+        crate::ops::packed_matmul::nax_prescale_fixup_count_reset(stream.as_raw());
+        let mut pre0 = null_arr;
+        let mut pre1 = null_arr;
+        assert_eq!(
+            unsafe {
+                onnxrt_mlx_qwen4_moe_block(
+                    &mut pre0,
+                    &mut pre1,
+                    x,
+                    streams,
+                    inject_w,
+                    sh_gu_w,
+                    sh_gu_s,
+                    sh_dn_w,
+                    sh_dn_s,
+                    sh_gate_w,
+                    sh_gate_s,
+                    router_w,
+                    router_s,
+                    fc1_w,
+                    fc1_s,
+                    fc2_w,
+                    fc2_s,
+                    null_arr,
+                    null_arr,
+                    0,
+                    1e-6,
+                    0xF,
+                    cw_sh_gu,
+                    cw_router,
+                    cw_sh_dn,
+                    cw_fc1,
+                    cw_fc2,
+                    stream.as_raw(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            },
+            0
+        );
+        let pre_st = ctx.keep(Array::from_raw(pre0));
+        let pre_bits = eval_to_f16_bits(pre_st, 8192);
+        let moe_fixups = crate::ops::packed_matmul::nax_prescale_fixup_count(stream.as_raw());
+        assert!(
+            moe_fixups > 0,
+            "Qwen4MoeBlock cancellation must trigger selective exact fixup (got fixup_cnt={moe_fixups})"
+        );
+        assert_f16_close(
+            &ref_bits,
+            &pre_bits,
+            1e-3,
+            "Qwen4MoeBlock error-bounded prescale vs exact post-scale on cancellation",
+        );
+
+        let bits = |v| half::f16::from_f32(v).to_bits();
+        let mut x = [0u16; 2048];
+        x[0] = bits(235.625);
+        for i in [32, 64, 96] {
+            x[i] = s1;
+        }
+        let x = ctx.keep(Array::from_data(
+            x.as_ptr().cast(),
+            &[1, 2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let mut router_words = vec![zero_word; 256 * 256];
+        let mut router_scales = vec![s1; 256 * 64];
+        for row in router_words.as_chunks_mut::<256>().0.iter_mut().take(7) {
+            row[4] = 0x8888_8889;
+        }
+        router_words[7 * 256 + 4] = 0x8888_8885;
+        router_words[7 * 256 + 8] = 0x8888_8889;
+        router_words[7 * 256 + 12] = 0x8888_8889;
+        router_scales[7 * 64 + 1] = bits(1366.0 / 2048.0);
+        router_scales[7 * 64 + 2] = bits(2.0);
+        router_scales[7 * 64 + 3] = bits(1.0 / 1024.0);
+        router_words[8 * 256 + 4] = 0x8888_8889;
+        router_scales[8 * 64 + 1] = bits(1.0 / 4096.0);
+        let router_w = ctx.keep(Array::from_data(
+            router_words.as_ptr().cast(),
+            &[256, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let router_s = ctx.keep(Array::from_data(
+            router_scales.as_ptr().cast(),
+            &[256, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let mut shared_words = vec![zero_word; 1024 * 256];
+        let mut shared_scales = vec![s1; 1024 * 64];
+        shared_words[0] = 0x8888_888B;
+        shared_words[512 * 256] = 0x8888_888D;
+        shared_scales[0] = bits(748.0 / 2048.0);
+        shared_scales[512 * 64] = bits(882.0 / 4096.0);
+        let sh_gu_w = ctx.keep(Array::from_data(
+            shared_words.as_ptr().cast(),
+            &[1024, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_gu_s = ctx.keep(Array::from_data(
+            shared_scales.as_ptr().cast(),
+            &[1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_dn_w = ctx.keep(Array::from_data(
+            vec![0x9999_9999u32; 2048 * 64].as_ptr().cast(),
+            &[2048, 64],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        // Encode each candidate expert with one exclusive output lane.
+        fc1_u32.fill(zero_word);
+        fc2_u32.fill(zero_word);
+        for id in 0..9 {
+            fc1_u32[id * 1024 * 256 + 4] = 0x8888_8889;
+            fc1_u32[(id * 1024 + 1) * 256 + 4] = 0x8888_8889;
+            fc2_u32[(id * 2048 + id) * 64] = 0x8888_8889;
+        }
+        let fc1_w = ctx.keep(Array::from_data(
+            fc1_u32.as_ptr().cast(),
+            &[256, 1024, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let fc2_w = ctx.keep(Array::from_data(
+            fc2_u32.as_ptr().cast(),
+            &[256, 2048, 64],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_zero_w = ctx.keep(Array::from_data(
+            vec![zero_word; 1024 * 256].as_ptr().cast(),
+            &[1024, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let cw = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, sh_gu_w, sh_gu_s, 8).unwrap(),
+        );
+        let mut run = |sh_w, sh_scale, down_w, weight_err, mask| {
+            let mut out = null_arr;
+            let mut unused = null_arr;
+            let rc = unsafe {
+                onnxrt_mlx_qwen4_moe_block(
+                    &mut out,
+                    &mut unused,
+                    x,
+                    streams,
+                    inject_w,
+                    sh_w,
+                    sh_scale,
+                    down_w,
+                    sh_dn_s,
+                    sh_gate_w,
+                    sh_gate_s,
+                    router_w,
+                    router_s,
+                    fc1_w,
+                    fc1_s,
+                    fc2_w,
+                    fc2_s,
+                    null_arr,
+                    null_arr,
+                    0,
+                    1e-6,
+                    mask,
+                    weight_err,
+                    null_arr,
+                    null_arr,
+                    null_arr,
+                    null_arr,
+                    stream.as_raw(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(rc, 0, "Qwen4MoeBlock: {}", c_err_string(&err));
+            let out = Array::from_raw(out);
+            eval_to_f16_bits(out.as_raw(), 8192)
+        };
+        let ids = |out: &[u16]| -> Vec<usize> { (0..9).filter(|&id| out[id] != 0).collect() };
+        for mask in [0, 1] {
+            let output = run(sh_zero_w, sh_gu_s, sh_dn_w, null_arr, mask);
+            assert_eq!(ids(&output), [0, 1, 2, 3, 4, 5, 6, 8]);
+            let output = run(sh_gu_w, sh_gu_s, sh_dn_w, cw, mask);
+            assert_eq!(output[9], half::f16::INFINITY.to_bits());
+        }
+    }
+
+    #[test]
+    fn qwen4_mhc_pre_nax_prescale_down_amplification_triggers_exact_replay() {
+        let _fixup_lock = crate::ops::packed_matmul::FIXUP_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+            return;
+        }
+        // Construct an input where mhc_down prescale has non-overflowing cancellation error on
+        // all 256 columns, while w_up has exact power-of-two scales (c_w_up == 0) that amplify
+        // the propagated mhc_down rounding error across all 256 columns into sigmoid(u) * h.
+        let mut hn_u16 = vec![half::f16::from_f32(0.0).to_bits(); 8192];
+        for v in hn_u16.iter_mut().take(32) {
+            *v = half::f16::from_f32(128.0).to_bits();
+        }
+        for v in hn_u16.iter_mut().skip(32).take(32) {
+            *v = half::f16::from_f32(-128.0).to_bits();
+        }
+        hn_u16[2048] = half::f16::from_f32(256.0).to_bits();
+        let hn = ctx.keep(Array::from_data(
+            hn_u16.as_ptr().cast(),
+            &[1, 8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let zero_word = 0x8888_8888u32;
+        let s_non_pow2 = half::f16::from_f32(0.3).to_bits();
+        let s_exact = half::f16::from_f32(2.1015625).to_bits();
+        let mut w_down_u32 = vec![zero_word; 260 * 1024];
+        let mut s_down_u16 = vec![0u16; 260 * 256];
+        for r in 0..256 {
+            for k in 0..4 {
+                w_down_u32[r * 1024 + k] = 0xFFFF_FFFF; // q = +7
+                w_down_u32[r * 1024 + 4 + k] = 0x9999_9999; // q = +1
+            }
+            s_down_u16[r * 256] = s_non_pow2;
+            s_down_u16[r * 256 + 1] = s_exact;
+        }
+        let mut w_up_u32 = vec![zero_word; 8192 * 32];
+        let mut s_up_u16 = vec![0u16; 8192 * 8];
+        let s_up_pow2 = half::f16::from_f32(0.125).to_bits();
+        // Stream 1, col 0 -> row 2048 in w_up: exact power-of-two scale (zero w_up prescale err).
+        for k in 0..32 {
+            w_up_u32[2048 * 32 + k] = 0xFFFF_FFFF;
+        }
+        for g in 0..8 {
+            s_up_u16[2048 * 8 + g] = s_up_pow2;
+        }
+        let w_down = ctx.keep(Array::from_data(
+            w_down_u32.as_ptr().cast(),
+            &[260, 1024],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let s_down = ctx.keep(Array::from_data(
+            s_down_u16.as_ptr().cast(),
+            &[260, 256],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let w_up = ctx.keep(Array::from_data(
+            w_up_u32.as_ptr().cast(),
+            &[8192, 32],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let s_up = ctx.keep(Array::from_data(
+            s_up_u16.as_ptr().cast(),
+            &[8192, 8],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let cw_down = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, w_down, s_down, 32).unwrap(),
+        );
+        let cw_up = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, w_up, s_up, 2 | (1u32 << 31))
+                .unwrap(),
+        );
+        let null_arr = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
+        let mut err = [0 as c_char; 256];
+        let mut ref_m = null_arr;
+        let mut ref_i = null_arr;
+        let rc = unsafe {
+            onnxrt_mlx_qwen4_mhc_pre(
+                &mut ref_m,
+                &mut ref_i,
+                hn,
+                w_down,
+                s_down,
+                w_up,
+                s_up,
+                0,
+                null_arr,
+                null_arr,
+                stream.as_raw(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(rc, 0, "mhc_pre ref failed: {}", c_err_string(&err));
+        let ref_mix_bits = eval_to_f16_bits(ctx.keep(Array::from_raw(ref_m)), 2048);
+        let ref_inj_bits = eval_to_f16_bits(ctx.keep(Array::from_raw(ref_i)), 4);
+
+        for mask in [1u32, 3u32] {
+            crate::ops::packed_matmul::nax_prescale_fixup_count_reset(stream.as_raw());
+            let mut f_m = null_arr;
+            let mut f_i = null_arr;
+            let rc = unsafe {
+                onnxrt_mlx_qwen4_mhc_pre(
+                    &mut f_m,
+                    &mut f_i,
+                    hn,
+                    w_down,
+                    s_down,
+                    w_up,
+                    s_up,
+                    mask,
+                    cw_down,
+                    cw_up,
+                    stream.as_raw(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(rc, 0, "mhc_pre mask={mask} failed: {}", c_err_string(&err));
+            let mix_bits = eval_to_f16_bits(ctx.keep(Array::from_raw(f_m)), 2048);
+            let inj_bits = eval_to_f16_bits(ctx.keep(Array::from_raw(f_i)), 4);
+            let fixups = crate::ops::packed_matmul::nax_prescale_fixup_count(stream.as_raw());
+            assert_eq!(
+                mix_bits, ref_mix_bits,
+                "mhc_pre mask={mask} must match post-scale reference bit-for-bit under mhc_down amplification"
+            );
+            assert_eq!(inj_bits, ref_inj_bits);
+            assert!(
+                fixups >= 1,
+                "mhc_pre mask={mask} must trigger Pass-2 exact replay on amplified mhc_down error"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_nax_prescale_m5_perf_guard() {
+        let _fixup_lock = crate::ops::packed_matmul::FIXUP_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+            return;
+        }
+        let null_arr = mlx::mlx_array {
+            ctx: std::ptr::null_mut(),
+        };
+        let mut err = [0 as c_char; 256];
+        let mut seed = 0x4a1f_9b2c_8e3d_7051u64;
+        let rand_f16 = |seed: &mut u64, len: usize, scale: f32| -> Vec<u16> {
+            (0..len)
+                .map(|_| {
+                    let u = ((next_u32(seed) & 0xFFFF) as f32) / 32768.0 - 1.0;
+                    half::f16::from_f32(u * scale).to_bits()
+                })
+                .collect()
+        };
+        let rand_scales = |seed: &mut u64, len: usize| -> Vec<u16> {
+            (0..len)
+                .map(|_| {
+                    // Realistic non-power-of-two INT4 scales in [0.004, 0.052] so c_w > 0.
+                    let u = ((next_u32(seed) & 0xFFFF) as f32) / 65536.0;
+                    half::f16::from_f32(0.004 + u * 0.048).to_bits()
+                })
+                .collect()
+        };
+        let rand_u32 =
+            |seed: &mut u64, len: usize| -> Vec<u32> { (0..len).map(|_| next_u32(seed)).collect() };
+
+        // --- 1. Qwen4MhcPre (M=8 decode x80, M=512 prefill x20) ---
+        let wd = ctx.keep(Array::from_data(
+            rand_u32(&mut seed, 260 * 1024).as_ptr().cast(),
+            &[260, 1024],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sd = ctx.keep(Array::from_data(
+            rand_scales(&mut seed, 260 * 256).as_ptr().cast(),
+            &[260, 256],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let wu = ctx.keep(Array::from_data(
+            rand_u32(&mut seed, 8192 * 32).as_ptr().cast(),
+            &[8192, 32],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let su = ctx.keep(Array::from_data(
+            rand_scales(&mut seed, 8192 * 8).as_ptr().cast(),
+            &[8192, 8],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let cw_wd =
+            ctx.keep(crate::ops::packed_matmul::nax_compute_weight_err(&ctx, wd, sd, 32).unwrap());
+        let cw_wu = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, wu, su, 2 | (1u32 << 31))
+                .unwrap(),
+        );
+
+        let mut bench_mhc = |m: usize, iters: usize, mask: u32, hn: mlx::mlx_array| -> (f64, u32) {
+            for _ in 0..4 {
+                let (mut o0, mut o1) = (null_arr, null_arr);
+                let rc = unsafe {
+                    onnxrt_mlx_qwen4_mhc_pre(
+                        &mut o0,
+                        &mut o1,
+                        hn,
+                        wd,
+                        sd,
+                        wu,
+                        su,
+                        mask,
+                        cw_wd,
+                        cw_wu,
+                        stream.as_raw(),
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(rc, 0, "mhc_pre failed: {}", c_err_string(&err));
+                let _a0 = Array::from_raw(o0);
+                let _a1 = Array::from_raw(o1);
+                unsafe {
+                    mlx::mlx_array_eval(o0);
+                    mlx::mlx_array_eval(o1);
+                }
+            }
+            crate::ops::packed_matmul::nax_prescale_fixup_count_reset(stream.as_raw());
+            let mut outs = Vec::with_capacity(iters * 2);
+            let mut eval_vec = crate::mlx::VectorArray::new();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let (mut o0, mut o1) = (null_arr, null_arr);
+                let rc = unsafe {
+                    onnxrt_mlx_qwen4_mhc_pre(
+                        &mut o0,
+                        &mut o1,
+                        hn,
+                        wd,
+                        sd,
+                        wu,
+                        su,
+                        mask,
+                        cw_wd,
+                        cw_wu,
+                        stream.as_raw(),
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(rc, 0);
+                eval_vec.append(o0);
+                eval_vec.append(o1);
+                outs.push(Array::from_raw(o0));
+                outs.push(Array::from_raw(o1));
+            }
+            unsafe {
+                assert_eq!(mlx::mlx_eval(eval_vec.as_raw()), 0);
+                mlx::mlx_synchronize(stream.as_raw());
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let fixups = crate::ops::packed_matmul::nax_prescale_fixup_count(stream.as_raw());
+            let _ = m;
+            (ms, fixups)
+        };
+
+        for &(m, iters, min_speedup) in &[(8usize, 80usize, 0.88f64), (512usize, 20usize, 1.15f64)]
+        {
+            let hn = ctx.keep(Array::from_data(
+                rand_f16(&mut seed, m * 8192, 1.5).as_ptr().cast(),
+                &[m as i32, 8192],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            // Ramp GPU clocks before timed interleaved passes (M=8 x80 is ~1.6ms total).
+            let _ = bench_mhc(m, iters, 0, hn);
+            let _ = bench_mhc(m, iters, 3, hn);
+            let mut off = Vec::new();
+            let mut on = Vec::new();
+            let mut f_on = 0;
+            for masks in [[0, 3], [3, 0], [0, 3], [3, 0]] {
+                for mask in masks {
+                    let (ms, count) = bench_mhc(m, iters, mask, hn);
+                    if mask == 0 {
+                        off.push(ms);
+                    } else {
+                        on.push(ms);
+                        f_on = f_on.max(count);
+                    }
+                }
+            }
+            let (ms_dn, f_dn) = bench_mhc(m, iters, 1, hn);
+            let (ms_up, f_up) = bench_mhc(m, iters, 2, hn);
+            off.sort_by(f64::total_cmp);
+            on.sort_by(f64::total_cmp);
+            let ms_off = (off[1] + off[2]) * 0.5;
+            let ms_on = (on[1] + on[2]) * 0.5;
+            let total_outputs = iters * m * (260 + 8192);
+            let fallback_pct = (f_on as f64) * 100.0 / (total_outputs as f64);
+            let speedup = ms_off / ms_on;
+            eprintln!(
+                "qwen4_perf_guard mhc_pre M={m} x{iters}: off={ms_off:.2}ms dn_only={ms_dn:.2}ms(fix={f_dn}) up_only={ms_up:.2}ms(fix={f_up}) both={ms_on:.2}ms(fix={f_on}, {fallback_pct:.4}%) speedup={speedup:.3}x"
+            );
+            assert!(
+                fallback_pct < 0.5,
+                "mhc_pre M={m}: prescale fallback rate {fallback_pct:.4}% exceeded 0.5% ({f_on}/{total_outputs})"
+            );
+            assert!(
+                speedup >= min_speedup,
+                "mhc_pre M={m}: prescale regressed below {min_speedup:.2}x vs postscale ({ms_off:.2}ms -> {ms_on:.2}ms, {speedup:.3}x)"
+            );
+        }
+
+        // --- 2. Qwen4MoeBlock (M=8 decode x40, M=512 prefill x10) ---
+        let sh_gu_w = ctx.keep(Array::from_data(
+            rand_u32(&mut seed, 1024 * 256).as_ptr().cast(),
+            &[1024, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_gu_s = ctx.keep(Array::from_data(
+            rand_scales(&mut seed, 1024 * 64).as_ptr().cast(),
+            &[1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_dn_w = ctx.keep(Array::from_data(
+            rand_u32(&mut seed, 2048 * 64).as_ptr().cast(),
+            &[2048, 64],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_dn_s = ctx.keep(Array::from_data(
+            rand_scales(&mut seed, 2048 * 16).as_ptr().cast(),
+            &[2048, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let sh_gate_w = ctx.keep(Array::from_data(
+            rand_u32(&mut seed, 256).as_ptr().cast(),
+            &[1, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let sh_gate_s = ctx.keep(Array::from_data(
+            rand_scales(&mut seed, 64).as_ptr().cast(),
+            &[1, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let router_w = ctx.keep(Array::from_data(
+            rand_u32(&mut seed, 256 * 256).as_ptr().cast(),
+            &[256, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let router_s = ctx.keep(Array::from_data(
+            rand_scales(&mut seed, 256 * 64).as_ptr().cast(),
+            &[256, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let fc1_w = ctx.keep(Array::from_data(
+            rand_u32(&mut seed, 256 * 1024 * 256).as_ptr().cast(),
+            &[256, 1024, 256],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let fc1_s = ctx.keep(Array::from_data(
+            rand_scales(&mut seed, 256 * 1024 * 64).as_ptr().cast(),
+            &[256, 1024, 64],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let fc2_w = ctx.keep(Array::from_data(
+            rand_u32(&mut seed, 256 * 2048 * 64).as_ptr().cast(),
+            &[256, 2048, 64],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let fc2_s = ctx.keep(Array::from_data(
+            rand_scales(&mut seed, 256 * 2048 * 16).as_ptr().cast(),
+            &[256, 2048, 16],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let next_scale = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, 2048, 1.0).as_ptr().cast(),
+            &[2048],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let next_weight = ctx.keep(Array::from_data(
+            rand_f16(&mut seed, 8192, 1.0).as_ptr().cast(),
+            &[8192],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let cw_sh_gu = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, sh_gu_w, sh_gu_s, 8).unwrap(),
+        );
+        let cw_router = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, router_w, router_s, 8).unwrap(),
+        );
+        let cw_sh_dn = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, sh_dn_w, sh_dn_s, 8).unwrap(),
+        );
+        let cw_fc1 = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, fc1_w, fc1_s, 8).unwrap(),
+        );
+        let cw_fc2 = ctx.keep(
+            crate::ops::packed_matmul::nax_compute_weight_err(&ctx, fc2_w, fc2_s, 8).unwrap(),
+        );
+
+        let mut bench_moe = |iters: usize,
+                             mask: u32,
+                             x: mlx::mlx_array,
+                             streams: mlx::mlx_array,
+                             inject_w: mlx::mlx_array|
+         -> (f64, u32) {
+            for _ in 0..3 {
+                let (mut r0, mut r1) = (null_arr, null_arr);
+                let rc = unsafe {
+                    onnxrt_mlx_qwen4_moe_block(
+                        &mut r0,
+                        &mut r1,
+                        x,
+                        streams,
+                        inject_w,
+                        sh_gu_w,
+                        sh_gu_s,
+                        sh_dn_w,
+                        sh_dn_s,
+                        sh_gate_w,
+                        sh_gate_s,
+                        router_w,
+                        router_s,
+                        fc1_w,
+                        fc1_s,
+                        fc2_w,
+                        fc2_s,
+                        next_scale,
+                        next_weight,
+                        1,
+                        1e-6,
+                        mask,
+                        cw_sh_gu,
+                        cw_router,
+                        cw_sh_dn,
+                        cw_fc1,
+                        cw_fc2,
+                        stream.as_raw(),
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(rc, 0, "moe_block failed: {}", c_err_string(&err));
+                let _a0 = Array::from_raw(r0);
+                let _a1 = Array::from_raw(r1);
+                unsafe {
+                    mlx::mlx_array_eval(r0);
+                    mlx::mlx_array_eval(r1);
+                }
+            }
+            crate::ops::packed_matmul::nax_prescale_fixup_count_reset(stream.as_raw());
+            let mut outs = Vec::with_capacity(iters * 2);
+            let mut eval_vec = crate::mlx::VectorArray::new();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let (mut r0, mut r1) = (null_arr, null_arr);
+                let rc = unsafe {
+                    onnxrt_mlx_qwen4_moe_block(
+                        &mut r0,
+                        &mut r1,
+                        x,
+                        streams,
+                        inject_w,
+                        sh_gu_w,
+                        sh_gu_s,
+                        sh_dn_w,
+                        sh_dn_s,
+                        sh_gate_w,
+                        sh_gate_s,
+                        router_w,
+                        router_s,
+                        fc1_w,
+                        fc1_s,
+                        fc2_w,
+                        fc2_s,
+                        next_scale,
+                        next_weight,
+                        1,
+                        1e-6,
+                        mask,
+                        cw_sh_gu,
+                        cw_router,
+                        cw_sh_dn,
+                        cw_fc1,
+                        cw_fc2,
+                        stream.as_raw(),
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                };
+                assert_eq!(rc, 0);
+                eval_vec.append(r0);
+                eval_vec.append(r1);
+                outs.push(Array::from_raw(r0));
+                outs.push(Array::from_raw(r1));
+            }
+            unsafe {
+                assert_eq!(mlx::mlx_eval(eval_vec.as_raw()), 0);
+                mlx::mlx_synchronize(stream.as_raw());
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let fixups = crate::ops::packed_matmul::nax_prescale_fixup_count(stream.as_raw());
+            (ms, fixups)
+        };
+
+        for &(m, iters) in &[(8usize, 40usize), (512usize, 10usize)] {
+            let x = ctx.keep(Array::from_data(
+                rand_f16(&mut seed, m * 2048, 1.5).as_ptr().cast(),
+                &[m as i32, 2048],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let streams = ctx.keep(Array::from_data(
+                rand_f16(&mut seed, m * 8192, 1.5).as_ptr().cast(),
+                &[m as i32, 8192],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let inject_w = ctx.keep(Array::from_data(
+                rand_f16(&mut seed, m * 4, 1.0).as_ptr().cast(),
+                &[m as i32, 4],
+                mlx::mlx_dtype__MLX_FLOAT16,
+            ));
+            let (ms_0, _) = bench_moe(iters, 0x0, x, streams, inject_w);
+            let (ms_3, f_3) = bench_moe(iters, 0x3, x, streams, inject_w);
+            let (ms_7, f_7) = bench_moe(iters, 0x7, x, streams, inject_w);
+            let (ms_b, f_b) = bench_moe(iters, 0xB, x, streams, inject_w);
+            let (ms_f, f_f) = bench_moe(iters, 0xF, x, streams, inject_w);
+            let total_outputs = iters * m * (1024 + 256 + 2048 + 8 * 1024 + 8 * 2048);
+            let fallback_pct = (f_f as f64) * 100.0 / (total_outputs as f64);
+            let speedup = ms_0 / ms_f;
+            eprintln!(
+                "qwen4_perf_guard moe_block M={m} x{iters}: off(0x0)={ms_0:.2}ms pre+shdn(0x3)={ms_3:.2}ms(fix={f_3}) +fc1(0x7)={ms_7:.2}ms(fix={f_7}) +fc2(0xB)={ms_b:.2}ms(fix={f_b}) all(0xF)={ms_f:.2}ms(fix={f_f}, {fallback_pct:.4}%) speedup={speedup:.3}x"
+            );
+            assert!(
+                fallback_pct < 0.5,
+                "moe_block M={m}: prescale fallback rate {fallback_pct:.4}% exceeded 0.5% ({f_f}/{total_outputs})"
+            );
+            assert!(
+                speedup >= 1.15,
+                "moe_block M={m}: prescale regressed below 1.15x vs postscale ({ms_0:.2}ms -> {ms_f:.2}ms, {speedup:.3}x)"
+            );
         }
     }
 

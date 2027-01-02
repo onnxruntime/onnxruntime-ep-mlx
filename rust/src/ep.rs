@@ -18,6 +18,7 @@ use crate::sys::ort;
 pub struct SessionConfig {
     pub enable_compile: bool,
     pub int8_nax_fast: Option<bool>,
+    pub nax_prescale: Option<bool>,
     pub execution_mode: SessionExecutionMode,
 }
 
@@ -29,6 +30,7 @@ pub struct MlxEp {
     name: CString,
     enable_compile: bool,
     int8_nax_fast: Option<bool>,
+    nax_prescale: Option<bool>,
     memory_info: *mut ort::OrtMemoryInfo,
     quarantine: Arc<SessionQuarantine>,
     shadow: Arc<ShadowPipeline>,
@@ -68,6 +70,7 @@ impl MlxEp {
             name: name.to_owned(),
             enable_compile: config.enable_compile,
             int8_nax_fast: config.int8_nax_fast,
+            nax_prescale: config.nax_prescale,
             memory_info,
             quarantine: Arc::new(SessionQuarantine::new()),
             shadow,
@@ -198,6 +201,7 @@ unsafe extern "C" fn compile(
                 crate::runtime::CompileOptions {
                     enable_compile: ep.enable_compile,
                     int8_nax_fast: ep.int8_nax_fast,
+                    nax_prescale: ep.nax_prescale,
                     quarantine: Arc::clone(&ep.quarantine),
                     shadow: Arc::clone(&ep.shadow),
                     parallel_worker: ep.parallel_worker.clone(),

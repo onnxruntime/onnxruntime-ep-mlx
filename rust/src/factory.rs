@@ -282,6 +282,11 @@ unsafe fn create_ep_impl(
                 Ok(value) => value,
                 Err(status) => return status,
             };
+        let nax_prescale =
+            match crate::config::boolean(&*f.ort_api, session_options, c"ep.mlx.nax_prescale") {
+                Ok(value) => value,
+                Err(status) => return status,
+            };
         let execution_mode =
             match crate::config::session_execution_mode(&*f.ort_api, session_options) {
                 Ok(value) => value,
@@ -319,6 +324,7 @@ unsafe fn create_ep_impl(
             crate::ep::SessionConfig {
                 enable_compile,
                 int8_nax_fast,
+                nax_prescale,
                 execution_mode,
             },
             memory,

@@ -29,6 +29,27 @@ unsafe extern "C" {
         error_len: usize,
     ) -> c_int;
     fn onnxrt_mlx_supports_nax_matmul(stream: mlx::mlx_stream) -> c_int;
+    fn onnxrt_mlx_nax_compute_weight_err(
+        result: *mut mlx::mlx_array,
+        w: mlx::mlx_array,
+        s: mlx::mlx_array,
+        k_split: u32,
+        stream: mlx::mlx_stream,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> c_int;
+    #[cfg(test)]
+    fn onnxrt_mlx_nax_prescale_fixup_count(stream: mlx::mlx_stream) -> u32;
+    #[cfg(test)]
+    fn onnxrt_mlx_nax_prescale_fixup_count_reset(stream: mlx::mlx_stream);
+    #[cfg(test)]
+    fn onnxrt_mlx_nax_prescale_occupancy_probe(
+        out_max_threads: *mut u32,
+        out_simd_width: *mut u32,
+        out_tg_mem_bytes: *mut u32,
+        variant: c_int,
+        stream: mlx::mlx_stream,
+    ) -> c_int;
     fn onnxrt_mlx_nax_std_int4_matmul(
         result: *mut mlx::mlx_array,
         a: mlx::mlx_array,
@@ -36,6 +57,8 @@ unsafe extern "C" {
         s: mlx::mlx_array,
         n: c_int,
         k: c_int,
+        prescale: c_int,
+        c_w: mlx::mlx_array,
         stream: mlx::mlx_stream,
         error: *mut c_char,
         error_len: usize,
@@ -60,6 +83,10 @@ unsafe extern "C" {
         fc1_s: mlx::mlx_array,
         fc2_w: mlx::mlx_array,
         fc2_s: mlx::mlx_array,
+        fc1_prescale: c_int,
+        fc2_prescale: c_int,
+        fc1_cw: mlx::mlx_array,
+        fc2_cw: mlx::mlx_array,
         stream: mlx::mlx_stream,
         error: *mut c_char,
         error_len: usize,
@@ -99,6 +126,72 @@ pub(crate) fn supports_nax_matmul(ctx: &TranslationContext) -> bool {
     unsafe { onnxrt_mlx_supports_nax_matmul(ctx.stream()) != 0 }
 }
 
+pub(crate) fn nax_compute_weight_err(
+    ctx: &TranslationContext,
+    w: mlx::mlx_array,
+    s: mlx::mlx_array,
+    k_split: u32,
+) -> Result<Array, MlxError> {
+    let mut raw = unsafe { mlx::mlx_array_new() };
+    let mut error = [0 as c_char; 256];
+    let rc = unsafe {
+        onnxrt_mlx_nax_compute_weight_err(
+            &mut raw,
+            w,
+            s,
+            k_split,
+            ctx.stream(),
+            error.as_mut_ptr(),
+            error.len(),
+        )
+    };
+    let out = Array::from_raw(raw);
+    if rc != 0 {
+        let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+        return Err(format!("NAX prescale weight error bound failed: {detail}"));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) static FIXUP_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn nax_prescale_fixup_count(stream: mlx::mlx_stream) -> u32 {
+    unsafe { onnxrt_mlx_nax_prescale_fixup_count(stream) }
+}
+
+#[cfg(test)]
+pub(crate) fn nax_prescale_fixup_count_reset(stream: mlx::mlx_stream) {
+    unsafe { onnxrt_mlx_nax_prescale_fixup_count_reset(stream) }
+}
+
+#[cfg(test)]
+pub(crate) fn nax_prescale_occupancy_probe(
+    variant: i32,
+    stream: mlx::mlx_stream,
+) -> Result<(u32, u32, u32), MlxError> {
+    let mut max_threads = 0u32;
+    let mut simd_width = 0u32;
+    let mut tg_mem_bytes = 0u32;
+    let rc = unsafe {
+        onnxrt_mlx_nax_prescale_occupancy_probe(
+            &mut max_threads,
+            &mut simd_width,
+            &mut tg_mem_bytes,
+            variant,
+            stream,
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "NAX prescale occupancy probe failed for variant {variant} (rc={rc})"
+        ));
+    }
+    Ok((max_threads, simd_width, tg_mem_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn nax_std_int4_matmul(
     ctx: &mut TranslationContext,
     a: mlx::mlx_array,
@@ -106,10 +199,28 @@ pub(crate) fn nax_std_int4_matmul(
     s: mlx::mlx_array,
     n: i32,
     k: i32,
+    prescale: bool,
+    c_w: Option<mlx::mlx_array>,
 ) -> Result<mlx::mlx_array, MlxError> {
     let mut error = [0 as c_char; 256];
+    let prescale_i: c_int = i32::from(prescale);
+    let cw_raw = c_w.unwrap_or(mlx::mlx_array {
+        ctx: std::ptr::null_mut(),
+    });
     ctx.emit(|res, stream| unsafe {
-        onnxrt_mlx_nax_std_int4_matmul(res, a, w, s, n, k, stream, error.as_mut_ptr(), error.len())
+        onnxrt_mlx_nax_std_int4_matmul(
+            res,
+            a,
+            w,
+            s,
+            n,
+            k,
+            prescale_i,
+            cw_raw,
+            stream,
+            error.as_mut_ptr(),
+            error.len(),
+        )
     })
     .map_err(|_| {
         let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
@@ -117,6 +228,7 @@ pub(crate) fn nax_std_int4_matmul(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn nax_qwen4_qmoe(
     ctx: &mut TranslationContext,
     x: mlx::mlx_array,
@@ -125,8 +237,19 @@ pub(crate) fn nax_qwen4_qmoe(
     fc1_s: mlx::mlx_array,
     fc2_w: mlx::mlx_array,
     fc2_s: mlx::mlx_array,
+    fc1_prescale: bool,
+    fc2_prescale: bool,
+    fc1_cw: Option<mlx::mlx_array>,
+    fc2_cw: Option<mlx::mlx_array>,
 ) -> Result<mlx::mlx_array, MlxError> {
     let mut error = [0 as c_char; 256];
+    let fc1_p: c_int = i32::from(fc1_prescale);
+    let fc2_p: c_int = i32::from(fc2_prescale);
+    let null_arr = mlx::mlx_array {
+        ctx: std::ptr::null_mut(),
+    };
+    let fc1_cw_raw = fc1_cw.unwrap_or(null_arr);
+    let fc2_cw_raw = fc2_cw.unwrap_or(null_arr);
     ctx.emit(|res, stream| unsafe {
         onnxrt_mlx_nax_qwen4_qmoe(
             res,
@@ -136,6 +259,10 @@ pub(crate) fn nax_qwen4_qmoe(
             fc1_s,
             fc2_w,
             fc2_s,
+            fc1_p,
+            fc2_p,
+            fc1_cw_raw,
+            fc2_cw_raw,
             stream,
             error.as_mut_ptr(),
             error.len(),
@@ -1014,11 +1141,19 @@ mod tests {
                 &[n as i32, (k / 8) as i32],
                 mlx::mlx_dtype__MLX_UINT32,
             ));
-            let y_arr = nax_std_int4_matmul(&mut ctx, a_arr, w_arr, s_arr, n as i32, k as i32)
+            for prescale in [false, true] {
+                let y_arr = nax_std_int4_matmul(
+                    &mut ctx, a_arr, w_arr, s_arr, n as i32, k as i32, prescale, None,
+                )
                 .expect("nax_std_int4_matmul");
-            let actual = eval_f16_to_f32(&mut ctx, y_arr, m * n);
-            let expected = ref_matmul(&a_f16, &codes, &s_f16, m, n, k, 8.0);
-            assert_close(&actual, &expected, &format!("nax_std_int4_m{m}_k{k}_n{n}"));
+                let actual = eval_f16_to_f32(&mut ctx, y_arr, m * n);
+                let expected = ref_matmul(&a_f16, &codes, &s_f16, m, n, k, 8.0);
+                assert_close(
+                    &actual,
+                    &expected,
+                    &format!("nax_std_int4_m{m}_k{k}_n{n}_prescale{prescale}"),
+                );
+            }
         }
 
         // Large-N schedule (N >= 32768 && groups >= 16 -> std_int4_ks8_k16_v2_{m8,m16}), verified
@@ -1052,33 +1187,100 @@ mod tests {
                 &[n as i32, (k / 8) as i32],
                 mlx::mlx_dtype__MLX_UINT32,
             ));
-            let y_arr = nax_std_int4_matmul(&mut ctx, a_arr, w_arr, s_arr, n as i32, k as i32)
-                .expect("nax_std_int4_matmul large-N");
             let ref_arr = quantized_matmul_affine4(&mut ctx, a_arr, w_arr, s_arr, b_arr)
                 .expect("quantized_matmul reference");
-            let actual = eval_f16_to_f32(&mut ctx, y_arr, m * n);
             let expected_gpu = eval_f16_to_f32(&mut ctx, ref_arr, m * n);
-            assert_close(
-                &actual,
-                &expected_gpu,
-                &format!("nax_std_int4_large_n_gpu_m{m}_k{k}_n{n}"),
-            );
-            for col in [0usize, 1, 31, 32, 1024, 16383, 16384, n - 32, n - 1] {
-                for r in 0..m {
-                    let mut acc = 0.0f32;
-                    for g in 0..groups {
-                        let sc = s_f16[col * groups + g];
-                        for j in 0..32 {
-                            let kk = g * 32 + j;
-                            acc += a_f16[r * k + kk] * (f32::from(codes[col * k + kk]) - 8.0) * sc;
+            for prescale in [false, true] {
+                let y_arr = nax_std_int4_matmul(
+                    &mut ctx, a_arr, w_arr, s_arr, n as i32, k as i32, prescale, None,
+                )
+                .expect("nax_std_int4_matmul large-N");
+                let actual = eval_f16_to_f32(&mut ctx, y_arr, m * n);
+                assert_close(
+                    &actual,
+                    &expected_gpu,
+                    &format!("nax_std_int4_large_n_gpu_m{m}_k{k}_n{n}_prescale{prescale}"),
+                );
+                for col in [0usize, 1, 31, 32, 1024, 16383, 16384, n - 32, n - 1] {
+                    for r in 0..m {
+                        let mut acc = 0.0f32;
+                        for g in 0..groups {
+                            let sc = s_f16[col * groups + g];
+                            for j in 0..32 {
+                                let kk = g * 32 + j;
+                                acc +=
+                                    a_f16[r * k + kk] * (f32::from(codes[col * k + kk]) - 8.0) * sc;
+                            }
                         }
+                        let got = actual[r * n + col];
+                        let err = (got - acc).abs();
+                        let tol = 3e-2 + 2.5e-2 * acc.abs();
+                        assert!(
+                            err <= tol,
+                            "nax_std_int4_large_n_cpu m={m} k={k} n={n} prescale={prescale} r={r} col={col}: got={got} acc={acc}"
+                        );
                     }
-                    let got = actual[r * n + col];
-                    let err = (got - acc).abs();
-                    let tol = 3e-2 + 2.5e-2 * acc.abs();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nax_std_int4_postscale_preserves_large_scale_cancellation() {
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let ctx_probe = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !supports_nax_matmul(&ctx_probe) {
+            return;
+        }
+        drop(ctx_probe);
+
+        // With scale = 1025.0 and weights (+5, +2, -7) in group 0:
+        //   FP32 post-scale: ((+5) + (+2) + (-7)) * 1025.0 = 0.0 (exact).
+        //   FP16 pre-scale:  half(+5*1025)=5124, half(+2*1025)=2050, half(-7*1025)=-7176 => -2.0.
+        for &(m, k, n) in &[(1usize, 32usize, 64usize), (8, 512, 32768)] {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            let groups = k / 32;
+            let a_vals = vec![1.0f32; m * k];
+            let mut codes = vec![8u8; n * k];
+            for col in 0..n {
+                codes[col * k] = 13; // +5
+                codes[col * k + 1] = 10; // +2
+                codes[col * k + 2] = 1; // -7
+            }
+            let s_vals = vec![1025.0f32; n * groups];
+            let (a_arr, _) = make_f16_array(&mut ctx, &a_vals, &[m as i32, k as i32]);
+            let (s_arr, _) = make_f16_array(&mut ctx, &s_vals, &[n as i32, groups as i32]);
+            let w_packed = pack_std_int4(&codes, n, k);
+            let w_arr = ctx.keep(Array::from_data(
+                w_packed.as_ptr().cast(),
+                &[n as i32, (k / 8) as i32],
+                mlx::mlx_dtype__MLX_UINT32,
+            ));
+            let y_post = nax_std_int4_matmul(
+                &mut ctx, a_arr, w_arr, s_arr, n as i32, k as i32, false, None,
+            )
+            .expect("nax_std_int4_matmul postscale");
+            let actual = eval_f16_to_f32(&mut ctx, y_post, m * n);
+            for &col in &[0usize, 31, n - 1] {
+                for r in 0..m {
                     assert!(
-                        err <= tol,
-                        "nax_std_int4_large_n_cpu m={m} k={k} n={n} r={r} col={col}: got={got} acc={acc}"
+                        actual[r * n + col].abs() < 1e-3,
+                        "nax_std_int4 postscale cancellation failed m={m} k={k} n={n} r={r} col={col}: got {}",
+                        actual[r * n + col]
                     );
                 }
             }

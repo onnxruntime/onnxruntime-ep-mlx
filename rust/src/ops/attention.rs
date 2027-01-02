@@ -4177,18 +4177,19 @@ fn sparse_safe_paged_sdpa_chunk(
     v_head: i32,
 ) -> Result<mlx::mlx_array, MlxError> {
     let score_dt = mlx::mlx_dtype__MLX_FLOAT32;
+    let batch = ctx.shape_of(q)[0];
     let q_len = ctx.shape_of(q)[2];
     let s_len = ctx.shape_of(k)[2];
     let g = num_heads / kh_heads;
     let q_f = ctx.astype(q, score_dt)?;
     let q_g = if g > 1 {
-        ctx.reshape(q_f, &[1, kh_heads, g * q_len, k_head])?
+        ctx.reshape(q_f, &[batch, kh_heads, g * q_len, k_head])?
     } else {
         q_f
     };
     let scores_g = capped_attention_logits(ctx, q_g, k, scale, softcap)?;
     let scores = if g > 1 {
-        ctx.reshape(scores_g, &[1, num_heads, q_len, s_len])?
+        ctx.reshape(scores_g, &[batch, num_heads, q_len, s_len])?
     } else {
         scores_g
     };
@@ -4198,13 +4199,13 @@ fn sparse_safe_paged_sdpa_chunk(
     let scores = ctx.where_(allowed, masked, neg_inf_f)?;
     let probs = attention_probs_with_sink(ctx, scores, head_sink)?;
     let probs_g = if g > 1 {
-        ctx.reshape(probs, &[1, kh_heads, g * q_len, s_len])?
+        ctx.reshape(probs, &[batch, kh_heads, g * q_len, s_len])?
     } else {
         probs
     };
     let o_g = ctx.matmul(probs_g, v_clean)?;
     let mut o = if g > 1 {
-        ctx.reshape(o_g, &[1, num_heads, q_len, v_head])?
+        ctx.reshape(o_g, &[batch, num_heads, q_len, v_head])?
     } else {
         o_g
     };
@@ -4225,13 +4226,13 @@ fn sparse_safe_paged_sdpa_chunk(
     let prob_pos = ctx.binary(mlx::mlx_logical_and, allowed, prob_gt_zero)?;
     let prob_pos_f = ctx.astype(prob_pos, score_dt)?;
     let prob_pos_g = if g > 1 {
-        ctx.reshape(prob_pos_f, &[1, kh_heads, g * q_len, s_len])?
+        ctx.reshape(prob_pos_f, &[batch, kh_heads, g * q_len, s_len])?
     } else {
         prob_pos_f
     };
     let signed_inf_g = ctx.matmul(prob_pos_g, v_signed_inf_f)?;
     let signed_inf = if g > 1 {
-        ctx.reshape(signed_inf_g, &[1, num_heads, q_len, v_head])?
+        ctx.reshape(signed_inf_g, &[batch, num_heads, q_len, v_head])?
     } else {
         signed_inf_g
     };
@@ -4241,11 +4242,11 @@ fn sparse_safe_paged_sdpa_chunk(
     let tn_kv = ctx.matmul(allowed_f, v_nonfin_f)?;
     let total_nonfin = if g > 1 {
         let tn_exp = ctx.expand_dims(tn_kv, 2)?;
-        let bshape = [1, kh_heads, g, q_len, v_head];
+        let bshape = [batch, kh_heads, g, q_len, v_head];
         let tn_bc = ctx.emit(|res, st| unsafe {
             mlx::mlx_broadcast_to(res, tn_exp, bshape.as_ptr(), bshape.len(), st)
         })?;
-        ctx.reshape(tn_bc, &[1, num_heads, q_len, v_head])?
+        ctx.reshape(tn_bc, &[batch, num_heads, q_len, v_head])?
     } else {
         tn_kv
     };
@@ -4264,6 +4265,18 @@ fn sparse_safe_paged_sdpa_chunk(
     ctx.where_(sees_nan, nan_f, o)
 }
 
+/// Matches MLX 0.32.4 `ScaledDotProductAttention::use_fallback` for `has_arr_mask=true` on NAX
+/// GPUs, selecting only shapes that execute the fused Steel `sdpa_full` kernel (post-dot FP32
+/// scaling and O(nq * head_dim) tiled FlashAttention memory). Vector (`nq <= 8`) and unfused
+/// fallback shapes pre-scale Q before `Q @ K^T` and/or materialize O(H * nq * s_len) score buffers,
+/// so they route directly to the exact FP32 post-dot chunked path.
+fn sparse_sdpa_uses_fused_steel(nq: i32, k_head: i32, q_dt: mlx::mlx_dtype) -> bool {
+    let f16t = mlx::mlx_dtype__MLX_FLOAT16;
+    nq > 8
+        && (matches!(k_head, 64 | 72 | 80 | 96 | 128)
+            || (k_head == 256 && nq >= 1024 && q_dt == f16t))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sparse_safe_paged_sdpa(
     ctx: &mut TranslationContext,
@@ -4278,6 +4291,66 @@ fn sparse_safe_paged_sdpa(
     nq: i32,
     v_head: i32,
 ) -> Result<mlx::mlx_array, MlxError> {
+    let qs = ctx.shape_of(q);
+    let ks = ctx.shape_of(k);
+    let vs = ctx.shape_of(v);
+    let ms = ctx.shape_of(mask);
+    let kh_heads = ks[1];
+    let s_len = ks[2];
+    let k_head = ks[3];
+    let q_dt = ctx.dtype_of(q);
+    let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+    let f16t = mlx::mlx_dtype__MLX_FLOAT16;
+    let fits_u32 = |dims: &[i32]| -> bool {
+        dims.iter()
+            .try_fold(1u64, |acc, &d| {
+                u64::try_from(d).ok().and_then(|v| acc.checked_mul(v))
+            })
+            .is_some_and(|n| n > 0 && n <= u32::MAX as u64)
+    };
+    if head_sink.is_none()
+        && softcap == 0.0
+        && qs.len() == 4
+        && ks.len() == 4
+        && vs.len() == 4
+        && ms.len() == 4
+        && qs[0] == 1
+        && ks[0] == 1
+        && vs[0] == 1
+        && ms[0] == 1
+        && qs[1] == num_heads
+        && qs[2] == nq
+        && qs[3] == k_head
+        && vs == ks
+        && ms[1] == 1
+        && ms[2] == nq
+        && ms[3] == s_len
+        && nq > 0
+        && s_len > 0
+        && k_head == v_head
+        && k_head > 0
+        && k_head <= 512
+        && kh_heads > 0
+        && num_heads % kh_heads == 0
+        && fits_u32(&qs)
+        && fits_u32(&ks)
+        && fits_u32(&ms)
+        && (q_dt == f32t || q_dt == f16t)
+        && ctx.dtype_of(k) == q_dt
+        && ctx.dtype_of(v) == q_dt
+        && ctx.dtype_of(mask) == q_dt
+        && crate::ops::packed_matmul::supports_nax_matmul(ctx)
+        && sparse_sdpa_uses_fused_steel(nq, k_head, q_dt)
+    {
+        let [k_clean, v_clean, bad_flag] =
+            super::paged_attention::sparse_sdpa_sanitize(ctx, q, k, v, mask, scale)?;
+        let fast_o = paged_sdpa(ctx, q, k_clean, v_clean, scale, Some(mask), None, 0.0)?;
+        ctx.mark_fast("sparse_paged_dense_steel");
+        return super::paged_attention::sparse_sdpa_nonfin_fixup(
+            ctx, q, k, v, mask, fast_o, bad_flag, scale,
+        );
+    }
+
     let neg_inf_s = ctx.scalar_f32(f32::NEG_INFINITY);
     let neg_inf = ctx.astype(neg_inf_s, ctx.dtype_of(mask))?;
     let allowed = ctx.binary(mlx::mlx_greater, mask, neg_inf)?;
@@ -4289,12 +4362,42 @@ fn sparse_safe_paged_sdpa(
     let zero_v = ctx.astype(zero_s, ctx.dtype_of(v))?;
     let k = ctx.where_(any_allowed_kv, k, zero_k)?;
     let v = ctx.where_(any_allowed_kv, v, zero_v)?;
-    if nq == 1 && head_sink.is_none() && softcap == 0.0 {
-        return paged_sdpa(ctx, q, k, v, scale, Some(mask), head_sink, softcap);
-    }
+    ctx.mark_composed("sparse_paged_dense_exact_sdpa: non-direct sparse mask exact fallback");
+    log::debug!(
+        "SparsePagedAttention: using dense-mask exact FP32 two-pass fallback (sparse_safe_exact_sdpa)"
+    );
+    sparse_safe_exact_sdpa(
+        ctx, q, k, v, scale, mask, allowed, head_sink, softcap, num_heads, v_head,
+    )
+}
+
+/// Fallback-only exact order-invariant FP32 two-pass SDPA with IEEE non-finite `V` propagation
+/// for arbitrary `[batch, num_heads, q_len, head]` sparse inputs (both dense-mask
+/// `[1, H, nq, S]` and gathered `[nq, H, 1, capacity]`).
+///
+/// Separate from the direct-paged sparse Metal kernels (`paged_sdpa` / direct sparse decode),
+/// which handle the production hot path. Never calls online-softmax `paged_sdpa`, so key
+/// ordering (ascending, descending, or arbitrary) cannot flip `0 * Inf = NaN` vs `+Inf`.
+#[allow(clippy::too_many_arguments)]
+fn sparse_safe_exact_sdpa(
+    ctx: &mut TranslationContext,
+    q: mlx::mlx_array,
+    k: mlx::mlx_array,
+    v: mlx::mlx_array,
+    scale: f32,
+    mask: mlx::mlx_array,
+    allowed: mlx::mlx_array,
+    head_sink: Option<mlx::mlx_array>,
+    softcap: f32,
+    num_heads: i32,
+    v_head: i32,
+) -> Result<mlx::mlx_array, MlxError> {
     let out_dt = ctx.dtype_of(q);
     let score_dt = mlx::mlx_dtype__MLX_FLOAT32;
+    let qs = ctx.shape_of(q);
     let ks = ctx.shape_of(k);
+    let batch = qs[0];
+    let q_len = qs[2];
     let kh_heads = ks[1];
     let s_len = ks[2];
     let k_head = ks[3];
@@ -4317,7 +4420,7 @@ fn sparse_safe_paged_sdpa(
     let v_signed_inf_f = ctx.where_(v_is_neg_inf, neg_one_f, v_signed_inf_f)?;
 
     const QUERY_CHUNK: i32 = 64;
-    let o = if nq <= QUERY_CHUNK {
+    let o = if q_len <= QUERY_CHUNK {
         sparse_safe_paged_sdpa_chunk(
             ctx,
             q,
@@ -4339,11 +4442,16 @@ fn sparse_safe_paged_sdpa(
         let mask_heads = ctx.shape_of(mask)[1];
         let mut chunks = VectorArray::new();
         let mut q0 = 0;
-        while q0 < nq {
-            let q1 = (q0 + QUERY_CHUNK).min(nq);
-            let q_chunk = slice(ctx, q, &[0, 0, q0, 0], &[1, num_heads, q1, k_head])?;
-            let mask_chunk = slice(ctx, mask, &[0, 0, q0, 0], &[1, mask_heads, q1, s_len])?;
-            let allowed_chunk = slice(ctx, allowed, &[0, 0, q0, 0], &[1, mask_heads, q1, s_len])?;
+        while q0 < q_len {
+            let q1 = (q0 + QUERY_CHUNK).min(q_len);
+            let q_chunk = slice(ctx, q, &[0, 0, q0, 0], &[batch, num_heads, q1, k_head])?;
+            let mask_chunk = slice(ctx, mask, &[0, 0, q0, 0], &[batch, mask_heads, q1, s_len])?;
+            let allowed_chunk = slice(
+                ctx,
+                allowed,
+                &[0, 0, q0, 0],
+                &[batch, mask_heads, q1, s_len],
+            )?;
             let o_chunk = sparse_safe_paged_sdpa_chunk(
                 ctx,
                 q_chunk,
@@ -5219,23 +5327,6 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 let v_sel = ctx.where_(valid_4d, v_sel, zero_v)?;
                 let k_sel = ctx.transpose(k_sel, &[0, 2, 1, 3])?; // [nq, kv_heads, capacity, head]
                 let v_sel = ctx.transpose(v_sel, &[0, 2, 1, 3])?; // [nq, kv_heads, capacity, v_head]
-                let (k_sel, v_sel) = if g > 1 && !super::paged_attention::gpu_stream(ctx)? {
-                    let kr = ctx.reshape(k_sel, &[nq, kv_heads, 1, capacity, head])?;
-                    let kbshape = [nq, kv_heads, g, capacity, head];
-                    let kr = ctx.emit(|res, st| unsafe {
-                        mlx::mlx_broadcast_to(res, kr, kbshape.as_ptr(), kbshape.len(), st)
-                    })?;
-                    let kr = ctx.reshape(kr, &[nq, num_heads, capacity, head])?;
-                    let vr = ctx.reshape(v_sel, &[nq, kv_heads, 1, capacity, v_head])?;
-                    let vbshape = [nq, kv_heads, g, capacity, v_head];
-                    let vr = ctx.emit(|res, st| unsafe {
-                        mlx::mlx_broadcast_to(res, vr, vbshape.as_ptr(), vbshape.len(), st)
-                    })?;
-                    let vr = ctx.reshape(vr, &[nq, num_heads, capacity, v_head])?;
-                    (kr, vr)
-                } else {
-                    (k_sel, v_sel)
-                };
                 let q_sel = ctx.transpose(qh, &[2, 1, 0, 3])?; // [nq, num_heads, 1, head]
                 let q_sel = ctx.astype(q_sel, f32t)?;
                 let k_sel = ctx.astype(k_sel, f32t)?;
@@ -5244,7 +5335,27 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
                 let neg_inf = ctx.scalar_f32(f32::NEG_INFINITY);
                 let mask_sel = ctx.where_(valid, zero_f, neg_inf)?;
                 let mask_sel = ctx.reshape(mask_sel, &[nq, 1, 1, capacity])?;
-                let o = paged_sdpa(ctx, q_sel, k_sel, v_sel, scale, Some(mask_sel), None, 0.0)?;
+                let allowed_sel = ctx.reshape(valid, &[nq, 1, 1, capacity])?;
+                ctx.mark_composed(
+                    "sparse_paged_gathered_exact_sdpa: gathered sparse selection exact fallback",
+                );
+                log::debug!(
+                    "SparsePagedAttention: using gathered exact FP32 two-pass fallback \
+                     (sparse_safe_exact_sdpa, nq={nq}, capacity={capacity})"
+                );
+                let o = sparse_safe_exact_sdpa(
+                    ctx,
+                    q_sel,
+                    k_sel,
+                    v_sel,
+                    scale,
+                    mask_sel,
+                    allowed_sel,
+                    None,
+                    0.0,
+                    num_heads,
+                    v_head,
+                )?;
                 let o = attention_zero_fully_masked_rows(ctx, o, mask_sel)?;
                 let o = ctx.reshape(o, &[nq, out_hidden])?;
                 outs.push(ctx.astype(o, out_dt)?);
@@ -5352,7 +5463,11 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             )
         };
         let mut compute_dt = f32t;
-        if use_fp16_paged_sdpa(nq, visible_total, head, causal, window)
+        if (use_fp16_paged_sdpa(nq, visible_total, head, causal, window)
+            || (sparse
+                && head == 256
+                && sparse_sdpa_uses_fused_steel(nq, head, mlx::mlx_dtype__MLX_FLOAT16)
+                && crate::ops::packed_matmul::supports_nax_matmul(ctx)))
             && head == v_head
             && head_sink.is_none()
             && softcap == 0.0
@@ -5364,8 +5479,8 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             // MLX 0.32.4's single-pass vector kernel (nq == 1, visible_total < 1024,
             // head in {64, 96, 128, 256}) and Steel FlashAttention (nq > 8, !causal,
             // unwindowed, head in {64, 96, 128}) keep reductions in FP32 and match the
-            // FP32 reference in FP16 output precision. Head dim 256 with nq > 1 hits a
-            // slower non-Steel fallback in MLX and stays in FP32.
+            // FP32 reference in FP16 output precision. Sparse D=256 also uses Steel
+            // on NAX for sufficiently wide FP16 queries.
             compute_dt = mlx::mlx_dtype__MLX_FLOAT16;
         }
         let qh = ctx.astype(qh, compute_dt)?;
@@ -6556,5 +6671,804 @@ mod tests {
             max_err <= 1e-3,
             "non-causal FP16 Steel SDPA drifted from FP32 reference: max_err={max_err}"
         );
+    }
+
+    #[test]
+    fn sparse_sdpa_uses_fused_steel_matches_mlx_dispatch_and_preserves_post_dot_d192() {
+        let f16 = mlx::mlx_dtype__MLX_FLOAT16;
+        let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+        assert!(super::sparse_sdpa_uses_fused_steel(4096, 128, f16));
+        assert!(super::sparse_sdpa_uses_fused_steel(4096, 256, f16));
+        assert!(!super::sparse_sdpa_uses_fused_steel(8, 128, f16));
+        assert!(!super::sparse_sdpa_uses_fused_steel(512, 256, f16));
+        assert!(!super::sparse_sdpa_uses_fused_steel(2048, 192, f16));
+        assert!(!super::sparse_sdpa_uses_fused_steel(2048, 256, f32t));
+
+        // Regression: D=192 with nq=16 falls back to MLX's unfused Q-prescaling path if sent
+        // through `paged_sdpa`, turning exact dot(Q, K0) = 0 into non-zero error and yielding
+        // 1.0 instead of 1.5. Routing non-Steel shapes to `sparse_safe_paged_sdpa_chunk` keeps
+        // exact FP32 post-dot scaling.
+        crate::mlx::install_error_handler();
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let (h, nq, kv, d) = (1i32, 16i32, 2i32, 192i32);
+        let mut q_v = vec![0.0f32; (h * nq * d) as usize];
+        for r in 0..nq as usize {
+            q_v[r * d as usize] = 48000.0;
+            q_v[r * d as usize + 1] = 16000.0;
+        }
+        let mut k_v = vec![0.0f32; (h * kv * d) as usize];
+        k_v[0] = 16384.0;
+        k_v[1] = -49152.0;
+        let mut v_v = vec![0.0f32; (h * kv * d) as usize];
+        v_v[0] = 1.0;
+        v_v[d as usize] = 2.0;
+        let mask_v = vec![0.0f32; (nq * kv) as usize];
+        let to_f16 = |c: &mut TranslationContext, data: &[f32], shape: &[i32]| {
+            let a = c.keep(Array::from_data(
+                data.as_ptr().cast(),
+                shape,
+                mlx::mlx_dtype__MLX_FLOAT32,
+            ));
+            c.astype(a, f16).unwrap()
+        };
+        let q = to_f16(&mut ctx, &q_v, &[1, h, nq, d]);
+        let k = to_f16(&mut ctx, &k_v, &[1, h, kv, d]);
+        let v = to_f16(&mut ctx, &v_v, &[1, h, kv, d]);
+        let mask = to_f16(&mut ctx, &mask_v, &[1, 1, nq, kv]);
+        let scale = 1.0f32 / (d as f32).sqrt();
+        let out =
+            super::sparse_safe_paged_sdpa(&mut ctx, q, k, v, scale, mask, None, 0.0, h, nq, d)
+                .unwrap();
+        let out_f32 = ctx.astype(out, f32t).unwrap();
+        let mut arrs = crate::mlx::VectorArray::new();
+        arrs.append(out_f32);
+        crate::mlx::eval(&arrs).unwrap();
+        let got = unsafe { *mlx::mlx_array_data_float32(out_f32) };
+        assert!(
+            (got - 1.5).abs() < 1e-2,
+            "D=192 post-dot scaling must preserve exact cancellation (expected 1.5, got {got})"
+        );
+    }
+
+    struct EnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(vars.len());
+            for &(k, v) in vars {
+                saved.push((k, std::env::var_os(k)));
+                match v {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, old) in self.saved.drain(..).rev() {
+                match old {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_d256_wide_operator_uses_steel_with_row_and_head_isolation() {
+        use crate::engine::{NodeDesc, OutRef, Src, TensorRef};
+        const NQ: i32 = 1024;
+        const D: i32 = 256;
+        const KH: i32 = 2;
+        const BLOCKS: i32 = 5;
+        let f16 = mlx::mlx_dtype__MLX_FLOAT16;
+        let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+            return;
+        }
+        ctx.set_trace_enabled_for_test(true);
+        let output = |name: &str| OutRef {
+            name: name.into(),
+            external: false,
+            ctx_index: 0,
+            otype: crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+        };
+        let mut q = vec![0.0f32; (NQ * KH * D) as usize];
+        for row in q.as_chunks_mut::<{ D as usize }>().0 {
+            row[0] = 1.0;
+        }
+        let mut kc = vec![0.0f32; (BLOCKS * D * KH * D) as usize];
+        kc[0] = -120.0;
+        let mut vc = vec![0.0f32; kc.len()];
+        vc[..D as usize].fill(f32::INFINITY);
+        vc[D as usize..(2 * D) as usize].fill(2.0);
+        let v = vec![6.0f32; q.len()];
+        let k = vec![0.0f32; q.len()];
+        for (name, data, shape) in [
+            ("q", &q, vec![NQ, KH * D]),
+            ("k", &k, vec![NQ, KH * D]),
+            ("v", &v, vec![NQ, KH * D]),
+            ("kc", &kc, vec![BLOCKS, D, KH, D]),
+            ("vc", &vc, vec![BLOCKS, D, KH, D]),
+        ] {
+            let a = ctx.keep(Array::from_data(data.as_ptr().cast(), &shape, f32t));
+            let a = ctx.astype(a, f16).unwrap();
+            ctx.bind(&output(name), a);
+        }
+        let mut ids = vec![1i32; (NQ * 2) as usize];
+        ids[0] = 0;
+        let mut counts = vec![1i32; NQ as usize];
+        counts[0] = 2;
+        counts[2] = 0;
+        for (name, data, shape) in [
+            ("cum", &[0, NQ][..], vec![2]),
+            ("past", &[1][..], vec![1]),
+            ("bt", &[0, 1, 2, 3, 4][..], vec![1, BLOCKS]),
+            ("ids", &ids, vec![NQ, 2]),
+            ("count", &counts, vec![NQ]),
+        ] {
+            let a = ctx.keep(Array::from_data(
+                data.as_ptr().cast(),
+                &shape,
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            ctx.bind(&output(name), a);
+        }
+        let mut node = NodeDesc::new(
+            "SparsePagedAttention".into(),
+            "com.microsoft".into(),
+            1,
+            crate::registry::CompileShapeSafety::Shapeless,
+        );
+        // Two query heads rule out the model-specific direct sparse route.
+        node.ints.insert("num_heads".into(), i64::from(KH));
+        node.ints.insert("kv_num_heads".into(), i64::from(KH));
+        node.floats.insert("scale".into(), 1.0);
+        node.inputs = [
+            "q", "k", "v", "kc", "vc", "cum", "past", "bt", "", "ids", "count",
+        ]
+        .into_iter()
+        .map(|name| {
+            if name.is_empty() {
+                TensorRef::absent()
+            } else {
+                TensorRef {
+                    name: name.into(),
+                    source: Src::Intermediate,
+                    ctx_index: 0,
+                    constant: false,
+                    shape_const: false,
+                    init: None,
+                }
+            }
+        })
+        .collect();
+        node.outputs = ["out", "pk", "pv"].map(output).to_vec();
+        super::paged_attention_op(&mut ctx, &node).unwrap();
+        assert!(matches!(
+            ctx.take_path_mark(),
+            Some(crate::trace::PathMark::Fast(mark)) if mark.contains("sparse_paged_dense_steel")
+        ));
+        let out = ctx
+            .resolve(&TensorRef {
+                name: "out".into(),
+                ..node.inputs[0].clone()
+            })
+            .unwrap();
+        let out = ctx.astype(out, f32t).unwrap();
+        let mut outputs = crate::mlx::VectorArray::new();
+        outputs.append(out);
+        crate::mlx::eval(&outputs).unwrap();
+        let actual =
+            unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(out), q.len()) };
+        let d = D as usize;
+        assert!(actual[..d].iter().all(|v| v.is_nan()));
+        assert!(actual[d..2 * d].iter().all(|v| *v == 4.0));
+        assert!(actual[2 * d..4 * d].iter().all(|v| *v == 6.0));
+        assert!(actual[4 * d..6 * d].iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn sparse_gathered_fallback_is_order_invariant_on_nonfinite_and_masked_rows() {
+        use super::paged_attention_op;
+        use crate::engine::{NodeDesc, OutRef, Src, TensorRef};
+        crate::mlx::install_error_handler();
+        let stream = Stream::new_default_gpu();
+        // Gathered fallback triggers when visible_total > 4 * capacity (20 > 16).
+        let (num_heads, kv_heads, head, block_size, num_blocks, nq, past, capacity) =
+            (16i32, 2i32, 16i32, 16i32, 2i32, 3i32, 17i32, 4i32);
+        let f16t = mlx::mlx_dtype__MLX_FLOAT16;
+        let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+        let out_ref = |name: &str| OutRef {
+            name: name.to_string(),
+            external: false,
+            ctx_index: 0,
+            otype: crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+        };
+        let iref = |name: &str| TensorRef {
+            name: name.to_string(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let absent = || TensorRef {
+            name: String::new(),
+            source: Src::Absent,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+
+        let run = |indices: &[i32], counts: &[i32]| -> Vec<f32> {
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            ctx.set_trace_enabled_for_test(true);
+            let to_f16 = |c: &mut TranslationContext, data: &[f32], shape: &[i32]| {
+                let a = c.keep(Array::from_data(data.as_ptr().cast(), shape, f32t));
+                c.astype(a, f16t).unwrap()
+            };
+
+            // Row 0: q[0] = 1.0 so scores are k[0] (scale = 1.0).
+            //   pos 0: k[0] = -120.0, v = +Inf (underflowed softmax weight 0.0 * +Inf = NaN)
+            //   pos 1: k[0] =  -60.0, v = 1.0
+            //   pos 2: k[0] =    0.0, v = 1.0
+            // Online softmax (paged_sdpa) is order-dependent here (+Inf ascending vs NaN descending);
+            // exact two-pass sparse_safe_exact_sdpa must return NaN in BOTH orders.
+            // Row 1: q[0] = 1.0, selects pos 4 (k[0]=0.0, v=2.0), pos 5 (k[0]=0.0, v=6.0),
+            //   plus invalid slot -1 while slot 0 holds NaN in cache (pos 3 has v=NaN, unselected).
+            //   Exact result = 4.0 in BOTH orders.
+            // Row 2: count = 0 -> fully masked -> 0.0 in BOTH orders.
+            let mut q_v = vec![0.0f32; (nq * num_heads * head) as usize];
+            for row in 0..nq as usize {
+                for h in 0..num_heads as usize {
+                    q_v[(row * num_heads as usize + h) * head as usize] = 1.0;
+                }
+            }
+            let k_new = vec![0.0f32; (nq * kv_heads * head) as usize];
+            let v_new = vec![0.0f32; (nq * kv_heads * head) as usize];
+            let cache_len = (num_blocks * block_size * kv_heads * head) as usize;
+            let mut kc_v = vec![0.0f32; cache_len];
+            let mut vc_v = vec![0.0f32; cache_len];
+            let set_kv = |kc: &mut [f32], vc: &mut [f32], pos: usize, k0: f32, v_all: f32| {
+                for kh in 0..kv_heads as usize {
+                    let base = (pos * kv_heads as usize + kh) * head as usize;
+                    kc[base] = k0;
+                    for d in 0..head as usize {
+                        vc[base + d] = v_all;
+                    }
+                }
+            };
+            set_kv(&mut kc_v, &mut vc_v, 0, -120.0, f32::INFINITY);
+            set_kv(&mut kc_v, &mut vc_v, 1, -60.0, 1.0);
+            set_kv(&mut kc_v, &mut vc_v, 2, 0.0, 1.0);
+            set_kv(&mut kc_v, &mut vc_v, 3, 0.0, f32::NAN);
+            set_kv(&mut kc_v, &mut vc_v, 4, 0.0, 2.0);
+            set_kv(&mut kc_v, &mut vc_v, 5, 0.0, 6.0);
+
+            let q_a = to_f16(&mut ctx, &q_v, &[nq, num_heads * head]);
+            let k_a = to_f16(&mut ctx, &k_new, &[nq, kv_heads * head]);
+            let v_a = to_f16(&mut ctx, &v_new, &[nq, kv_heads * head]);
+            let kc_a = to_f16(&mut ctx, &kc_v, &[num_blocks, block_size, kv_heads, head]);
+            let vc_a = to_f16(&mut ctx, &vc_v, &[num_blocks, block_size, kv_heads, head]);
+            ctx.bind(&out_ref("q"), q_a);
+            ctx.bind(&out_ref("k"), k_a);
+            ctx.bind(&out_ref("v"), v_a);
+            ctx.bind(&out_ref("kc"), kc_a);
+            ctx.bind(&out_ref("vc"), vc_a);
+            let cum_i32 = [0i32, nq];
+            let past_i32 = [past];
+            let bt_i32 = [0i32, 1i32];
+            let cum_a = ctx.keep(Array::from_data(
+                cum_i32.as_ptr().cast(),
+                &[2],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let past_a = ctx.keep(Array::from_data(
+                past_i32.as_ptr().cast(),
+                &[1],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let bt_a = ctx.keep(Array::from_data(
+                bt_i32.as_ptr().cast(),
+                &[1, num_blocks],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let ids_a = ctx.keep(Array::from_data(
+                indices.as_ptr().cast(),
+                &[nq, capacity],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let cnt_a = ctx.keep(Array::from_data(
+                counts.as_ptr().cast(),
+                &[nq],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            ctx.bind(&out_ref("cum"), cum_a);
+            ctx.bind(&out_ref("past"), past_a);
+            ctx.bind(&out_ref("bt"), bt_a);
+            ctx.bind(&out_ref("sel_ids"), ids_a);
+            ctx.bind(&out_ref("sel_cnt"), cnt_a);
+
+            let mut ints = std::collections::HashMap::new();
+            ints.insert("num_heads".to_string(), i64::from(num_heads));
+            ints.insert("kv_num_heads".to_string(), i64::from(kv_heads));
+            let mut floats = std::collections::HashMap::new();
+            floats.insert("scale".to_string(), 1.0f32);
+            let node = NodeDesc {
+                node_id: 0,
+                name: "sparse_pa".to_string(),
+                op_type: "SparsePagedAttention".to_string(),
+                domain: "com.microsoft".to_string(),
+                since_version: 1,
+                compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
+                ints,
+                floats,
+                int_arrays: std::collections::HashMap::new(),
+                float_arrays: std::collections::HashMap::new(),
+                strings: std::collections::HashMap::new(),
+                string_arrays: std::collections::HashMap::new(),
+                tensors: std::collections::HashMap::new(),
+                inputs: vec![
+                    iref("q"),
+                    iref("k"),
+                    iref("v"),
+                    iref("kc"),
+                    iref("vc"),
+                    iref("cum"),
+                    iref("past"),
+                    iref("bt"),
+                    absent(),
+                    iref("sel_ids"),
+                    iref("sel_cnt"),
+                ],
+                outputs: vec![out_ref("out"), out_ref("pk"), out_ref("pv")],
+                subgraphs: Vec::new(),
+                qdq: None,
+                lut4: None,
+                packed_weight: None,
+                gdn_updates_cols: None,
+            };
+            paged_attention_op(&mut ctx, &node).unwrap();
+            assert!(
+                matches!(
+                    ctx.take_path_mark(),
+                    Some(crate::trace::PathMark::Composed(ref msg))
+                        if msg.contains("sparse_paged_gathered_exact_sdpa")
+                ),
+                "gathered sparse fallback must record composed path mark for observability"
+            );
+            let out = ctx.resolve(&iref("out")).unwrap();
+            let out_f32 = ctx.astype(out, f32t).unwrap();
+            let mut arrs = crate::mlx::VectorArray::new();
+            arrs.append(out_f32);
+            crate::mlx::eval(&arrs).unwrap();
+            let len = (nq * num_heads * head) as usize;
+            unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(out_f32), len) }
+                .to_vec()
+        };
+
+        let asc_ids = [0, 1, 2, -1, 4, 5, -1, 3, 0, 1, 2, 3];
+        let desc_ids = [2, 1, 0, -1, 5, 4, -1, 3, 3, 2, 1, 0];
+        let counts = [3i32, 3, 0];
+        let out_asc = run(&asc_ids, &counts);
+        let out_desc = run(&desc_ids, &counts);
+
+        let stride = (num_heads * head) as usize;
+        // Row 0: both orders must yield NaN (0 * +Inf = NaN).
+        assert!(
+            out_asc[..stride].iter().all(|v| v.is_nan()),
+            "ascending gathered fallback must return NaN for 0*Inf row (got {:?})",
+            &out_asc[..4]
+        );
+        assert!(
+            out_desc[..stride].iter().all(|v| v.is_nan()),
+            "descending gathered fallback must return NaN for 0*Inf row (got {:?})",
+            &out_desc[..4]
+        );
+        // Row 1: both orders must equal 4.0 and ignore invalid -1 / out-of-count NaN slot.
+        for (i, (&a, &d)) in out_asc[stride..2 * stride]
+            .iter()
+            .zip(&out_desc[stride..2 * stride])
+            .enumerate()
+        {
+            assert!(
+                (a - 4.0).abs() < 1e-2 && (d - 4.0).abs() < 1e-2 && (a - d).abs() < 1e-3,
+                "row 1 mismatch at {i}: asc={a}, desc={d}, expected 4.0"
+            );
+        }
+        // Row 2: count == 0 -> exact 0.0 in both orders.
+        assert!(
+            out_asc[2 * stride..].iter().all(|&v| v == 0.0)
+                && out_desc[2 * stride..].iter().all(|&v| v == 0.0),
+            "fully masked row must return 0.0 in both orders"
+        );
+
+        // Also verify nq == 1 dense-mask sparse_safe_paged_sdpa does not shortcut to online softmax.
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let to_f16 = |c: &mut TranslationContext, data: &[f32], shape: &[i32]| {
+            let a = c.keep(Array::from_data(data.as_ptr().cast(), shape, f32t));
+            c.astype(a, f16t).unwrap()
+        };
+        let mut q1 = vec![0.0f32; 16];
+        q1[0] = 1.0;
+        let mut k1 = vec![0.0f32; 3 * 16];
+        k1[0] = -120.0;
+        k1[16] = -60.0;
+        k1[32] = 0.0;
+        let mut v1 = vec![1.0f32; 3 * 16];
+        v1[..16].fill(f32::INFINITY);
+        let q1_a = to_f16(&mut ctx, &q1, &[1, 1, 1, 16]);
+        let k1_a = to_f16(&mut ctx, &k1, &[1, 1, 3, 16]);
+        let v1_a = to_f16(&mut ctx, &v1, &[1, 1, 3, 16]);
+        let mask1 = to_f16(&mut ctx, &[0.0f32; 3], &[1, 1, 1, 3]);
+        let o1 = super::sparse_safe_paged_sdpa(
+            &mut ctx, q1_a, k1_a, v1_a, 1.0, mask1, None, 0.0, 1, 1, 16,
+        )
+        .unwrap();
+        let o1_f32 = ctx.astype(o1, f32t).unwrap();
+        let mut arrs = crate::mlx::VectorArray::new();
+        arrs.append(o1_f32);
+        crate::mlx::eval(&arrs).unwrap();
+        let got1 = unsafe { *mlx::mlx_array_data_float32(o1_f32) };
+        assert!(
+            got1.is_nan(),
+            "nq=1 sparse_safe_paged_sdpa must preserve exact 0*Inf=NaN (got {got1})"
+        );
+    }
+
+    #[test]
+    fn paged_attention_op_noncausal_dflash2_ring_patch_matches_fp32_reference() {
+        use super::paged_attention_op;
+        use crate::engine::{NodeDesc, OutRef, Src, TensorRef};
+        crate::mlx::install_error_handler();
+        let stream = Stream::new_default_gpu();
+
+        // DFlash2 noncausal PagedAttention with ring-buffer overwrite:
+        //   num_heads=16, kv_heads=4 (GQA-4), head=128, block_size=16, num_blocks=2,
+        //   past=16 (positions 0..16 live in block 0), nq=8, slot_mapping=[0..8]
+        //   (overwrites slots 0..8 of block 0 before attention reads positions 0..24).
+        let (num_heads, kv_heads, head, block_size, num_blocks, nq, past) =
+            (16i32, 4i32, 128i32, 16i32, 2i32, 8i32, 16i32);
+        let scale = 1.0f32 / (head as f32).sqrt();
+        let f16t = mlx::mlx_dtype__MLX_FLOAT16;
+        let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+
+        // Deterministic FP16-exact test data so CPU reference and GPU see identical inputs.
+        let quant_f16 = |x: f32| half::f16::from_f32(x).to_f32();
+        let q_f32: Vec<f32> = (0..(nq * num_heads * head) as usize)
+            .map(|i| quant_f16((((i * 17 + 5) % 23) as f32 - 11.0) * 0.0625))
+            .collect();
+        let k_new_f32: Vec<f32> = (0..(nq * kv_heads * head) as usize)
+            .map(|i| quant_f16((((i * 13 + 7) % 19) as f32 - 9.0) * 0.0625 + 0.125))
+            .collect();
+        let v_new_f32: Vec<f32> = (0..(nq * kv_heads * head) as usize)
+            .map(|i| quant_f16((((i * 11 + 3) % 29) as f32 - 14.0) * 0.0625 + 0.5))
+            .collect();
+        let cache_len = (num_blocks * block_size * kv_heads * head) as usize;
+        let kc_init_f32: Vec<f32> = (0..cache_len)
+            .map(|i| quant_f16((((i * 7 + 1) % 21) as f32 - 10.0) * 0.0625))
+            .collect();
+        let vc_init_f32: Vec<f32> = (0..cache_len)
+            .map(|i| quant_f16((((i * 5 + 9) % 25) as f32 - 12.0) * 0.0625))
+            .collect();
+        let slot_mapping: Vec<i32> = (0..nq).collect();
+
+        // Exact FP32 CPU reference after applying slot_mapping=[0..8] to block 0:
+        //   visible past positions 0..8  -> overwritten by k_new[0..8], v_new[0..8]
+        //   visible past positions 8..16 -> original kc_init[8..16], vc_init[8..16]
+        //   new positions         16..24 -> k_new[0..8], v_new[0..8]
+        let mut kc_expected = kc_init_f32.clone();
+        let mut vc_expected = vc_init_f32.clone();
+        let kv_stride = (kv_heads * head) as usize;
+        for (j, &slot) in slot_mapping.iter().enumerate() {
+            let dst = slot as usize * kv_stride;
+            let src = j * kv_stride;
+            kc_expected[dst..dst + kv_stride].copy_from_slice(&k_new_f32[src..src + kv_stride]);
+            vc_expected[dst..dst + kv_stride].copy_from_slice(&v_new_f32[src..src + kv_stride]);
+        }
+
+        let total = (past + nq) as usize;
+        let g = (num_heads / kv_heads) as usize;
+        let mut ref_out = vec![0.0f32; (nq * num_heads * head) as usize];
+        for r in 0..nq as usize {
+            for h in 0..num_heads as usize {
+                let kh = h / g;
+                let q_base = (r * num_heads as usize + h) * head as usize;
+                let mut scores = vec![0.0f32; total];
+                let mut max_s = f32::NEG_INFINITY;
+                for (pos, sc) in scores.iter_mut().enumerate() {
+                    let k_slice = if pos < past as usize {
+                        let base = (pos * kv_heads as usize + kh) * head as usize;
+                        &kc_expected[base..base + head as usize]
+                    } else {
+                        let nr = pos - past as usize;
+                        let base = (nr * kv_heads as usize + kh) * head as usize;
+                        &k_new_f32[base..base + head as usize]
+                    };
+                    let mut dot = 0.0f32;
+                    for d in 0..head as usize {
+                        dot += q_f32[q_base + d] * k_slice[d];
+                    }
+                    *sc = dot * scale;
+                    max_s = max_s.max(*sc);
+                }
+                let mut sum_e = 0.0f32;
+                let mut probs = vec![0.0f32; total];
+                for (p, &s) in probs.iter_mut().zip(&scores) {
+                    *p = (s - max_s).exp();
+                    sum_e += *p;
+                }
+                for d in 0..head as usize {
+                    let mut acc = 0.0f32;
+                    for (pos, &p) in probs.iter().enumerate() {
+                        let v_val = if pos < past as usize {
+                            vc_expected[(pos * kv_heads as usize + kh) * head as usize + d]
+                        } else {
+                            let nr = pos - past as usize;
+                            v_new_f32[(nr * kv_heads as usize + kh) * head as usize + d]
+                        };
+                        acc += (p / sum_e) * v_val;
+                    }
+                    ref_out[q_base + d] = acc;
+                }
+            }
+        }
+
+        let out_ref = |name: &str| OutRef {
+            name: name.to_string(),
+            external: false,
+            ctx_index: 0,
+            otype: crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+        };
+        let iref = |name: &str| TensorRef {
+            name: name.to_string(),
+            source: Src::Intermediate,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+        let absent = || TensorRef {
+            name: String::new(),
+            source: Src::Absent,
+            ctx_index: 0,
+            constant: false,
+            shape_const: false,
+            init: None,
+        };
+
+        let run_mode = |enable_gqa4_d128: &str|
+         -> (Vec<f32>, Vec<f32>, Vec<f32>, Option<crate::trace::PathMark>) {
+            let _env = EnvGuard::set(&[("ORT_MLX_PAGED_GQA4_D128", Some(enable_gqa4_d128))]);
+            let mut plan = Plan::new(Vec::new());
+            let mut ctx = TranslationContext::new(
+                &mut plan,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                stream.as_raw(),
+                &crate::resources::OperationResources::UNMANAGED,
+            );
+            ctx.set_trace_enabled_for_test(true);
+            let to_f16 = |c: &mut TranslationContext, data: &[f32], shape: &[i32]| {
+                let a = c.keep(Array::from_data(data.as_ptr().cast(), shape, f32t));
+                c.astype(a, f16t).unwrap()
+            };
+            let q_a = to_f16(&mut ctx, &q_f32, &[nq, num_heads * head]);
+            let k_a = to_f16(&mut ctx, &k_new_f32, &[nq, kv_heads * head]);
+            let v_a = to_f16(&mut ctx, &v_new_f32, &[nq, kv_heads * head]);
+            let kc_a = to_f16(
+                &mut ctx,
+                &kc_init_f32,
+                &[num_blocks, block_size, kv_heads, head],
+            );
+            let vc_a = to_f16(
+                &mut ctx,
+                &vc_init_f32,
+                &[num_blocks, block_size, kv_heads, head],
+            );
+            ctx.bind(&out_ref("q"), q_a);
+            ctx.bind(&out_ref("k"), k_a);
+            ctx.bind(&out_ref("v"), v_a);
+            ctx.bind(&out_ref("kc"), kc_a);
+            ctx.bind(&out_ref("vc"), vc_a);
+            let cum_i32 = [0i32, nq];
+            let past_i32 = [past];
+            let bt_i32 = [0i32, 1i32];
+            let cum_a = ctx.keep(Array::from_data(
+                cum_i32.as_ptr().cast(),
+                &[2],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let past_a = ctx.keep(Array::from_data(
+                past_i32.as_ptr().cast(),
+                &[1],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let bt_a = ctx.keep(Array::from_data(
+                bt_i32.as_ptr().cast(),
+                &[1, num_blocks],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            let slots_a = ctx.keep(Array::from_data(
+                slot_mapping.as_ptr().cast(),
+                &[nq],
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            ctx.bind(&out_ref("cum"), cum_a);
+            ctx.bind(&out_ref("past"), past_a);
+            ctx.bind(&out_ref("bt"), bt_a);
+            ctx.bind(&out_ref("slots"), slots_a);
+
+            let mut ints = std::collections::HashMap::new();
+            ints.insert("num_heads".to_string(), i64::from(num_heads));
+            ints.insert("kv_num_heads".to_string(), i64::from(kv_heads));
+            ints.insert("is_causal".to_string(), 0);
+            let mut floats = std::collections::HashMap::new();
+            floats.insert("scale".to_string(), scale);
+            let node = NodeDesc {
+                node_id: 0,
+                name: "dflash2_pa".to_string(),
+                op_type: "PagedAttention".to_string(),
+                domain: "com.microsoft".to_string(),
+                since_version: 1,
+                compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
+                ints,
+                floats,
+                int_arrays: std::collections::HashMap::new(),
+                float_arrays: std::collections::HashMap::new(),
+                strings: std::collections::HashMap::new(),
+                string_arrays: std::collections::HashMap::new(),
+                tensors: std::collections::HashMap::new(),
+                inputs: vec![
+                    iref("q"),
+                    iref("k"),
+                    iref("v"),
+                    iref("kc"),
+                    iref("vc"),
+                    iref("cum"),
+                    iref("past"),
+                    iref("bt"),
+                    absent(),
+                    absent(),
+                    iref("slots"),
+                ],
+                outputs: vec![out_ref("out"), out_ref("pk"), out_ref("pv")],
+                subgraphs: Vec::new(),
+                qdq: None,
+                lut4: None,
+                packed_weight: None,
+                gdn_updates_cols: None,
+            };
+            paged_attention_op(&mut ctx, &node).unwrap();
+            let path_mark = ctx.take_path_mark();
+            let out_raw = ctx.resolve(&iref("out")).unwrap();
+            let pk_raw = ctx.resolve(&iref("pk")).unwrap();
+            let pv_raw = ctx.resolve(&iref("pv")).unwrap();
+            let out = ctx.astype(out_raw, f32t).unwrap();
+            let pk = ctx.astype(pk_raw, f32t).unwrap();
+            let pv = ctx.astype(pv_raw, f32t).unwrap();
+            let mut arrs = crate::mlx::VectorArray::new();
+            arrs.append(out);
+            arrs.append(pk);
+            arrs.append(pv);
+            crate::mlx::eval(&arrs).unwrap();
+            let out_v = unsafe {
+                std::slice::from_raw_parts(
+                    mlx::mlx_array_data_float32(out),
+                    (nq * num_heads * head) as usize,
+                )
+            }
+            .to_vec();
+            let pk_v =
+                unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(pk), cache_len) }
+                    .to_vec();
+            let pv_v =
+                unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(pv), cache_len) }
+                    .to_vec();
+            (out_v, pk_v, pv_v, path_mark)
+        };
+
+        let (out_fused, pk_fused, pv_fused, mark_fused) = run_mode("1");
+        let (out_generic, pk_generic, pv_generic, mark_generic) = run_mode("0");
+
+        assert!(
+            matches!(
+                mark_fused,
+                Some(crate::trace::PathMark::Fast("mlx_paged_gqa4_d128_fused"))
+            ),
+            "ORT_MLX_PAGED_GQA4_D128=1 must dispatch fused GQA-4 D=128 kernel"
+        );
+        assert!(
+            !matches!(
+                mark_generic,
+                Some(crate::trace::PathMark::Fast("mlx_paged_gqa4_d128_fused"))
+            ),
+            "ORT_MLX_PAGED_GQA4_D128=0 must bypass fused GQA-4 D=128 kernel"
+        );
+        assert!(
+            ref_out.iter().all(|v| v.is_finite()),
+            "FP32 reference output contains non-finite values"
+        );
+        assert!(
+            out_fused.iter().all(|v| v.is_finite()),
+            "fused GQA-4 D=128 noncausal ring-patch output contains non-finite values"
+        );
+        assert!(
+            out_generic.iter().all(|v| v.is_finite()),
+            "generic noncausal ring-patch output contains non-finite values"
+        );
+
+        let max_diff_fused = out_fused
+            .iter()
+            .zip(&ref_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_diff_generic = out_generic
+            .iter()
+            .zip(&ref_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_diff_pair = out_fused
+            .iter()
+            .zip(&out_generic)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_fused < 5e-3,
+            "fused GQA-4 D=128 noncausal ring-patch diverged from FP32 ref: max_diff={max_diff_fused}"
+        );
+        assert!(
+            max_diff_generic < 5e-3,
+            "generic noncausal ring-patch diverged from FP32 ref: max_diff={max_diff_generic}"
+        );
+        assert!(
+            max_diff_pair < 5e-3,
+            "fused vs generic noncausal ring-patch diverged: max_diff={max_diff_pair}"
+        );
+        assert_eq!(pk_fused, kc_expected, "fused present_k slots mismatch");
+        assert_eq!(pv_fused, vc_expected, "fused present_v slots mismatch");
+        assert_eq!(pk_generic, kc_expected, "generic present_k slots mismatch");
+        assert_eq!(pv_generic, vc_expected, "generic present_v slots mismatch");
     }
 }

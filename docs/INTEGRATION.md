@@ -138,6 +138,7 @@ following runtime environment variables:
 | Variable | Default | Behavior |
 |---|---|---|
 | `ORT_MLX_QWEN4_NAX_QMOE` | Enabled (`!= "0"`) on Metal 4.0 NAX GPUs | Uses the fused Metal 4.0 NAX QMoE kernel. Disabled automatically when `ORT_MLX_QWEN4_SCOPED_QMOE=1`. Set to `0` to fall back to generic gather-QMM. |
+| `ONNXRUNTIME_EP_MLX_NAX_PRESCALE` | Enabled (`!= "0"`) | Enables error-bounded NAX FP16 weight prescaling (`half((q - 8) * s)`) when both the weight and FP16 scale tensors are immutable constant initializers with `|s| <= 1.0`. Caches a per-row Higham weight-rounding and FP32 accumulation certificate `c_w` in `Class::Weights` and selectively recomputes any output lane via exact per-group FP32 post-scaling before lossy casts or nonlinearities whenever `c_w * ||a||_2` can cross the FP16 finite/`+/-Inf` boundary, exceed `0.0625 + 0.02 * |v|`, or involve non-finite inputs. Mutable/unowned weights or scales and `|s| > 1.0` stay on exact FP32 post-scaling. Disable per session with `ep.mlx.nax_prescale=0` (session config takes precedence over the environment) or process-wide with `ONNXRUNTIME_EP_MLX_NAX_PRESCALE=0`. |
 | `ORT_MLX_QMOE_SMALLM` | Disabled (`"0"`); set to `"1"` to enable for `1 <= T <= 8` | When set to `"1"` while `ORT_MLX_QWEN4_NAX_QMOE` is active, uses the small-`M` cooperative NAX QMoE path instead of the default tiled (`bm=8/16/32`) NAX path. |
 | `ORT_MLX_QWEN4_SCOPED_QMOE` | Disabled (`"0"`) | Resolves large external-data expert weight banks as per-run scoped mapped views instead of retaining them across runs. Disables `ORT_MLX_QWEN4_NAX_QMOE`. |
 | `ORT_MLX_QWEN4_NARROW_QMOE` | Disabled (`"0"`) | On the non-NAX FP16 gather path (`block_size=32`, 4-bit), uses the dedicated narrow QMoE Metal kernel for small token counts (`1 <= T <= 64`). |
@@ -159,7 +160,8 @@ GQA-4 draft `PagedAttention` (`head_dim=128`) paths, the EP supports:
 | `ORT_MLX_QWEN4_SPARSE_PREFILL` | Disabled (`"0"`) | Enables direct Qwen4 `SparsePagedAttention` on prefill (`nq > 16`) even when `total <= 4096`. |
 | `ORT_MLX_QWEN4_SPARSE_FUSED` | Disabled (`"0"`) | When using the non-GQA-8 `sparse_qwen4` path (`capacity=2051`), selects the single-pass fused kernel instead of the two-pass partitioned kernel. |
 | `ORT_MLX_QWEN4_FUSED_QSA` | Enabled (`!= "0"`) on Metal 4.0 NAX GPUs | Uses the fused Metal QSA `PackedSparseAttentionIndexer` kernel. Set to `0` to fall back to the composite MLX path. |
-| `ORT_MLX_PAGED_GQA4_D128` | Disabled (`"0"`) | Enables the fused Metal GQA-4 `head_dim=128` `PagedAttention` decode kernel. |
+| `ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING` | Enabled (`!= "0"`) | Emits selected token indices in ascending position order when `PackedSparseAttentionIndexer` feeds only Qwen4 `SparsePagedAttention`. Set to `0` to force descending-score order. |
+| `ORT_MLX_PAGED_GQA4_D128` | Enabled (`!= "0"`) | Enables the fused Metal GQA-4/8 `head_dim=128` `PagedAttention` decode kernel for `5..=8` queries on all GPUs (`4..=8` on Metal 4.0 NAX GPUs). Set to `0` to fall back to the generic vector kernel. |
 
 ## Qwen4 graph fusion controls
 
