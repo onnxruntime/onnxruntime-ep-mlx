@@ -174,7 +174,7 @@ struct NaxWeightErrParams {
     uint total_rows;
     uint Groups;
     uint k_split;
-    uint _pad;
+    uint flags;
 };
 
 kernel void ort_mlx_nax_compute_weight_err(
@@ -240,6 +240,11 @@ kernel void ort_mlx_nax_compute_weight_err(
                                        (g_pre + g_post) * sqrt(total_w2));
             c_w[row] = f32_to_f16_round_up(cw);
         }
+        if ((p.flags & 1u) != 0u) {
+            c_w[p.total_rows + row] = !isfinite(total_w2)
+                ? half(INFINITY)
+                : f32_to_f16_round_up(1.001f * sqrt(total_w2));
+        }
     }
 }
 
@@ -271,25 +276,39 @@ __attribute__((noinline)) static float exact_q4_dot_range_f32(
     const device half* s_row,
     uint g_start,
     uint g_end,
-    device atomic_uint* fixup_cnt) {
-    atomic_fetch_add_explicit(fixup_cnt, 1u, memory_order_relaxed);
-    const device ushort* w_u16 = reinterpret_cast<const device ushort*>(w_row);
-    float acc = 0.0f;
-    for (uint g = g_start; g < g_end; ++g) {
-        const device half* ap = a_row + size_t(g) * 32u;
-        const device ushort* wp = w_u16 + size_t(g) * 8u;
-        float grp = 0.0f;
-#pragma unroll
-        for (uint k4 = 0u; k4 < 8u; ++k4) {
-            const half4 av = *reinterpret_cast<const device half4*>(ap + k4 * 4u);
-            const half4 qv = unpack_q4_noscale(wp[k4]);
-            grp += dot(float4(av), float4(qv));
-        }
-        acc = fma(grp, float(s_row[g]), acc);
+    device atomic_uint* fixup_cnt,
+    uint split_count = 8u,
+    uint groups_per_block = 8u) {
+    if (fixup_cnt != nullptr) {
+        atomic_fetch_add_explicit(fixup_cnt, 1u, memory_order_relaxed);
     }
-    return acc;
+    const device ushort* w_u16 = reinterpret_cast<const device ushort*>(w_row);
+    const uint groups_per_split = groups_per_block / split_count;
+    float result = 0.0f;
+    for (uint split = 0u; split < split_count; ++split) {
+        float acc = 0.0f;
+        for (uint base = g_start; base < g_end; base += groups_per_block) {
+            for (uint sub = 0u; sub < groups_per_split; ++sub) {
+                const uint g = base + split * groups_per_split + sub;
+                if (g >= g_end) break;
+                const device half* ap = a_row + size_t(g) * 32u;
+                const device ushort* wp = w_u16 + size_t(g) * 8u;
+                float grp = 0.0f;
+#pragma unroll
+                for (uint k4 = 0u; k4 < 8u; ++k4) {
+                    const half4 av = *reinterpret_cast<const device half4*>(ap + k4 * 4u);
+                    const half4 qv = unpack_q4_noscale(wp[k4]);
+                    grp += dot(float4(av), float4(qv));
+                }
+                acc = fma(grp, float(s_row[g]), acc);
+            }
+        }
+        result = split == 0u ? acc : result + acc;
+    }
+    return result;
 }
 
+template <uint KS, uint K_BLK>
 inline float4 fixup_prescale_f4(
     float4 v,
     float norm2_a,
@@ -325,22 +344,22 @@ inline float4 fixup_prescale_f4(
         if (f0) {
             const size_t r = col_base + 0u;
             v.x = exact_q4_dot_range_f32(
-                a_row, w_base + r * w_stride, s_base + r * groups_stride, g_start, g_end, fixup_cnt);
+                a_row, w_base + r * w_stride, s_base + r * groups_stride, g_start, g_end, fixup_cnt, KS, K_BLK);
         }
         if (f1) {
             const size_t r = col_base + 1u;
             v.y = exact_q4_dot_range_f32(
-                a_row, w_base + r * w_stride, s_base + r * groups_stride, g_start, g_end, fixup_cnt);
+                a_row, w_base + r * w_stride, s_base + r * groups_stride, g_start, g_end, fixup_cnt, KS, K_BLK);
         }
         if (f2) {
             const size_t r = col_base + 2u;
             v.z = exact_q4_dot_range_f32(
-                a_row, w_base + r * w_stride, s_base + r * groups_stride, g_start, g_end, fixup_cnt);
+                a_row, w_base + r * w_stride, s_base + r * groups_stride, g_start, g_end, fixup_cnt, KS, K_BLK);
         }
         if (f3) {
             const size_t r = col_base + 3u;
             v.w = exact_q4_dot_range_f32(
-                a_row, w_base + r * w_stride, s_base + r * groups_stride, g_start, g_end, fixup_cnt);
+                a_row, w_base + r * w_stride, s_base + r * groups_stride, g_start, g_end, fixup_cnt, KS, K_BLK);
         }
     }
     return v;
@@ -360,8 +379,9 @@ inline float4 fixup_prescale_mhc_down_f4(
     const device uint* w_down,
     const device half* s_down,
     uint col_base,
-    device atomic_uint* fixup_cnt) {
-    const float4 b =
+    device atomic_uint* fixup_cnt,
+    thread float4& b_out) {
+    float4 b =
         norm2_hc * float4(*reinterpret_cast<const device half4*>(c_w_down + col_base));
     const bool f0 = mhc_down_needs_fixup(acc.x, b.x);
     const bool f1 = mhc_down_needs_fixup(acc.y, b.y);
@@ -372,23 +392,28 @@ inline float4 fixup_prescale_mhc_down_f4(
             const size_t r = col_base + 0u;
             acc.x = exact_q4_dot_range_f32(
                 hc_row, w_down + r * 1024u, s_down + r * 256u, 0u, 256u, fixup_cnt);
+            b.x = 0.0f;
         }
         if (f1) {
             const size_t r = col_base + 1u;
             acc.y = exact_q4_dot_range_f32(
                 hc_row, w_down + r * 1024u, s_down + r * 256u, 0u, 256u, fixup_cnt);
+            b.y = 0.0f;
         }
         if (f2) {
             const size_t r = col_base + 2u;
             acc.z = exact_q4_dot_range_f32(
                 hc_row, w_down + r * 1024u, s_down + r * 256u, 0u, 256u, fixup_cnt);
+            b.z = 0.0f;
         }
         if (f3) {
             const size_t r = col_base + 3u;
             acc.w = exact_q4_dot_range_f32(
                 hc_row, w_down + r * 1024u, s_down + r * 256u, 0u, 256u, fixup_cnt);
+            b.w = 0.0f;
         }
     }
+    b_out = b;
     return acc;
 }
 
@@ -401,6 +426,7 @@ __attribute__((noinline)) static float exact_q4_dot_mhc_up_f32(
     const device half* c_w_down,
     float norm2_hc,
     bool down_prescaled,
+    float h_abs,
     uint M,
     uint mr,
     const device uint* w_row,
@@ -410,9 +436,85 @@ __attribute__((noinline)) static float exact_q4_dot_mhc_up_f32(
     const device ushort* w_u16 = reinterpret_cast<const device ushort*>(w_row);
     const size_t sk_stride = size_t(M) * 264u;
     const size_t row_off = size_t(mr) * 264u;
+
+    // Pass 1: exact w_up dot product against current down activations + tight per-element L1
+    // bound on propagated mhc_down error. Avoids replaying w_down rows unless genuinely needed.
     float acc = 0.0f;
+    float first = 0.0f;
+    float b_l1 = 0.0f;
     for (uint g = 0u; g < 8u; ++g) {
+        if (g == 4u) {
+            first = acc;
+            acc = 0.0f;
+        }
         const device ushort* wp = w_u16 + size_t(g) * 8u;
+        const float sc_f = float(s_row[g]);
+        float grp = 0.0f;
+        float grp_err = 0.0f;
+        for (uint k4 = 0u; k4 < 8u; ++k4) {
+            const uint col = g * 32u + k4 * 4u;
+            const size_t off = row_off + col;
+            float4 sum = *reinterpret_cast<const device float4*>(down_part + off);
+#pragma unroll
+            for (uint sk = 1u; sk < SPLIT_K; ++sk) {
+                sum += *reinterpret_cast<const device float4*>(down_part + sk * sk_stride + off);
+            }
+            const half4 d = half4(sum) * half4(0.25h);
+            const half4 sig = half4(1.0f / (1.0f + exp(-float4(d))));
+            const half4 av = d * sig;
+            const half4 qv = unpack_q4_noscale(wp[k4]);
+            grp += dot(float4(av), float4(qv));
+            if (down_prescaled) {
+                const float4 bd = norm2_hc *
+                    float4(*reinterpret_cast<const device half4*>(c_w_down + col));
+                const half4 d_lo_h = half4(sum - bd) * half4(0.25h);
+                const half4 d_hi_h = half4(sum + bd) * half4(0.25h);
+                if (any((fabs(sum) + bd >= PRESCALE_OVERFLOW_LIMIT) | (d_lo_h != d_hi_h))) {
+                    const float4 d_lo = float4(d_lo_h);
+                    const float4 d_hi = float4(d_hi_h);
+                    const float4 silu_lo = d_lo / (1.0f + exp(-d_lo));
+                    const float4 silu_hi = d_hi / (1.0f + exp(-d_hi));
+                    const float4 hi_v = fmax(silu_lo, silu_hi);
+                    float4 lo_v = fmin(silu_lo, silu_hi);
+                    const bool4 spans_min = (d_lo < -1.27846454f) & (d_hi > -1.27846454f);
+                    lo_v = select(lo_v, float4(-0.27846454f), spans_min);
+                    const float4 xv = float4(av);
+                    float4 rad = fmax(hi_v - xv, xv - lo_v)
+                        + fma(float4(0x1p-10f), fmax(fabs(hi_v), fabs(lo_v)), float4(0x1p-23f));
+                    rad = select(rad, float4(INFINITY), fabs(sum) + bd >= PRESCALE_OVERFLOW_LIMIT);
+                    const float4 e_x = select(rad, float4(0.0f),
+                        (fabs(sum) + bd < PRESCALE_OVERFLOW_LIMIT) & ((bd == 0.0f) | (d_lo_h == d_hi_h)));
+                    grp_err += dot(e_x, fabs(float4(qv)));
+                }
+            }
+        }
+        acc = fma(grp, sc_f, acc);
+        b_l1 = fma(grp_err, fabs(sc_f), b_l1);
+    }
+    const float u_pre_x = first + acc;
+    if (!down_prescaled) {
+        return u_pre_x;
+    }
+    const float b_tight = 1.001f * b_l1;
+    const float sig_mid = 1.0f / (1.0f + exp(-float(half(u_pre_x))));
+    const float sig_lo = 1.0f / (1.0f + exp(-float(half(u_pre_x - b_tight))));
+    const float sig_hi = 1.0f / (1.0f + exp(-float(half(u_pre_x + b_tight))));
+    const float dsig = fmax(sig_hi - sig_mid, sig_mid - sig_lo);
+    if ((fabs(u_pre_x) + b_tight < PRESCALE_OVERFLOW_LIMIT)
+        && (h_abs * dsig <= fma(PRESCALE_REL_TOL, h_abs * sig_mid, PRESCALE_ABS_TOL))) {
+        return u_pre_x;
+    }
+
+    // Pass 2: rare exact replay of non-exact mhc_down columns (without double-counting fixup_cnt).
+    acc = 0.0f;
+    first = 0.0f;
+    for (uint g = 0u; g < 8u; ++g) {
+        if (g == 4u) {
+            first = acc;
+            acc = 0.0f;
+        }
+        const device ushort* wp = w_u16 + size_t(g) * 8u;
+        const float sc_f = float(s_row[g]);
         float grp = 0.0f;
         for (uint k4 = 0u; k4 < 8u; ++k4) {
             const uint col = g * 32u + k4 * 4u;
@@ -422,35 +524,109 @@ __attribute__((noinline)) static float exact_q4_dot_mhc_up_f32(
             for (uint sk = 1u; sk < SPLIT_K; ++sk) {
                 sum += *reinterpret_cast<const device float4*>(down_part + sk * sk_stride + off);
             }
-            if (down_prescaled) {
-                sum = fixup_prescale_mhc_down_f4(
-                    sum, norm2_hc, c_w_down, hc_row, w_down, s_down, col, fixup_cnt);
+            const half4 qv = unpack_q4_noscale(wp[k4]);
+            const float4 bd = norm2_hc *
+                float4(*reinterpret_cast<const device half4*>(c_w_down + col));
+            const half4 d_lo = half4(sum - bd) * half4(0.25h);
+            const half4 d_hi = half4(sum + bd) * half4(0.25h);
+            const bool4 exact_ok =
+                (fabs(sum) + bd < PRESCALE_OVERFLOW_LIMIT) & (d_lo == d_hi);
+            if (!all(exact_ok) && sc_f != 0.0f) {
+                for (uint j = 0u; j < 4u; ++j) {
+                    if (!exact_ok[j] && qv[j] != 0.0h) {
+                        const size_t r = col + j;
+                        sum[j] = exact_q4_dot_range_f32(
+                            hc_row, w_down + r * 1024u, s_down + r * 256u, 0u, 256u, nullptr);
+                    }
+                }
             }
             const half4 d = half4(sum) * half4(0.25h);
             const half4 sig = half4(1.0f / (1.0f + exp(-float4(d))));
             const half4 av = d * sig;
-            const half4 qv = unpack_q4_noscale(wp[k4]);
+            grp += dot(float4(av), float4(qv));
+        }
+        acc = fma(grp, sc_f, acc);
+    }
+    return first + acc;
+}
+
+__attribute__((noinline)) static float exact_q4_dot_mhc_up_smem_f32(
+    const threadgroup half* x,
+    const device uint* w_row,
+    const device half* s_row,
+    device atomic_uint* fixup_cnt) {
+    atomic_fetch_add_explicit(fixup_cnt, 1u, memory_order_relaxed);
+    const device ushort* w_u16 = reinterpret_cast<const device ushort*>(w_row);
+    float acc = 0.0f;
+    float first = 0.0f;
+    for (uint g = 0u; g < 8u; ++g) {
+        if (g == 4u) {
+            first = acc;
+            acc = 0.0f;
+        }
+        const device ushort* wp = w_u16 + size_t(g) * 8u;
+        float grp = 0.0f;
+        for (uint k4 = 0u; k4 < 8u; ++k4) {
+            const uint col = g * 32u + k4 * 4u;
+            const half4 av = *reinterpret_cast<const threadgroup half4*>(x + col);
+            const ushort pack = wp[k4];
+            const half4 qv = half4(
+                half(int(pack & 0xFu) - 8),
+                half(int((pack >> 4) & 0xFu) - 8),
+                half(int((pack >> 8) & 0xFu) - 8),
+                half(int((pack >> 12) & 0xFu) - 8));
             grp += dot(float4(av), float4(qv));
         }
         acc = fma(grp, float(s_row[g]), acc);
     }
-    return acc;
+    return first + acc;
 }
 
-inline bool mhc_up_needs_fixup(float u_f, float bound_u, float h_val, float sig) {
-    if (prescale_needs_fixup(u_f, bound_u)) {
-        return true;
+inline half4 fixup_prescale_mhc_up_sig4_smem(
+    float4 v,
+    half4 h_val,
+    float norm2_x,
+    const device half* c_w_up,
+    const threadgroup half* x_row,
+    const device uint* w_up,
+    const device half* s_up,
+    uint stream_col_base,
+    device atomic_uint* fixup_cnt) {
+    float4 sig = 1.0f / (1.0f + exp(-float4(half4(v))));
+    const float4 b = norm2_x * float4(*reinterpret_cast<const device half4*>(c_w_up + stream_col_base));
+    const float4 v_abs = fabs(v);
+    const float4 h_abs = fabs(float4(h_val));
+    const float4 u_mid = float4(half4(v));
+    const float4 u_lo = float4(half4(v - b));
+    const float4 u_hi = float4(half4(v + b));
+    const float4 du = fmax(u_hi - u_mid, u_mid - u_lo);
+    const float4 tol = fma(float4(PRESCALE_REL_TOL), h_abs * sig, float4(PRESCALE_ABS_TOL));
+    bool4 safe = (v_abs + b < PRESCALE_OVERFLOW_LIMIT) & (h_abs * (0.25f * du) <= tol);
+    if (!all(safe)) {
+        const float4 sig_lo = 1.0f / (1.0f + exp(-u_lo));
+        const float4 sig_hi = 1.0f / (1.0f + exp(-u_hi));
+        const float4 dsig = fmax(sig_hi - sig, sig - sig_lo);
+        safe = (v_abs + b < PRESCALE_OVERFLOW_LIMIT) & (h_abs * dsig <= tol);
+        if (!all(safe)) {
+            for (uint i = 0u; i < 4u; ++i) {
+                if (!safe[i]) {
+                    const size_t r = stream_col_base + i;
+                    const float exact = exact_q4_dot_mhc_up_smem_f32(
+                        x_row, w_up + r * 32u, s_up + r * 8u, fixup_cnt);
+                    sig[i] = 1.0f / (1.0f + exp(-float(half(exact))));
+                }
+            }
+        }
     }
-    // |d/du sigmoid(u)| <= 0.25 => |h * delta(sigmoid(u))| <= 0.25 * |h| * bound_u.
-    const float h_abs = fabs(h_val);
-    return !(0.25f * h_abs * bound_u <= fma(PRESCALE_REL_TOL, h_abs * sig, PRESCALE_ABS_TOL));
+    return half4(sig);
 }
 
-template <uint SPLIT_K>
+template <uint SPLIT_K, bool UP_PRESCALE>
 inline half4 fixup_prescale_mhc_up_sig4(
     float4 v,
     half4 h_val,
     float norm2_x,
+    float norm2_dx,
     const device half* c_w_up,
     const device half* hc_row,
     const device float* down_part,
@@ -459,6 +635,7 @@ inline half4 fixup_prescale_mhc_up_sig4(
     const device half* c_w_down,
     float norm2_hc,
     bool down_prescaled,
+    bool has_w_up_norm,
     uint M,
     uint mr,
     const device uint* w_up,
@@ -466,46 +643,58 @@ inline half4 fixup_prescale_mhc_up_sig4(
     uint stream_col_base,
     device atomic_uint* fixup_cnt) {
     float4 sig = 1.0f / (1.0f + exp(-float4(half4(v))));
-    const float4 b =
-        norm2_x * float4(*reinterpret_cast<const device half4*>(c_w_up + stream_col_base));
-    const bool f0 = mhc_up_needs_fixup(v.x, b.x, float(h_val.x), sig.x);
-    const bool f1 = mhc_up_needs_fixup(v.y, b.y, float(h_val.y), sig.y);
-    const bool f2 = mhc_up_needs_fixup(v.z, b.z, float(h_val.z), sig.z);
-    const bool f3 = mhc_up_needs_fixup(v.w, b.w, float(h_val.w), sig.w);
-    if (f0 || f1 || f2 || f3) {
-        if (f0) {
-            const size_t r = stream_col_base + 0u;
-            const float vx = exact_q4_dot_mhc_up_f32<SPLIT_K>(
-                hc_row, down_part, w_down, s_down, c_w_down, norm2_hc, down_prescaled,
-                M, mr, w_up + r * 32u, s_up + r * 8u, fixup_cnt);
-            sig.x = 1.0f / (1.0f + exp(-float(half(vx))));
+    float4 b = float4(0.0f);
+    if constexpr (UP_PRESCALE) {
+        b = norm2_x * float4(*reinterpret_cast<const device half4*>(c_w_up + stream_col_base));
+    }
+    if (down_prescaled && norm2_dx > 0.0f) {
+        float4 nw;
+        if (has_w_up_norm) {
+            nw = float4(*reinterpret_cast<const device half4*>(c_w_up + 8192u + stream_col_base));
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const device half* sp = s_up + size_t(stream_col_base + i) * 8u;
+                const float4 s0 = float4(*reinterpret_cast<const device half4*>(sp));
+                const float4 s1 = float4(*reinterpret_cast<const device half4*>(sp + 4u));
+                nw[i] = sqrt(2050.0f * (dot(s0, s0) + dot(s1, s1)));
+            }
         }
-        if (f1) {
-            const size_t r = stream_col_base + 1u;
-            const float vy = exact_q4_dot_mhc_up_f32<SPLIT_K>(
-                hc_row, down_part, w_down, s_down, c_w_down, norm2_hc, down_prescaled,
-                M, mr, w_up + r * 32u, s_up + r * 8u, fixup_cnt);
-            sig.y = 1.0f / (1.0f + exp(-float(half(vy))));
-        }
-        if (f2) {
-            const size_t r = stream_col_base + 2u;
-            const float vz = exact_q4_dot_mhc_up_f32<SPLIT_K>(
-                hc_row, down_part, w_down, s_down, c_w_down, norm2_hc, down_prescaled,
-                M, mr, w_up + r * 32u, s_up + r * 8u, fixup_cnt);
-            sig.z = 1.0f / (1.0f + exp(-float(half(vz))));
-        }
-        if (f3) {
-            const size_t r = stream_col_base + 3u;
-            const float vw = exact_q4_dot_mhc_up_f32<SPLIT_K>(
-                hc_row, down_part, w_down, s_down, c_w_down, norm2_hc, down_prescaled,
-                M, mr, w_up + r * 32u, s_up + r * 8u, fixup_cnt);
-            sig.w = 1.0f / (1.0f + exp(-float(half(vw))));
+        b += norm2_dx * nw;
+    }
+    const float4 v_abs = fabs(v);
+    const float4 h_abs = fabs(float4(h_val));
+    const float4 u_mid = float4(half4(v));
+    const float4 u_lo = float4(half4(v - b));
+    const float4 u_hi = float4(half4(v + b));
+    const float4 du = fmax(u_hi - u_mid, u_mid - u_lo);
+    const float4 tol = fma(float4(PRESCALE_REL_TOL), h_abs * sig, float4(PRESCALE_ABS_TOL));
+    bool4 safe = (v_abs + b < PRESCALE_OVERFLOW_LIMIT) & (h_abs * (0.25f * du) <= tol);
+    if (!all(safe)) {
+        const float4 sig_lo = 1.0f / (1.0f + exp(-u_lo));
+        const float4 sig_hi = 1.0f / (1.0f + exp(-u_hi));
+        const float4 dsig = fmax(sig_hi - sig, sig - sig_lo);
+        safe = (v_abs + b < PRESCALE_OVERFLOW_LIMIT) & (h_abs * dsig <= tol);
+        if (!all(safe)) {
+            for (uint i = 0u; i < 4u; ++i) {
+                if (!safe[i]) {
+                    const size_t r = stream_col_base + i;
+                    const float exact = exact_q4_dot_mhc_up_f32<SPLIT_K>(
+                        hc_row, down_part, w_down, s_down, c_w_down, norm2_hc, down_prescaled,
+                        h_abs[i], M, mr, w_up + r * 32u, s_up + r * 8u, fixup_cnt);
+                    sig[i] = 1.0f / (1.0f + exp(-float(half(exact))));
+                }
+            }
         }
     }
     return half4(sig);
 }
 
 inline half qmoe_swiglu_f16(float g_f, float u_f);
+
+inline float half_rounding_allowance(float magnitude) {
+    return fma(0x1p-11f, magnitude, 0x1p-25f);
+}
 
 inline bool swiglu_pair_needs_fixup(float g, float u, float bg, float bu, float out_abs) {
     if (prescale_needs_fixup(g, bg) || prescale_needs_fixup(u, bu)) {
@@ -516,14 +705,23 @@ inline bool swiglu_pair_needs_fixup(float g, float u, float bg, float bu, float 
     //   - For x > 0: 0 < silu(x) < x <= g + bg.
     //   => |silu(x)| <= max(0.28, g + bg).
     // Derivative |silu'(x)| <= 0.10 on (-inf, -3], <= 0.50 on (-inf, 0], <= 1.10 everywhere.
-    const float g_upper = g + bg;
+    const float g_round = half_rounding_allowance(fabs(g) + bg);
+    const float u_round = half_rounding_allowance(fabs(u) + bu);
+    const float g_upper = g + bg + g_round;
     const float silu_hi = fmax(0.28f, g_upper);
     const float dsilu_hi = (g_upper <= -3.0f) ? 0.10f : ((g_upper <= 0.0f) ? 0.50f : 1.10f);
-    const float u_hi = fabs(u) + bu;
-    if (!(silu_hi * u_hi < PRESCALE_OVERFLOW_LIMIT)) {
+    const float silu_round =
+        (fabs(g) + bg + g_round) * half_rounding_allowance(1.0f) +
+        half_rounding_allowance(silu_hi * 1.001f);
+    const float u_hi = fabs(u) + bu + u_round;
+    const float rounded_silu_hi = silu_hi + silu_round;
+    const float product_hi = rounded_silu_hi * u_hi;
+    if (!(product_hi < PRESCALE_OVERFLOW_LIMIT) || !isfinite(out_abs)) {
         return true;
     }
-    const float out_bound = dsilu_hi * bg * u_hi + silu_hi * bu;
+    const float out_bound =
+        (dsilu_hi * (bg + 2.0f * g_round) + 2.0f * silu_round) * u_hi +
+        rounded_silu_hi * (bu + 2.0f * u_round) + 2.0f * half_rounding_allowance(product_hi);
     return !(out_bound <= fma(PRESCALE_REL_TOL, out_abs, PRESCALE_ABS_TOL));
 }
 
@@ -962,11 +1160,11 @@ kernel void ort_mlx_nax_std_int4_coop(
             const float norm2_lo = sqrt(x2_sum) * 1.0001f;
             const device half* a_row_lo = a + size_t(m_lo) * K;
             if (ALIGNED_N || col0 < N) {
-                v0 = fixup_prescale_f4(
+                v0 = fixup_prescale_f4<KS, K_BLK>(
                     v0, norm2_lo, c_w, a_row_lo, w, s, col0, N, 0u, Groups, Groups, fixup_cnt);
             }
             if (ALIGNED_N || col0 + 16u < N) {
-                v1 = fixup_prescale_f4(
+                v1 = fixup_prescale_f4<KS, K_BLK>(
                     v1, norm2_lo, c_w, a_row_lo, w, s, col0 + 16u, N, 0u, Groups, Groups, fixup_cnt);
             }
         }
@@ -993,11 +1191,11 @@ kernel void ort_mlx_nax_std_int4_coop(
                 const float norm2_hi = sqrt(x2_sum_hi) * 1.0001f;
                 const device half* a_row_hi = a + size_t(m_hi) * K;
                 if (ALIGNED_N || col0 < N) {
-                    v2 = fixup_prescale_f4(
+                    v2 = fixup_prescale_f4<KS, K_BLK>(
                         v2, norm2_hi, c_w, a_row_hi, w, s, col0, N, 0u, Groups, Groups, fixup_cnt);
                 }
                 if (ALIGNED_N || col0 + 16u < N) {
-                    v3 = fixup_prescale_f4(
+                    v3 = fixup_prescale_f4<KS, K_BLK>(
                         v3, norm2_hi, c_w, a_row_hi, w, s, col0 + 16u, N, 0u, Groups, Groups,
                         fixup_cnt);
                 }
@@ -4700,7 +4898,34 @@ inline void ort_sparse_sdpa_nonfin_fixup_impl(
 
     const size_t q_off = (size_t(h) * p.nq + row) * p.head_dim;
     device T* out_row = out + q_off;
-    if (__builtin_expect(bad_flag[0] == 0u, 1)) {
+    const uint kh = h / (p.num_heads / p.kh_heads);
+    const device T* q_row = q + q_off;
+    const device T* k_base = k + size_t(kh) * p.s_len * p.head_dim;
+    const device T* v_base = v + size_t(kh) * p.s_len * p.head_dim;
+    const device T* m_row = mask + size_t(row) * p.s_len;
+
+    bool replay = false;
+    if (__builtin_expect(bad_flag[0] != 0u, 0)) {
+        replay = !isfinite(p.scale) || fabs(p.scale) > 1e4f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            const float qv = float(q_row[d]);
+            replay |= !isfinite(qv) || fabs(qv) > 1e14f;
+        }
+        replay = simd_any(replay);
+        for (uint s = 0u; s < p.s_len && !replay; ++s) {
+            const float m = float(m_row[s]);
+            if (m == -INFINITY) continue;
+            bool bad = !isfinite(m) || fabs(m) > 1e30f;
+            for (uint d = lane; d < p.head_dim; d += 32u) {
+                const size_t off = size_t(s) * p.head_dim + d;
+                const float kv = float(k_base[off]);
+                const float vv = float(v_base[off]);
+                bad |= !isfinite(kv) || fabs(kv) > 1e14f || !isfinite(vv) || fabs(vv) > 1e26f;
+            }
+            replay = simd_any(bad);
+        }
+    }
+    if (!replay) {
         const device T* fast_row = fast_o + q_off;
         bool row_nonfin = false;
         for (uint d = lane; d < p.head_dim; d += 32u) {
@@ -4712,13 +4937,6 @@ inline void ort_sparse_sdpa_nonfin_fixup_impl(
             return;
         }
     }
-
-    const uint group_size = p.num_heads / p.kh_heads;
-    const uint kh = h / group_size;
-    const device T* q_row = q + q_off;
-    const device T* k_base = k + size_t(kh) * p.s_len * p.head_dim;
-    const device T* v_base = v + size_t(kh) * p.s_len * p.head_dim;
-    const device T* m_row = mask + size_t(row) * p.s_len;
 
     bool saw_valid = false;
     bool has_finite = false;
@@ -5102,7 +5320,7 @@ kernel void ort_qwen4_mhc_down_act_nax(
     }
 }
 
-template <bool M_GT_8, bool PRESCALE = false>
+template <bool M_GT_8, bool PRESCALE = false, bool DOWN_PRESCALE = false>
 kernel void ort_qwen4_mhc_up_premix_nax(
     const device half* hc_norm [[buffer(0)]],
     const device float* down_part [[buffer(1)]],
@@ -5125,7 +5343,7 @@ kernel void ort_qwen4_mhc_up_premix_nax(
     constexpr uint PART_STRIDE = 264u;
 
     const uint M = p.M;
-    const bool down_prescaled = (p.K != 0u);
+    const bool has_w_up_norm = DOWN_PRESCALE && ((p.K & 2u) != 0u);
     const uint row = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
     const uint k4 = ((lane >> 2) & 2u) | (lane & 1u);
     const uint xcol = k4 * 4u;
@@ -5135,42 +5353,45 @@ kernel void ort_qwen4_mhc_up_premix_nax(
     const uint m_hi = m_base + row + 8u;
     const uint tid = simd * 32u + lane;
 
-    // Only 4 KB smem (M<=8) or 8 KB (M>8): smem_x + red (zero weight staging -> 4-6x occupancy!)
+    // 4 KB smem (M<=8) or 8 KB (M>8): union x and red for full occupancy.
     threadgroup union {
         half x[BM][256];
         float4 red[4][RED_STRIDE];
     } smem;
     threadgroup float smem_norm_x[BM];
-    threadgroup float smem_hc_norm2[BM];
+    threadgroup float smem_hc_norm2[DOWN_PRESCALE ? BM : 1u];
+    threadgroup float smem_dx2[DOWN_PRESCALE ? BM : 1u][2];
+    threadgroup float smem_norm_dx[DOWN_PRESCALE ? BM : 1u];
 
     const size_t sk_stride = size_t(M) * PART_STRIDE;
 
     // 1. Reduce split-K partials from L2 -> error-bounded down fixup -> silu(sum * 0.25) in smem.x
     // Every lane in a simdgroup shares the same row `r = idx >> 6u`, so lane 0 reduces
-    // `down_part[..260]` once per row and broadcasts `hc_n2` across the simdgroup (32x fewer loads/sqrts).
+    // `down_part[..260]` once per row and broadcasts `hc_n2` across the simdgroup.
     for (uint idx = tid; idx < BM * 64u; idx += 256u) {
         const uint r = idx >> 6u;
         const uint c4 = idx & 63u;
         const uint mr = m_base + r;
         float hc_n2 = 0.0f;
-        if (down_prescaled && mr < M) {
-            if (lane == 0u) {
-                const size_t n_off = size_t(mr) * PART_STRIDE + 260u;
-                float sq = down_part[n_off];
+        if constexpr (DOWN_PRESCALE) {
+            if (mr < M) {
+                if (lane == 0u) {
+                    const size_t n_off = size_t(mr) * PART_STRIDE + 260u;
+                    float n2 = down_part[n_off];
 #pragma unroll
-                for (uint sk = 1u; sk < SPLIT_K; ++sk) {
-                    sq += down_part[sk * sk_stride + n_off];
+                    for (uint sk = 1u; sk < SPLIT_K; ++sk) {
+                        n2 += down_part[sk * sk_stride + n_off];
+                    }
+                    hc_n2 = sqrt(n2);
                 }
-                hc_n2 = sqrt(sq) * 1.0001f;
-                if ((simd & 1u) == 0u) {
+                hc_n2 = simd_broadcast_first(hc_n2);
+                if (c4 == 0u) {
                     smem_hc_norm2[r] = hc_n2;
                 }
             }
-            hc_n2 = simd_broadcast_first(hc_n2);
-        } else if (lane == 0u && (simd & 1u) == 0u) {
-            smem_hc_norm2[r] = 0.0f;
         }
         half4 out_v = half4(0);
+        float dx2_lane = 0.0f;
         if (mr < M) {
             const size_t off = size_t(mr) * PART_STRIDE + c4 * 4u;
             float4 acc = *reinterpret_cast<const device float4*>(down_part + off);
@@ -5178,16 +5399,36 @@ kernel void ort_qwen4_mhc_up_premix_nax(
             for (uint sk = 1u; sk < SPLIT_K; ++sk) {
                 acc += *reinterpret_cast<const device float4*>(down_part + sk * sk_stride + off);
             }
-            if (down_prescaled) {
+            float4 bd = float4(0.0f);
+            if constexpr (DOWN_PRESCALE) {
                 acc = fixup_prescale_mhc_down_f4(
                     acc, hc_n2, c_w_down, hc_norm + size_t(mr) * 8192u,
-                    w_down, s_down, c4 * 4u, fixup_cnt);
+                    w_down, s_down, c4 * 4u, fixup_cnt, bd);
             }
             const half4 d = half4(acc) * half4(0.25h);
             const half4 sig = half4(1.0f / (1.0f + exp(-float4(d))));
             out_v = d * sig;
+            if constexpr (DOWN_PRESCALE) {
+                const half4 d_lo_h = half4(acc - bd) * half4(0.25h);
+                const half4 d_hi_h = half4(acc + bd) * half4(0.25h);
+                const float4 dd = fmax(
+                    fabs(float4(d_hi_h) - float4(d)),
+                    fabs(float4(d) - float4(d_lo_h)));
+                const float4 rad = fma(
+                    float4(1.102f),
+                    dd,
+                    fma(float4(0x1.01p-9f), fabs(float4(out_v)), float4(0x1p-22f)));
+                const float4 e_x = select(rad, float4(0.0f), (bd == 0.0f) | (d_lo_h == d_hi_h));
+                dx2_lane = dot(e_x, e_x);
+            }
         }
         reinterpret_cast<threadgroup half4*>(smem.x[r])[c4] = out_v;
+        if constexpr (DOWN_PRESCALE) {
+            const float sg_dx2 = simd_sum(dx2_lane);
+            if (lane == 0u) {
+                smem_dx2[r][simd & 1u] = sg_dx2;
+            }
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -5200,10 +5441,28 @@ kernel void ort_qwen4_mhc_up_premix_nax(
             for (uint sk = 1u; sk < SPLIT_K; ++sk) {
                 acc += *reinterpret_cast<const device float4*>(down_part + sk * sk_stride + off);
             }
-            if (down_prescaled) {
-                acc = fixup_prescale_mhc_down_f4(
-                    acc, smem_hc_norm2[tid], c_w_down, hc_norm + size_t(mr) * 8192u,
-                    w_down, s_down, 256u, fixup_cnt);
+            if constexpr (DOWN_PRESCALE) {
+                const float hc_n2 = smem_hc_norm2[tid];
+                const float4 b = hc_n2 *
+                    float4(*reinterpret_cast<const device half4*>(c_w_down + 256u));
+                const float4 d_lo = float4(half4(acc - b) * half4(0.25h));
+                const float4 d_hi = float4(half4(acc + b) * half4(0.25h));
+                const float4 inj_lo = 2.0f / (1.0f + exp(-d_lo));
+                const float4 inj_hi = 2.0f / (1.0f + exp(-d_hi));
+                const float4 inj_mid = 2.0f / (1.0f + exp(-float4(half4(acc) * half4(0.25h))));
+                const float4 dinj = fmax(inj_hi - inj_mid, inj_mid - inj_lo);
+                const bool4 ok = (fabs(acc) + b < PRESCALE_OVERFLOW_LIMIT)
+                    & (dinj <= fma(float4(PRESCALE_REL_TOL), inj_mid, float4(0.05f)));
+                if (!all(ok)) {
+                    const device half* hc_row = hc_norm + size_t(mr) * 8192u;
+                    for (uint i = 0u; i < 4u; ++i) {
+                        if (!ok[i]) {
+                            const size_t rr = 256u + i;
+                            acc[i] = exact_q4_dot_range_f32(
+                                hc_row, w_down + rr * 1024u, s_down + rr * 256u, 0u, 256u, fixup_cnt);
+                        }
+                    }
+                }
             }
             const half4 d = half4(acc) * half4(0.25h);
             const half4 sig = half4(1.0f / (1.0f + exp(-float4(d))));
@@ -5211,7 +5470,7 @@ kernel void ort_qwen4_mhc_up_premix_nax(
         }
     }
 
-    // 1b. Compute ||smem.x[r]||_2 per row (read only in Step 3 after existing barrier -> 0 extra barriers).
+    // 1b. Compute ||smem.x[r]||_2 and ||delta_x[r]||_2 per row (read only in Step 3 -> 0 extra barriers).
     if constexpr (PRESCALE) {
         const half4 xl0 = *reinterpret_cast<const threadgroup half4*>(&smem.x[simd][lane * 8u]);
         const half4 xl1 = *reinterpret_cast<const threadgroup half4*>(&smem.x[simd][lane * 8u + 4u]);
@@ -5228,6 +5487,15 @@ kernel void ort_qwen4_mhc_up_premix_nax(
                 simd_sum(dot(float4(xh0), float4(xh0)) + dot(float4(xh1), float4(xh1)));
             if (lane == 0u) {
                 smem_norm_x[simd + 8u] = sqrt(n1);
+            }
+        }
+    }
+    if constexpr (DOWN_PRESCALE) {
+        if (lane == 0u) {
+            smem_norm_dx[simd] = sqrt(smem_dx2[simd][0] + smem_dx2[simd][1]) * 1.0005f;
+            if (M_GT_8) {
+                smem_norm_dx[simd + 8u] =
+                    sqrt(smem_dx2[simd + 8u][0] + smem_dx2[simd + 8u][1]) * 1.0005f;
             }
         }
     }
@@ -5381,17 +5649,27 @@ kernel void ort_qwen4_mhc_up_premix_nax(
         const device half* hn_lo = hc_norm + size_t(m_lo) * 8192u + my_s * 2048u + col0;
         const half4 h0 = *reinterpret_cast<const device half4*>(hn_lo);
         const half4 h1 = *reinterpret_cast<const device half4*>(hn_lo + 16u);
-        if constexpr (PRESCALE) {
+        if constexpr (DOWN_PRESCALE) {
             const uint stream_col_base = my_s * 2048u + col0;
-            const float norm_hc_lo = smem_hc_norm2[row];
-            const half4 sig0 = fixup_prescale_mhc_up_sig4<SPLIT_K>(
-                u0_f, h0, smem_norm_x[row], c_w_up, hc_norm + size_t(m_lo) * 8192u, down_part,
-                w_down, s_down, c_w_down, norm_hc_lo, down_prescaled, M, m_lo, w_up, s_up,
-                stream_col_base, fixup_cnt);
-            const half4 sig1 = fixup_prescale_mhc_up_sig4<SPLIT_K>(
-                u1_f, h1, smem_norm_x[row], c_w_up, hc_norm + size_t(m_lo) * 8192u, down_part,
-                w_down, s_down, c_w_down, norm_hc_lo, down_prescaled, M, m_lo, w_up, s_up,
-                stream_col_base + 16u, fixup_cnt);
+            const device half* hc_row_lo = hc_norm + size_t(m_lo) * 8192u;
+            const float nx = PRESCALE ? smem_norm_x[row] : 0.0f;
+            const float ndx = smem_norm_dx[row];
+            const float hcn = smem_hc_norm2[row];
+            const half4 sig0 = fixup_prescale_mhc_up_sig4<SPLIT_K, PRESCALE>(
+                u0_f, h0, nx, ndx, c_w_up, hc_row_lo, down_part, w_down, s_down, c_w_down,
+                hcn, true, has_w_up_norm, M, m_lo, w_up, s_up, stream_col_base, fixup_cnt);
+            const half4 sig1 = fixup_prescale_mhc_up_sig4<SPLIT_K, PRESCALE>(
+                u1_f, h1, nx, ndx, c_w_up, hc_row_lo, down_part, w_down, s_down, c_w_down,
+                hcn, true, has_w_up_norm, M, m_lo, w_up, s_up, stream_col_base + 16u, fixup_cnt);
+            c0 = float4(h0 * sig0);
+            c1 = float4(h1 * sig1);
+        } else if constexpr (PRESCALE) {
+            const uint stream_col_base = my_s * 2048u + col0;
+            const float nx = smem_norm_x[row];
+            const half4 sig0 = fixup_prescale_mhc_up_sig4_smem(
+                u0_f, h0, nx, c_w_up, smem.x[row], w_up, s_up, stream_col_base, fixup_cnt);
+            const half4 sig1 = fixup_prescale_mhc_up_sig4_smem(
+                u1_f, h1, nx, c_w_up, smem.x[row], w_up, s_up, stream_col_base + 16u, fixup_cnt);
             c0 = float4(h0 * sig0);
             c1 = float4(h1 * sig1);
         } else {
@@ -5404,17 +5682,27 @@ kernel void ort_qwen4_mhc_up_premix_nax(
             const device half* hn_hi = hc_norm + size_t(m_hi) * 8192u + my_s * 2048u + col0;
             const half4 h2 = *reinterpret_cast<const device half4*>(hn_hi);
             const half4 h3 = *reinterpret_cast<const device half4*>(hn_hi + 16u);
-            if constexpr (PRESCALE) {
+            if constexpr (DOWN_PRESCALE) {
                 const uint stream_col_base = my_s * 2048u + col0;
-                const float norm_hc_hi = smem_hc_norm2[row + 8u];
-                const half4 sig2 = fixup_prescale_mhc_up_sig4<SPLIT_K>(
-                    u2_f, h2, smem_norm_x[row + 8u], c_w_up, hc_norm + size_t(m_hi) * 8192u,
-                    down_part, w_down, s_down, c_w_down, norm_hc_hi, down_prescaled, M, m_hi,
-                    w_up, s_up, stream_col_base, fixup_cnt);
-                const half4 sig3 = fixup_prescale_mhc_up_sig4<SPLIT_K>(
-                    u3_f, h3, smem_norm_x[row + 8u], c_w_up, hc_norm + size_t(m_hi) * 8192u,
-                    down_part, w_down, s_down, c_w_down, norm_hc_hi, down_prescaled, M, m_hi,
-                    w_up, s_up, stream_col_base + 16u, fixup_cnt);
+                const device half* hc_row_hi = hc_norm + size_t(m_hi) * 8192u;
+                const float nx = PRESCALE ? smem_norm_x[row + 8u] : 0.0f;
+                const float ndx = smem_norm_dx[row + 8u];
+                const float hcn = smem_hc_norm2[row + 8u];
+                const half4 sig2 = fixup_prescale_mhc_up_sig4<SPLIT_K, PRESCALE>(
+                    u2_f, h2, nx, ndx, c_w_up, hc_row_hi, down_part, w_down, s_down, c_w_down,
+                    hcn, true, has_w_up_norm, M, m_hi, w_up, s_up, stream_col_base, fixup_cnt);
+                const half4 sig3 = fixup_prescale_mhc_up_sig4<SPLIT_K, PRESCALE>(
+                    u3_f, h3, nx, ndx, c_w_up, hc_row_hi, down_part, w_down, s_down, c_w_down,
+                    hcn, true, has_w_up_norm, M, m_hi, w_up, s_up, stream_col_base + 16u, fixup_cnt);
+                c2 = float4(h2 * sig2);
+                c3 = float4(h3 * sig3);
+            } else if constexpr (PRESCALE) {
+                const uint stream_col_base = my_s * 2048u + col0;
+                const float nx = smem_norm_x[row + 8u];
+                const half4 sig2 = fixup_prescale_mhc_up_sig4_smem(
+                    u2_f, h2, nx, c_w_up, smem.x[row + 8u], w_up, s_up, stream_col_base, fixup_cnt);
+                const half4 sig3 = fixup_prescale_mhc_up_sig4_smem(
+                    u3_f, h3, nx, c_w_up, smem.x[row + 8u], w_up, s_up, stream_col_base + 16u, fixup_cnt);
                 c2 = float4(h2 * sig2);
                 c3 = float4(h3 * sig3);
             } else {
@@ -5472,29 +5760,53 @@ kernel void ort_qwen4_mhc_down_act_nax<true, true>(
     const device half*, const device uint*, const device half*, device float*,
     constant NaxMatMulParams&, uint, uint, uint3);
 template [[host_name("ort_qwen4_mhc_up_premix_nax_m8")]]
-kernel void ort_qwen4_mhc_up_premix_nax<false, false>(
+kernel void ort_qwen4_mhc_up_premix_nax<false, false, false>(
     const device half*, const device float*, const device uint*, const device half*,
-    device half*, device half*, constant NaxMatMulParams&, const device uint*, const device half*,
-    const device half*, const device half*, device atomic_uint*,
-    uint, uint, uint2);
+    device half*, device half*, constant NaxMatMulParams&,
+    const device uint*, const device half*, const device half*, const device half*,
+    device atomic_uint*, uint, uint, uint2);
 template [[host_name("ort_qwen4_mhc_up_premix_nax_m8_prescale")]]
-kernel void ort_qwen4_mhc_up_premix_nax<false, true>(
+kernel void ort_qwen4_mhc_up_premix_nax<false, true, false>(
     const device half*, const device float*, const device uint*, const device half*,
-    device half*, device half*, constant NaxMatMulParams&, const device uint*, const device half*,
-    const device half*, const device half*, device atomic_uint*,
-    uint, uint, uint2);
+    device half*, device half*, constant NaxMatMulParams&,
+    const device uint*, const device half*, const device half*, const device half*,
+    device atomic_uint*, uint, uint, uint2);
+template [[host_name("ort_qwen4_mhc_up_premix_nax_m8_down_prescale")]]
+kernel void ort_qwen4_mhc_up_premix_nax<false, false, true>(
+    const device half*, const device float*, const device uint*, const device half*,
+    device half*, device half*, constant NaxMatMulParams&,
+    const device uint*, const device half*, const device half*, const device half*,
+    device atomic_uint*, uint, uint, uint2);
+template [[host_name("ort_qwen4_mhc_up_premix_nax_m8_both_prescale")]]
+kernel void ort_qwen4_mhc_up_premix_nax<false, true, true>(
+    const device half*, const device float*, const device uint*, const device half*,
+    device half*, device half*, constant NaxMatMulParams&,
+    const device uint*, const device half*, const device half*, const device half*,
+    device atomic_uint*, uint, uint, uint2);
 template [[host_name("ort_qwen4_mhc_up_premix_nax_m16")]]
-kernel void ort_qwen4_mhc_up_premix_nax<true, false>(
+kernel void ort_qwen4_mhc_up_premix_nax<true, false, false>(
     const device half*, const device float*, const device uint*, const device half*,
-    device half*, device half*, constant NaxMatMulParams&, const device uint*, const device half*,
-    const device half*, const device half*, device atomic_uint*,
-    uint, uint, uint2);
+    device half*, device half*, constant NaxMatMulParams&,
+    const device uint*, const device half*, const device half*, const device half*,
+    device atomic_uint*, uint, uint, uint2);
 template [[host_name("ort_qwen4_mhc_up_premix_nax_m16_prescale")]]
-kernel void ort_qwen4_mhc_up_premix_nax<true, true>(
+kernel void ort_qwen4_mhc_up_premix_nax<true, true, false>(
     const device half*, const device float*, const device uint*, const device half*,
-    device half*, device half*, constant NaxMatMulParams&, const device uint*, const device half*,
-    const device half*, const device half*, device atomic_uint*,
-    uint, uint, uint2);
+    device half*, device half*, constant NaxMatMulParams&,
+    const device uint*, const device half*, const device half*, const device half*,
+    device atomic_uint*, uint, uint, uint2);
+template [[host_name("ort_qwen4_mhc_up_premix_nax_m16_down_prescale")]]
+kernel void ort_qwen4_mhc_up_premix_nax<true, false, true>(
+    const device half*, const device float*, const device uint*, const device half*,
+    device half*, device half*, constant NaxMatMulParams&,
+    const device uint*, const device half*, const device half*, const device half*,
+    device atomic_uint*, uint, uint, uint2);
+template [[host_name("ort_qwen4_mhc_up_premix_nax_m16_both_prescale")]]
+kernel void ort_qwen4_mhc_up_premix_nax<true, true, true>(
+    const device half*, const device float*, const device uint*, const device half*,
+    device half*, device half*, constant NaxMatMulParams&,
+    const device uint*, const device half*, const device half*, const device half*,
+    device atomic_uint*, uint, uint, uint2);
 
 // ============================================================================
 // Wave 2G-3c Step 2: Fused Qwen4 MoE Block (40x/forward)
@@ -5522,7 +5834,7 @@ kernel void ort_qwen4_moe_pre_nax(
     device half* gate_raw [[buffer(9)]],
     constant uint& M [[buffer(10)]],
     const device half* sh_gu_cw [[buffer(11)]],
-    const device half* router_cw [[buffer(12)]],
+    const device half* unused_router_cw [[buffer(12)]],
     device atomic_uint* fixup_cnt [[buffer(13)]],
     device float* x_norm_out [[buffer(14)]],
     uint lane [[thread_index_in_simdgroup]],
@@ -6044,8 +6356,6 @@ kernel void ort_qwen4_moe_pre_nax(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint buf = 0u;
-    float x2_lo = 0.0f;
-    float x2_hi = 0.0f;
     for (uint g = 0u; g < Groups; g += K_BLK) {
         const uint next_g = g + K_BLK;
         const uint nxt = buf ^ 1u;
@@ -6072,42 +6382,7 @@ kernel void ort_qwen4_moe_pre_nax(
             ? *reinterpret_cast<const device half4*>(a_hi + k_off + 16u)
             : half4(0);
 
-        if constexpr (PRESCALE) {
-            x2_lo += dot(float4(a0), float4(a0)) + dot(float4(a1), float4(a1));
-            if (M_GT_8) {
-                x2_hi += dot(float4(a0_hi), float4(a0_hi)) + dot(float4(a1_hi), float4(a1_hi));
-            }
-            half sc_cache[4];
-#pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                aa[i] = a0[i];
-                aa[i + 4] = a0_hi[i];
-            }
-#pragma unroll
-            for (uint part = 0; part < 4; ++part) {
-                const uint r_idx = part * 8u + row;
-                const half sc = smem.stage.s[buf][gg][r_idx];
-                sc_cache[part] = sc;
-                const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + k4], sc);
-#pragma unroll
-                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-            }
-            op.run(aa, bb, cc0);
-
-#pragma unroll
-            for (uint i = 0; i < 4; ++i) {
-                aa[i] = a1[i];
-                aa[i + 4] = a1_hi[i];
-            }
-#pragma unroll
-            for (uint part = 0; part < 4; ++part) {
-                const uint r_idx = part * 8u + row;
-                const half4 q = unpack_std_int4_u16(w_u16[r_idx * 8u + 4u + k4], sc_cache[part]);
-#pragma unroll
-                for (uint i = 0; i < 4; ++i) bb[part * 4 + i] = q[i];
-            }
-            op.run(aa, bb, cc0);
-        } else {
+        {
             auto tmp0 = op.template get_destination_cooperative_tensor<
                 metal::remove_addrspace_t<decltype(aa)>,
                 metal::remove_addrspace_t<decltype(bb)>,
@@ -6171,32 +6446,14 @@ kernel void ort_qwen4_moe_pre_nax(
         }
     }
 
-    if constexpr (PRESCALE) {
-        x2_lo += simd_shuffle_xor(x2_lo, 1u);
-        x2_lo += simd_shuffle_xor(x2_lo, 8u);
-        if (M_GT_8) {
-            x2_hi += simd_shuffle_xor(x2_hi, 1u);
-            x2_hi += simd_shuffle_xor(x2_hi, 8u);
-        }
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd > 0u && m_lo < M) {
         smem.ep.red[simd - 1u][row * 8u + k4] = float4(cc0[0], cc0[1], cc0[2], cc0[3]);
         smem.ep.red[simd - 1u][row * 8u + k4 + 4u] = float4(cc0[8], cc0[9], cc0[10], cc0[11]);
-        if constexpr (PRESCALE) {
-            if (k4 == 0u) {
-                smem.ep.x2[simd - 1u][row] = x2_lo;
-            }
-        }
         if (M_GT_8 && m_hi < M) {
             smem.ep.red[simd - 1u][(row + 8u) * 8u + k4] = float4(cc0[4], cc0[5], cc0[6], cc0[7]);
             smem.ep.red[simd - 1u][(row + 8u) * 8u + k4 + 4u] =
                 float4(cc0[12], cc0[13], cc0[14], cc0[15]);
-            if constexpr (PRESCALE) {
-                if (k4 == 0u) {
-                    smem.ep.x2[simd - 1u][row + 8u] = x2_hi;
-                }
-            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6211,21 +6468,6 @@ kernel void ort_qwen4_moe_pre_nax(
         }
         const uint col0 = tile0 * 32u + xcol;
         const size_t base_lo = size_t(m_lo) * 256u + col0;
-        if constexpr (PRESCALE) {
-            float x2_sum = x2_lo;
-#pragma unroll
-            for (uint k = 0u; k < KS - 1u; ++k) {
-                x2_sum += smem.ep.x2[k][row];
-            }
-            const float norm2_lo = sqrt(x2_sum) * 1.0001f;
-            const device half* a_row_lo = x + size_t(m_lo) * K;
-            v0 = fixup_prescale_f4(
-                v0, norm2_lo, router_cw, a_row_lo, router_w, router_s, col0, 256u, 0u, Groups,
-                Groups, fixup_cnt);
-            v1 = fixup_prescale_f4(
-                v1, norm2_lo, router_cw, a_row_lo, router_w, router_s, col0 + 16u, 256u, 0u,
-                Groups, Groups, fixup_cnt);
-        }
         *reinterpret_cast<device half4*>(router_out + base_lo) = half4(v0);
         *reinterpret_cast<device half4*>(router_out + base_lo + 16u) = half4(v1);
 
@@ -6236,21 +6478,6 @@ kernel void ort_qwen4_moe_pre_nax(
             for (uint k = 0u; k < KS - 1u; ++k) {
                 v2 += smem.ep.red[k][(row + 8u) * 8u + k4];
                 v3 += smem.ep.red[k][(row + 8u) * 8u + k4 + 4u];
-            }
-            if constexpr (PRESCALE) {
-                float x2_sum_hi = x2_hi;
-#pragma unroll
-                for (uint k = 0u; k < KS - 1u; ++k) {
-                    x2_sum_hi += smem.ep.x2[k][row + 8u];
-                }
-                const float norm2_hi = sqrt(x2_sum_hi) * 1.0001f;
-                const device half* a_row_hi = x + size_t(m_hi) * K;
-                v2 = fixup_prescale_f4(
-                    v2, norm2_hi, router_cw, a_row_hi, router_w, router_s, col0, 256u, 0u, Groups,
-                    Groups, fixup_cnt);
-                v3 = fixup_prescale_f4(
-                    v3, norm2_hi, router_cw, a_row_hi, router_w, router_s, col0 + 16u, 256u, 0u,
-                    Groups, Groups, fixup_cnt);
             }
             const size_t base_hi = size_t(m_hi) * 256u + col0;
             *reinterpret_cast<device half4*>(router_out + base_hi) = half4(v2);

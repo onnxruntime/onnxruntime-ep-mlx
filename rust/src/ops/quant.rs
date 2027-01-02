@@ -3937,6 +3937,20 @@ pub(crate) fn nax_fp16_scales_prescale_safe(
     Ok(is_safe)
 }
 
+fn nax_prescale_certificate_key(
+    w_key: &str,
+    s_key: &str,
+    w_shape: &[i32],
+    s_shape: &[i32],
+    k_split: u32,
+) -> String {
+    format!(
+        "nax_cw_q4_u32_g32_ks{k_split}:{w_shape:?}:{s_shape:?}:{}:{w_key}{}:{s_key}",
+        w_key.len(),
+        s_key.len(),
+    )
+}
+
 /// Computes and caches (in `Class::Weights`) the per-row Higham weight-rounding and FP32
 /// accumulation error certificate `c_w` needed for mathematically sound error-bounded NAX FP16
 /// weight prescaling.
@@ -3958,10 +3972,14 @@ pub(crate) fn nax_prescale_weight_err(
     if !nax_fp16_scales_prescale_safe(ctx, s_ref)? {
         return Ok(None);
     }
-    let key = format!(
-        "{}#{}#nax_cw_ks{k_split}",
-        w_ref.cache_key(),
-        s_ref.cache_key()
+    let w_key = w_ref.cache_key();
+    let s_key = s_ref.cache_key();
+    let key = nax_prescale_certificate_key(
+        &w_key,
+        &s_key,
+        &ctx.shape_of(w_arr),
+        &ctx.shape_of(s_arr),
+        k_split,
     );
     let cw = ctx.build_cached(key, crate::resources::Class::Weights, |ctx| {
         crate::ops::packed_matmul::nax_compute_weight_err(ctx, w_arr, s_arr, k_split)
@@ -6526,6 +6544,21 @@ mod compile_shape_safety_tests {
     }
 
     #[test]
+    fn nax_prescale_certificate_distinguishes_operand_pairs_and_schedules() {
+        let w = [64, 128];
+        let s = [64, 32];
+        let baseline = super::nax_prescale_certificate_key("a#b", "c", &w, &s, 8);
+        assert_ne!(
+            baseline,
+            super::nax_prescale_certificate_key("a", "b#c", &w, &s, 8)
+        );
+        assert_ne!(
+            baseline,
+            super::nax_prescale_certificate_key("a#b", "c", &w, &s, 16)
+        );
+    }
+
+    #[test]
     fn nax_prescale_defaults_on_and_respects_session_and_env_overrides() {
         use super::{NodeDesc, Src, TranslationContext, matmulnbits_op, mlx};
         use crate::engine::{InitData, OutRef, Plan, TensorRef};
@@ -7239,6 +7272,89 @@ mod compile_shape_safety_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nax_prescale_split_k_replay_matches_postscale_at_fp16_overflow_boundary() {
+        use crate::engine::{Plan, TranslationContext};
+        use crate::mlx::{Array, Stream};
+        use crate::ops::packed_matmul as packed;
+        use crate::sys::mlx;
+        const M: i32 = 8;
+        const K: i32 = 2560;
+        const N: i32 = 64;
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !packed::supports_nax_matmul(&ctx) {
+            return;
+        }
+        let f16 = |v| half::f16::from_f32(v).to_bits();
+        let mut a = vec![0u16; (M * K) as usize];
+        for (r, row) in a.as_chunks_mut::<{ K as usize }>().0.iter_mut().enumerate() {
+            row[..32].fill(f16(65504.0));
+            row[32] = f16(65504.0);
+            row[33] = f16(if r % 2 == 0 { 15.75 } else { 16.0 });
+            row[256..288].fill(f16(-65504.0));
+        }
+        let mut w = vec![0x8888_8888u32; (N * K / 8) as usize];
+        for row in w.as_chunks_mut::<{ (K / 8) as usize }>().0 {
+            row[..4].fill(0xCCCC_CCCC);
+            row[4..8].fill(0x9999_9999);
+            row[32..36].fill(0xCCCC_CCCC);
+        }
+        let s = vec![f16(1.0); (N * K / 32) as usize];
+        let a = ctx.keep(Array::from_data(
+            a.as_ptr().cast(),
+            &[M, K],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let w = ctx.keep(Array::from_data(
+            w.as_ptr().cast(),
+            &[N, K / 8],
+            mlx::mlx_dtype__MLX_UINT32,
+        ));
+        let s = ctx.keep(Array::from_data(
+            s.as_ptr().cast(),
+            &[N, K / 32],
+            mlx::mlx_dtype__MLX_FLOAT16,
+        ));
+        let cw = ctx.keep(packed::nax_compute_weight_err(&ctx, w, s, 8).unwrap());
+        let _counter = packed::FIXUP_COUNTER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        packed::nax_prescale_fixup_count_reset(stream.as_raw());
+        let run = |ctx: &mut TranslationContext, prescale: bool| {
+            let result =
+                packed::nax_std_int4_matmul(ctx, a, w, s, N, K, prescale, prescale.then_some(cw))
+                    .unwrap();
+            let out = ctx.astype(result, mlx::mlx_dtype__MLX_FLOAT32).unwrap();
+            unsafe {
+                assert_eq!(mlx::mlx_array_eval(out), 0);
+                std::slice::from_raw_parts(mlx::mlx_array_data_float32(out), (M * N) as usize)
+                    .to_vec()
+            }
+        };
+        let reference = run(&mut ctx, false);
+        for (r, row) in reference.as_chunks::<{ N as usize }>().0.iter().enumerate() {
+            let expected = if r % 2 == 0 { 65504.0 } else { f32::INFINITY };
+            assert!(
+                row.iter().all(|&value| value == expected),
+                "post-scale row {r}: {}",
+                row[0]
+            );
+        }
+        assert_eq!(run(&mut ctx, true), reference);
+        assert_eq!(
+            packed::nax_prescale_fixup_count(stream.as_raw()),
+            (M * N) as u32
+        );
     }
 
     #[test]

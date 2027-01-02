@@ -4345,6 +4345,7 @@ fn sparse_safe_paged_sdpa(
         let [k_clean, v_clean, bad_flag] =
             super::paged_attention::sparse_sdpa_sanitize(ctx, q, k, v, mask, scale)?;
         let fast_o = paged_sdpa(ctx, q, k_clean, v_clean, scale, Some(mask), None, 0.0)?;
+        ctx.mark_fast("sparse_paged_dense_steel");
         return super::paged_attention::sparse_sdpa_nonfin_fixup(
             ctx, q, k, v, mask, fast_o, bad_flag, scale,
         );
@@ -5462,7 +5463,11 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             )
         };
         let mut compute_dt = f32t;
-        if use_fp16_paged_sdpa(nq, visible_total, head, causal, window)
+        if (use_fp16_paged_sdpa(nq, visible_total, head, causal, window)
+            || (sparse
+                && head == 256
+                && sparse_sdpa_uses_fused_steel(nq, head, mlx::mlx_dtype__MLX_FLOAT16)
+                && crate::ops::packed_matmul::supports_nax_matmul(ctx)))
             && head == v_head
             && head_sink.is_none()
             && softcap == 0.0
@@ -5474,8 +5479,8 @@ fn paged_attention_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), 
             // MLX 0.32.4's single-pass vector kernel (nq == 1, visible_total < 1024,
             // head in {64, 96, 128, 256}) and Steel FlashAttention (nq > 8, !causal,
             // unwindowed, head in {64, 96, 128}) keep reductions in FP32 and match the
-            // FP32 reference in FP16 output precision. Head dim 256 with nq > 1 hits a
-            // slower non-Steel fallback in MLX and stays in FP32.
+            // FP32 reference in FP16 output precision. Sparse D=256 also uses Steel
+            // on NAX for sufficiently wide FP16 queries.
             compute_dt = mlx::mlx_dtype__MLX_FLOAT16;
         }
         let qh = ctx.astype(qh, compute_dt)?;
@@ -6766,13 +6771,134 @@ mod tests {
     }
 
     #[test]
+    fn sparse_d256_wide_operator_uses_steel_with_row_and_head_isolation() {
+        use crate::engine::{NodeDesc, OutRef, Src, TensorRef};
+        const NQ: i32 = 1024;
+        const D: i32 = 256;
+        const KH: i32 = 2;
+        const BLOCKS: i32 = 5;
+        let f16 = mlx::mlx_dtype__MLX_FLOAT16;
+        let f32t = mlx::mlx_dtype__MLX_FLOAT32;
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(Vec::new());
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        if !crate::ops::packed_matmul::supports_nax_matmul(&ctx) {
+            return;
+        }
+        ctx.set_trace_enabled_for_test(true);
+        let output = |name: &str| OutRef {
+            name: name.into(),
+            external: false,
+            ctx_index: 0,
+            otype: crate::sys::ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+        };
+        let mut q = vec![0.0f32; (NQ * KH * D) as usize];
+        for row in q.as_chunks_mut::<{ D as usize }>().0 {
+            row[0] = 1.0;
+        }
+        let mut kc = vec![0.0f32; (BLOCKS * D * KH * D) as usize];
+        kc[0] = -120.0;
+        let mut vc = vec![0.0f32; kc.len()];
+        vc[..D as usize].fill(f32::INFINITY);
+        vc[D as usize..(2 * D) as usize].fill(2.0);
+        let v = vec![6.0f32; q.len()];
+        let k = vec![0.0f32; q.len()];
+        for (name, data, shape) in [
+            ("q", &q, vec![NQ, KH * D]),
+            ("k", &k, vec![NQ, KH * D]),
+            ("v", &v, vec![NQ, KH * D]),
+            ("kc", &kc, vec![BLOCKS, D, KH, D]),
+            ("vc", &vc, vec![BLOCKS, D, KH, D]),
+        ] {
+            let a = ctx.keep(Array::from_data(data.as_ptr().cast(), &shape, f32t));
+            let a = ctx.astype(a, f16).unwrap();
+            ctx.bind(&output(name), a);
+        }
+        let mut ids = vec![1i32; (NQ * 2) as usize];
+        ids[0] = 0;
+        let mut counts = vec![1i32; NQ as usize];
+        counts[0] = 2;
+        counts[2] = 0;
+        for (name, data, shape) in [
+            ("cum", &[0, NQ][..], vec![2]),
+            ("past", &[1][..], vec![1]),
+            ("bt", &[0, 1, 2, 3, 4][..], vec![1, BLOCKS]),
+            ("ids", &ids, vec![NQ, 2]),
+            ("count", &counts, vec![NQ]),
+        ] {
+            let a = ctx.keep(Array::from_data(
+                data.as_ptr().cast(),
+                &shape,
+                mlx::mlx_dtype__MLX_INT32,
+            ));
+            ctx.bind(&output(name), a);
+        }
+        let mut node = NodeDesc::new(
+            "SparsePagedAttention".into(),
+            "com.microsoft".into(),
+            1,
+            crate::registry::CompileShapeSafety::Shapeless,
+        );
+        // Two query heads rule out the model-specific direct sparse route.
+        node.ints.insert("num_heads".into(), i64::from(KH));
+        node.ints.insert("kv_num_heads".into(), i64::from(KH));
+        node.floats.insert("scale".into(), 1.0);
+        node.inputs = [
+            "q", "k", "v", "kc", "vc", "cum", "past", "bt", "", "ids", "count",
+        ]
+        .into_iter()
+        .map(|name| {
+            if name.is_empty() {
+                TensorRef::absent()
+            } else {
+                TensorRef {
+                    name: name.into(),
+                    source: Src::Intermediate,
+                    ctx_index: 0,
+                    constant: false,
+                    shape_const: false,
+                    init: None,
+                }
+            }
+        })
+        .collect();
+        node.outputs = ["out", "pk", "pv"].map(output).to_vec();
+        super::paged_attention_op(&mut ctx, &node).unwrap();
+        assert!(matches!(
+            ctx.take_path_mark(),
+            Some(crate::trace::PathMark::Fast(mark)) if mark.contains("sparse_paged_dense_steel")
+        ));
+        let out = ctx
+            .resolve(&TensorRef {
+                name: "out".into(),
+                ..node.inputs[0].clone()
+            })
+            .unwrap();
+        let out = ctx.astype(out, f32t).unwrap();
+        let mut outputs = crate::mlx::VectorArray::new();
+        outputs.append(out);
+        crate::mlx::eval(&outputs).unwrap();
+        let actual =
+            unsafe { std::slice::from_raw_parts(mlx::mlx_array_data_float32(out), q.len()) };
+        let d = D as usize;
+        assert!(actual[..d].iter().all(|v| v.is_nan()));
+        assert!(actual[d..2 * d].iter().all(|v| *v == 4.0));
+        assert!(actual[2 * d..4 * d].iter().all(|v| *v == 6.0));
+        assert!(actual[4 * d..6 * d].iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
     fn sparse_gathered_fallback_is_order_invariant_on_nonfinite_and_masked_rows() {
         use super::paged_attention_op;
         use crate::engine::{NodeDesc, OutRef, Src, TensorRef};
         crate::mlx::install_error_handler();
         let stream = Stream::new_default_gpu();
-        let _env = EnvGuard::set(&[("ORT_MLX_QWEN4_SPARSE_DIRECT", Some("0"))]);
-
         // Gathered fallback triggers when visible_total > 4 * capacity (20 > 16).
         let (num_heads, kv_heads, head, block_size, num_blocks, nq, past, capacity) =
             (16i32, 2i32, 16i32, 16i32, 2i32, 3i32, 17i32, 4i32);

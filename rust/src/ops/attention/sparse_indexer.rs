@@ -569,6 +569,15 @@ fn qsa_sort_descending(n: &NodeDesc) -> bool {
         .map(|v| v != "0")
         .unwrap_or(true);
     let gqa8_disabled = std::env::var("ORT_MLX_QWEN4_SPARSE_GQA8").is_ok_and(|v| v == "0");
+    qsa_sort_descending_with(n, asc_enabled, direct_enabled, gqa8_disabled)
+}
+
+fn qsa_sort_descending_with(
+    n: &NodeDesc,
+    asc_enabled: bool,
+    direct_enabled: bool,
+    gqa8_disabled: bool,
+) -> bool {
     !asc_enabled
         || n.ints.get("_ort_mlx_qsa_asc_order").copied().unwrap_or(0) == 0
         || (direct_enabled && gqa8_disabled)
@@ -593,40 +602,6 @@ pub(super) fn register(registry: &mut OpRegistry) {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use std::ffi::OsString;
-    use std::sync::{Mutex, MutexGuard};
-
-    struct EnvGuard {
-        _lock: MutexGuard<'static, ()>,
-        saved: Vec<(&'static str, Option<OsString>)>,
-    }
-
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
-            static ENV_LOCK: Mutex<()> = Mutex::new(());
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut saved = Vec::with_capacity(vars.len());
-            for &(k, v) in vars {
-                saved.push((k, std::env::var_os(k)));
-                match v {
-                    Some(val) => unsafe { std::env::set_var(k, val) },
-                    None => unsafe { std::env::remove_var(k) },
-                }
-            }
-            Self { _lock: lock, saved }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (k, old) in self.saved.drain(..).rev() {
-                match old {
-                    Some(val) => unsafe { std::env::set_var(k, val) },
-                    None => unsafe { std::env::remove_var(k) },
-                }
-            }
-        }
-    }
 
     fn make_qsa_node(asc_attr: Option<i64>) -> NodeDesc {
         let mut ints = HashMap::new();
@@ -658,50 +633,13 @@ mod tests {
     }
 
     #[test]
-    fn qsa_ascending_order_toggle_respects_env_and_fallback_flags() {
+    fn qsa_ascending_order_respects_annotations_and_dispatch_settings() {
         let annotated = make_qsa_node(Some(1));
         let unannotated = make_qsa_node(None);
-
-        // Default: annotated node emits ascending order; unannotated emits descending order.
-        {
-            let _g = EnvGuard::set(&[
-                ("ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING", None),
-                ("ORT_MLX_QWEN4_SPARSE_DIRECT", None),
-                ("ORT_MLX_QWEN4_SPARSE_GQA8", None),
-            ]);
-            assert!(!qsa_sort_descending(&annotated));
-            assert!(qsa_sort_descending(&unannotated));
-        }
-
-        // Independent toggle ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING=0 forces descending.
-        {
-            let _g = EnvGuard::set(&[
-                ("ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING", Some("0")),
-                ("ORT_MLX_QWEN4_SPARSE_DIRECT", None),
-                ("ORT_MLX_QWEN4_SPARSE_GQA8", None),
-            ]);
-            assert!(qsa_sort_descending(&annotated));
-        }
-
-        // Disabling direct sparse path hits order-invariant gathered/dense fallbacks, so
-        // ascending order remains enabled unless explicitly disabled.
-        {
-            let _g = EnvGuard::set(&[
-                ("ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING", None),
-                ("ORT_MLX_QWEN4_SPARSE_DIRECT", Some("0")),
-                ("ORT_MLX_QWEN4_SPARSE_GQA8", None),
-            ]);
-            assert!(!qsa_sort_descending(&annotated));
-        }
-
-        // Legacy sparse_qwen4 path (DIRECT != 0 && GQA8 == 0) still forces descending order.
-        {
-            let _g = EnvGuard::set(&[
-                ("ONNXRUNTIME_EP_MLX_SPARSE_INDEXER_ASCENDING", None),
-                ("ORT_MLX_QWEN4_SPARSE_DIRECT", Some("1")),
-                ("ORT_MLX_QWEN4_SPARSE_GQA8", Some("0")),
-            ]);
-            assert!(qsa_sort_descending(&annotated));
-        }
+        assert!(!qsa_sort_descending_with(&annotated, true, true, false));
+        assert!(qsa_sort_descending_with(&unannotated, true, true, false));
+        assert!(qsa_sort_descending_with(&annotated, false, true, false));
+        assert!(!qsa_sort_descending_with(&annotated, true, false, true));
+        assert!(qsa_sort_descending_with(&annotated, true, true, true));
     }
 }

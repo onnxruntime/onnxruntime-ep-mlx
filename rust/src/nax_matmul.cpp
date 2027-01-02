@@ -265,6 +265,12 @@ struct NaxQwen4FusionPipelines {
   LazyKernel qwen4_mhc_up_premix_m16{"ort_qwen4_mhc_up_premix_nax_m16"};
   LazyKernel qwen4_mhc_up_premix_m8_prescale{"ort_qwen4_mhc_up_premix_nax_m8_prescale"};
   LazyKernel qwen4_mhc_up_premix_m16_prescale{"ort_qwen4_mhc_up_premix_nax_m16_prescale"};
+  LazyKernel qwen4_mhc_up_premix_m8_down_prescale{"ort_qwen4_mhc_up_premix_nax_m8_down_prescale"};
+  LazyKernel qwen4_mhc_up_premix_m16_down_prescale{
+      "ort_qwen4_mhc_up_premix_nax_m16_down_prescale"};
+  LazyKernel qwen4_mhc_up_premix_m8_both_prescale{"ort_qwen4_mhc_up_premix_nax_m8_both_prescale"};
+  LazyKernel qwen4_mhc_up_premix_m16_both_prescale{
+      "ort_qwen4_mhc_up_premix_nax_m16_both_prescale"};
   LazyKernel qwen4_moe_pre_m8{"ort_qwen4_moe_pre_nax_m8"};
   LazyKernel qwen4_moe_pre_m16{"ort_qwen4_moe_pre_nax_m16"};
   LazyKernel qwen4_moe_pre_m8_prescale{"ort_qwen4_moe_pre_nax_m8_prescale"};
@@ -441,6 +447,7 @@ const NaxQwen4FusionPipelines& load_nax_qwen4_fusion_pipelines(mx::metal::Device
 
 constexpr uint32_t kMhcPrePrescaleDown = 1u << 0;
 constexpr uint32_t kMhcPrePrescaleUp = 1u << 1;
+constexpr uint32_t kMhcPrePrescaleAll = kMhcPrePrescaleDown | kMhcPrePrescaleUp;
 
 constexpr uint32_t kMoeBlockPrescalePre = 1u << 0;
 constexpr uint32_t kMoeBlockPrescaleShDn = 1u << 1;
@@ -540,11 +547,15 @@ inline MhcPreStagePsos resolve_mhc_pre_psos(
                 : fusion_pipelines.qwen4_mhc_down_act_m8_prescale)
       : (m_gt_8 ? fusion_pipelines.qwen4_mhc_down_act_m16
                 : fusion_pipelines.qwen4_mhc_down_act_m8);
-  const LazyKernel& up_k = up_prescale
-      ? (m_gt_8 ? fusion_pipelines.qwen4_mhc_up_premix_m16_prescale
-                : fusion_pipelines.qwen4_mhc_up_premix_m8_prescale)
-      : (m_gt_8 ? fusion_pipelines.qwen4_mhc_up_premix_m16
-                : fusion_pipelines.qwen4_mhc_up_premix_m8);
+  const LazyKernel& up_k = down_prescale
+      ? (up_prescale ? (m_gt_8 ? fusion_pipelines.qwen4_mhc_up_premix_m16_both_prescale
+                               : fusion_pipelines.qwen4_mhc_up_premix_m8_both_prescale)
+                     : (m_gt_8 ? fusion_pipelines.qwen4_mhc_up_premix_m16_down_prescale
+                               : fusion_pipelines.qwen4_mhc_up_premix_m8_down_prescale))
+      : (up_prescale ? (m_gt_8 ? fusion_pipelines.qwen4_mhc_up_premix_m16_prescale
+                               : fusion_pipelines.qwen4_mhc_up_premix_m8_prescale)
+                     : (m_gt_8 ? fusion_pipelines.qwen4_mhc_up_premix_m16
+                               : fusion_pipelines.qwen4_mhc_up_premix_m8));
   return {
       copy_bytes,
       down_k.get(device, fusion_pipelines.lib),
@@ -621,21 +632,29 @@ mx::array materialize_aligned(
   return materialize_aligned(encoder, pipelines.copy_bytes, a, alignment, copied);
 }
 
+constexpr uint32_t kWeightErrIncludeNormFlag = 1u << 31;
+
 class NaxWeightErrPrim : public mx::Primitive {
  public:
-  NaxWeightErrPrim(mx::Stream stream, uint32_t k_split)
-      : Primitive(stream), k_split_(std::max<uint32_t>(k_split, 1u)) {}
+  NaxWeightErrPrim(mx::Stream stream, uint32_t k_split, bool include_norm = false)
+      : Primitive(stream),
+        k_split_(std::max<uint32_t>(k_split, 1u)),
+        include_norm_(include_norm) {}
 
   const char* name() const override { return "OrtMlxNaxWeightErr"; }
 
   bool is_equivalent(const mx::Primitive& other) const override {
     const auto* rhs = dynamic_cast<const NaxWeightErrPrim*>(&other);
-    return rhs && k_split_ == rhs->k_split_;
+    return rhs && k_split_ == rhs->k_split_ && include_norm_ == rhs->include_norm_;
   }
 
   std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
     const auto& s_shape = inputs[1].shape();
-    mx::Shape out(s_shape.begin(), s_shape.end() - 1);
+    mx::Shape out;
+    if (include_norm_) {
+      out.push_back(2);
+    }
+    out.insert(out.end(), s_shape.begin(), s_shape.end() - 1);
     return {std::move(out)};
   }
 
@@ -662,7 +681,7 @@ class NaxWeightErrPrim : public mx::Primitive {
 
     auto& out = outputs[0];
     out.set_data(mx::allocator::malloc(out.nbytes()));
-    const size_t total_rows = out.size();
+    const size_t total_rows = include_norm_ ? (out.size() / 2) : out.size();
     if (total_rows == 0) {
       return;
     }
@@ -686,7 +705,7 @@ class NaxWeightErrPrim : public mx::Primitive {
         static_cast<uint32_t>(total_rows),
         static_cast<uint32_t>(s.shape(-1)),
         k_split_,
-        0u};
+        include_norm_ ? 1u : 0u};
     encoder.set_compute_pipeline_state(err_pso);
     encoder.set_input_array(w_al, 0);
     encoder.set_input_array(s, 1);
@@ -697,6 +716,7 @@ class NaxWeightErrPrim : public mx::Primitive {
 
  private:
   uint32_t k_split_;
+  bool include_norm_;
 };
 
 mx::array make_weight_err_array(
@@ -717,11 +737,17 @@ mx::array make_weight_err_array(
     auto& device = mx::metal::device(execution.device);
     load_nax_weight_err_pso(device);
   }
-  mx::Shape out_shape(s.shape().begin(), s.shape().end() - 1);
+  const bool include_norm = (k_split & kWeightErrIncludeNormFlag) != 0u;
+  const uint32_t split = k_split & ~kWeightErrIncludeNormFlag;
+  mx::Shape out_shape;
+  if (include_norm) {
+    out_shape.push_back(2);
+  }
+  out_shape.insert(out_shape.end(), s.shape().begin(), s.shape().end() - 1);
   return mx::array(
       std::move(out_shape),
       mx::float16,
-      std::make_shared<NaxWeightErrPrim>(execution, k_split),
+      std::make_shared<NaxWeightErrPrim>(execution, split, include_norm),
       {w, s});
 }
 
@@ -736,13 +762,19 @@ mx::array resolve_optional_weight_err(
   if (!prescale) {
     return s;
   }
+  const bool allow_norm = (k_split & kWeightErrIncludeNormFlag) != 0u;
   if (cw_in.ctx != nullptr) {
     auto cw = mx::contiguous(*static_cast<const mx::array*>(cw_in.ctx), false, execution);
-    if (cw.dtype() != mx::float16 || cw.ndim() != s.ndim() - 1) {
-      throw std::invalid_argument(std::string(op_name) + ": invalid c_w rank or dtype");
+    if (cw.dtype() != mx::float16) {
+      throw std::invalid_argument(std::string(op_name) + ": invalid c_w dtype");
     }
-    for (int i = 0; i < cw.ndim(); ++i) {
-      if (cw.shape(i) != s.shape(i)) {
+    const bool is_with_norm = allow_norm && cw.ndim() == s.ndim() && cw.shape(0) == 2;
+    const int offset = is_with_norm ? 1 : 0;
+    if (!is_with_norm && cw.ndim() != s.ndim() - 1) {
+      throw std::invalid_argument(std::string(op_name) + ": invalid c_w rank");
+    }
+    for (int i = 0; i < s.ndim() - 1; ++i) {
+      if (cw.shape(i + offset) != s.shape(i)) {
         throw std::invalid_argument(std::string(op_name) + ": c_w shape mismatch");
       }
     }
@@ -3857,9 +3889,15 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
          !inputs[5].flags().row_contiguous)) {
       throw std::runtime_error("Qwen4MhcPre invalid c_w_down tensor contract");
     }
-    if (up_prescale &&
-        (inputs[6].ndim() != 1 || inputs[6].dtype() != mx::float16 || inputs[6].shape(0) != 8192 ||
-         !inputs[6].flags().row_contiguous)) {
+    const bool has_w_up_norm =
+        inputs[6].ndim() == 2 && inputs[6].dtype() == mx::float16 &&
+        inputs[6].shape(0) == 2 && inputs[6].shape(1) == 8192 &&
+        inputs[6].flags().row_contiguous;
+    const bool has_cw_up =
+        has_w_up_norm ||
+        (inputs[6].ndim() == 1 && inputs[6].dtype() == mx::float16 &&
+         inputs[6].shape(0) == 8192 && inputs[6].flags().row_contiguous);
+    if (up_prescale && !has_cw_up) {
       throw std::runtime_error("Qwen4MhcPre invalid c_w_up tensor contract");
     }
     auto& out_mixed = outputs[0];
@@ -3905,8 +3943,9 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
     encoder.dispatch_threadgroups({9u, split_k, m_tiles}, {down_threads, 1u, 1u});
     encoder.barrier();
 
-    // `p_up.K` carries the runtime `down_prescaled` flag (1u when down ran with PRESCALE=true).
-    NaxMatMulParams p_up{static_cast<uint32_t>(t), down_prescale ? 1u : 0u, 8192u, 8u};
+    const uint32_t up_flags =
+        (down_prescale ? 1u : 0u) | ((down_prescale && has_w_up_norm) ? 2u : 0u);
+    NaxMatMulParams p_up{static_cast<uint32_t>(t), up_flags, 8192u, 8u};
     encoder.set_compute_pipeline_state(mhc_psos.up);
     encoder.set_input_array(hn, 0);
     encoder.set_input_array(part_buf, 1);
@@ -3918,7 +3957,8 @@ class Qwen4MhcPrePrim final : public mx::Primitive {
     encoder.set_input_array(w_down, 7);
     encoder.set_input_array(inputs[2], 8);
     encoder.set_input_array(down_prescale ? inputs[5] : inputs[2], 9);
-    encoder.set_input_array(up_prescale ? inputs[6] : inputs[4], 10);
+    encoder.set_input_array(
+        (up_prescale || (down_prescale && has_w_up_norm)) ? inputs[6] : inputs[4], 10);
     encoder.set_buffer(fixup_buf, 11);
     encoder.dispatch_threadgroups({64u, m_tiles, 1u}, {256u, 1u, 1u});
   }
@@ -3956,6 +3996,7 @@ extern "C" int onnxrt_mlx_qwen4_mhc_pre(
     require_2d(sd, mx::float16, 260, 256, "Qwen4MhcPre", "s_down");
     require_2d(wu, mx::uint32, 8192, 32, "Qwen4MhcPre", "w_up");
     require_2d(su, mx::float16, 8192, 8, "Qwen4MhcPre", "s_up");
+    prescale_mask &= kMhcPrePrescaleAll;
     if (t > 0) {
       auto& device = mx::metal::device(execution.device);
       const auto& fusion_pipelines = load_nax_qwen4_fusion_pipelines(device);
@@ -3966,7 +4007,13 @@ extern "C" int onnxrt_mlx_qwen4_mhc_pre(
     auto cw_down = resolve_optional_weight_err(
         c_w_down_in, wd, sd, 32u, down_prescale, execution, "Qwen4MhcPre");
     auto cw_up = resolve_optional_weight_err(
-        c_w_up_in, wu, su, 2u, up_prescale, execution, "Qwen4MhcPre");
+        c_w_up_in,
+        wu,
+        su,
+        (down_prescale || c_w_up_in.ctx != nullptr) ? (2u | kWeightErrIncludeNormFlag) : 2u,
+        up_prescale || down_prescale,
+        execution,
+        "Qwen4MhcPre");
     mx::Shape s0{static_cast<int>(t), 2048};
     auto s1 = replace_last_dim(hn.shape(), 4);
     auto outs = mx::array::make_arrays(
@@ -4085,7 +4132,6 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     const auto& fc2_w = inputs[13];
     const auto& fc2_s = inputs[14];
     const auto& sh_gu_cw = inputs[15];
-    const auto& router_cw = inputs[16];
     const auto& sh_dn_cw = inputs[17];
     const auto& fc1_cw = inputs[18];
     const auto& fc2_cw = inputs[19];
@@ -4096,9 +4142,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     const bool fc2_prescale = (prescale_mask_ & kMoeBlockPrescaleFc2) != 0u;
     if (pre_prescale &&
         (sh_gu_cw.ndim() != 1 || sh_gu_cw.dtype() != mx::float16 || sh_gu_cw.shape(0) != 1024 ||
-         !sh_gu_cw.flags().row_contiguous || router_cw.ndim() != 1 ||
-         router_cw.dtype() != mx::float16 || router_cw.shape(0) != 256 ||
-         !router_cw.flags().row_contiguous)) {
+         !sh_gu_cw.flags().row_contiguous)) {
       throw std::runtime_error("Qwen4MoeBlockPrim invalid pre c_w tensor contract");
     }
     if (sh_dn_prescale &&
@@ -4228,7 +4272,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
       encoder.set_output_array(scratch, 9, off_gate_raw);
       encoder.set_bytes(tu, 10);
       encoder.set_input_array(pre_prescale ? sh_gu_cw : sh_gu_s, 11);
-      encoder.set_input_array(pre_prescale ? router_cw : router_s, 12);
+      encoder.set_input_array(router_s, 12);
       encoder.set_buffer(fixup_buf, 13);
       if (pre_prescale) {
         encoder.set_output_array(scratch, 14, off_x_norm);
@@ -4409,7 +4453,7 @@ class Qwen4MoeBlockPrim : public mx::Primitive {
     encoder.set_output_array(gate_raw, 9);
     encoder.set_bytes(tu, 10);
     encoder.set_input_array(pre_prescale ? sh_gu_cw : sh_gu_s, 11);
-    encoder.set_input_array(pre_prescale ? router_cw : router_s, 12);
+    encoder.set_input_array(router_s, 12);
     encoder.set_buffer(fixup_buf, 13);
     encoder.set_output_array(x_norm, 14);
     encoder.dispatch_threadgroups({25, m_tiles, 1}, {256, 1, 1});
@@ -4610,8 +4654,8 @@ extern "C" int onnxrt_mlx_qwen4_moe_block(
     const bool fc2_prescale = (prescale_mask & kMoeBlockPrescaleFc2) != 0u;
     auto sh_gu_cw = resolve_optional_weight_err(
         sh_gu_cw_in, sh_gu_w, sh_gu_s, 8u, pre_prescale, execution, "Qwen4MoeBlock");
-    auto router_cw = resolve_optional_weight_err(
-        router_cw_in, router_w, router_s, 8u, pre_prescale, execution, "Qwen4MoeBlock");
+    (void)router_cw_in;
+    auto router_cw = router_s;
     auto sh_dn_cw = resolve_optional_weight_err(
         sh_dn_cw_in, sh_dn_w, sh_dn_s, 8u, sh_dn_prescale, execution, "Qwen4MoeBlock");
     auto fc1_cw = resolve_optional_weight_err(
