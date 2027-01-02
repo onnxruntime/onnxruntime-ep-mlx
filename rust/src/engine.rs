@@ -4373,29 +4373,45 @@ impl<'a> TranslationContext<'a> {
                     fn collect_live_node_deps<'b>(
                         nodes: &'b [NodeDesc],
                         live: &mut HashSet<&'b str>,
+                        data_live: &mut HashSet<&'b str>,
                     ) {
                         for rem in nodes {
+                            let metadata_only = matches!(rem.domain.as_str(), "" | "ai.onnx")
+                                && matches!(rem.op_type.as_str(), "Shape" | "Size")
+                                && rem.packed_weight.is_none()
+                                && rem.qdq.is_none()
+                                && rem.lut4.is_none();
                             rem.visit_runtime_dependencies(&mut |dep| {
                                 if !dep.name.is_empty() {
                                     live.insert(dep.name.as_str());
+                                    if !metadata_only {
+                                        data_live.insert(dep.name.as_str());
+                                    }
                                 }
                             });
                             for sg in &rem.subgraphs {
                                 for out_name in &sg.output_names {
                                     if !out_name.is_empty() {
                                         live.insert(out_name.as_str());
+                                        data_live.insert(out_name.as_str());
                                     }
                                 }
-                                collect_live_node_deps(&sg.nodes, live);
+                                collect_live_node_deps(&sg.nodes, live, data_live);
                             }
                         }
                     }
                     let mut live_names: HashSet<&str> = HashSet::new();
-                    collect_live_node_deps(&nodes[idx + 1..], &mut live_names);
+                    let mut data_live_names: HashSet<&str> = HashSet::new();
+                    collect_live_node_deps(
+                        &nodes[idx + 1..],
+                        &mut live_names,
+                        &mut data_live_names,
+                    );
                     for prev in &nodes[..=idx] {
                         for o in &prev.outputs {
                             if o.external && !self.patched_alias_outputs.contains(&o.name) {
                                 live_names.insert(o.name.as_str());
+                                data_live_names.insert(o.name.as_str());
                             }
                         }
                     }
@@ -4403,7 +4419,7 @@ impl<'a> TranslationContext<'a> {
                     let mut chunk_out_ptrs: HashSet<usize> = HashSet::new();
                     for prev in &nodes[chunk_start..=idx] {
                         for o in &prev.outputs {
-                            if live_names.contains(o.name.as_str())
+                            if data_live_names.contains(o.name.as_str())
                                 && let Some(&a) = self.env.get(&o.name)
                                 && chunk_out_ptrs.insert(a.ctx as usize)
                             {
@@ -6313,6 +6329,65 @@ mod tests {
         unsafe { mlxsys::mlx_synchronize(gpu.as_raw()) };
         drop(pending);
         drop(ctx_full);
+
+        let mut metadata_nodes = make_nodes();
+        for name in ["shape_only_product", "data_product"] {
+            let mut prod = node("MatMul", &["x", "column"], name);
+            prod.outputs[0].external = false;
+            metadata_nodes.insert(0, prod);
+        }
+        let mut shape = node("Shape", &["shape_only_product"], "product_shape");
+        shape.outputs[0].otype = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        metadata_nodes.push(shape);
+        let mut size = node("Size", &["shape_only_product"], "product_size");
+        size.outputs[0].otype = ort::ONNXTensorElementDataType_ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        metadata_nodes.push(size);
+        metadata_nodes.push(node("Neg", &["data_product"], "negative_product"));
+        let mut plan_metadata = Plan::new(vec![]);
+        let mut ctx_metadata = TranslationContext::new(
+            &mut plan_metadata,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            gpu.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        seed_env(&mut ctx_metadata);
+        let column = ctx_metadata.keep(Array::from_data(
+            [2.0f32; 32].as_ptr().cast(),
+            &[32, 1],
+            mlxsys::mlx_dtype__MLX_FLOAT32,
+        ));
+        ctx_metadata.env.insert("column".into(), column);
+        ctx_metadata
+            .translate_nodes_inner(&metadata_nodes, true, 1)
+            .unwrap();
+        assert_eq!(ctx_metadata.async_eval_flush_count, 1);
+        crate::mlx::synchronize(gpu.as_raw()).unwrap();
+        let pending = ctx_metadata.take_in_flight_async_eval_roots();
+        for (name, expected_available) in [("shape_only_product", false), ("data_product", true)] {
+            let mut available = false;
+            let value = ctx_metadata.env[name];
+            assert_eq!(
+                unsafe { mlxsys::_mlx_array_is_available(&mut available, value) },
+                0
+            );
+            assert_eq!(available, expected_available, "{name}");
+        }
+        let mut outputs = VectorArray::new();
+        outputs.append(ctx_metadata.env["product_shape"]);
+        outputs.append(ctx_metadata.env["product_size"]);
+        outputs.append(ctx_metadata.env["negative_product"]);
+        crate::mlx::eval(&outputs).unwrap();
+        unsafe {
+            let shape = mlxsys::mlx_array_data_int64(ctx_metadata.env["product_shape"]);
+            assert_eq!(std::slice::from_raw_parts(shape, 2), &[1, 1]);
+            let size = mlxsys::mlx_array_data_int64(ctx_metadata.env["product_size"]);
+            assert_eq!(*size, 1);
+            let neg = mlxsys::mlx_array_data_float32(ctx_metadata.env["negative_product"]);
+            assert_eq!(*neg, -64.0);
+        }
+        drop(pending);
+        drop(ctx_metadata);
 
         // Default cadence (`stream_qmoe_every() == 20`): 20 QMoE nodes + >32 tail nodes
         // (>= 128 total) triggers a mid-graph flush and matches non-streaming output exactly.

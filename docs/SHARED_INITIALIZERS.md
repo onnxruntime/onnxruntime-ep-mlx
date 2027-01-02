@@ -31,11 +31,13 @@ control. Compilation hashes large initializers using ARM SHA-256 dispatch;
 subsequent runs use each plan's cached handles. Small constants, live inputs and
 derived layout/quantization caches keep their existing paths.
 
-For large external-data initializers, set
-`ONNXRUNTIME_EP_MLX_SHARED_MMAP_MIN_BYTES=<bytes>` (positive integer, disabled
-when unset or `0`) to map read-only ranges of at least that byte size with
-`MAP_SHARED` instead of `MAP_PRIVATE`. This allows the OS to share clean
-file-backed pages across processes and reclaim them under memory pressure.
+For external-data initializers (`>= 4096` bytes), read-only ranges are mapped
+with `MAP_SHARED` by default so the OS can share clean file-backed pages across
+processes and reclaim them under memory pressure without swapping. Set
+`ONNXRUNTIME_EP_MLX_SHARED_MMAP_MIN_BYTES=0` to revert to `MAP_PRIVATE`, or set
+a larger positive byte threshold to restrict `MAP_SHARED` to larger tensors. Do
+not modify or replace the backing external-data file in place while a session
+using it is live.
 
 ## Full-task timing and memory
 

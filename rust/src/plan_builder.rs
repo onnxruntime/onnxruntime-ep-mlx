@@ -885,10 +885,8 @@ unsafe fn map_external(
     if bytes != expected || bytes < 4096 || !offset.is_multiple_of(element_align as u64) {
         return None;
     }
-    let shared_min_bytes = std::env::var("ONNXRUNTIME_EP_MLX_SHARED_MMAP_MIN_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&v| v > 0);
+    let env_val = std::env::var("ONNXRUNTIME_EP_MLX_SHARED_MMAP_MIN_BYTES").ok();
+    let shared_min_bytes = shared_mmap_min_bytes(env_val.as_deref());
     let shared = shared_min_bytes.is_some_and(|min_bytes| bytes >= min_bytes);
     if shared {
         log::debug!("MLX: shared read-only initializer {name} ({bytes} bytes)");
@@ -899,6 +897,13 @@ unsafe fn map_external(
             log::debug!("MLX: initializer {name} uses ORT loading: {error}");
             None
         }
+    }
+}
+
+fn shared_mmap_min_bytes(env_val: Option<&str>) -> Option<usize> {
+    match env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Some(4096),
+        Some(raw) => raw.parse::<usize>().ok().filter(|&v| v > 0),
     }
 }
 
@@ -1212,6 +1217,16 @@ mod tests {
         assert!(!crate::compiled::decode_enabled(false, nodes));
         assert!(!crate::compiled::prefill_enabled(false, nodes));
         assert!(!crate::compiled::general_enabled(false, nodes));
+    }
+
+    #[test]
+    fn shared_mmap_min_bytes_defaults_on_and_supports_opt_out() {
+        assert_eq!(shared_mmap_min_bytes(None), Some(4096));
+        assert_eq!(shared_mmap_min_bytes(Some("")), Some(4096));
+        assert_eq!(shared_mmap_min_bytes(Some("   ")), Some(4096));
+        assert_eq!(shared_mmap_min_bytes(Some("0")), None);
+        assert_eq!(shared_mmap_min_bytes(Some("invalid")), None);
+        assert_eq!(shared_mmap_min_bytes(Some("1048576")), Some(1_048_576));
     }
 
     #[test]
