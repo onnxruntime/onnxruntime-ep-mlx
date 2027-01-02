@@ -542,8 +542,8 @@ class Int8PagedDecodeNax : public mx::Primitive {
             scale_,
             scale_ * kLog2E,
             record_fast_stats_ ? 1 : 0};
-        mx::array q_scaled({2, kKvHeads, 48, kHeadDim}, mx::float16, nullptr, {});
-        mx::array q_row_scale({3, kKvHeads, 48}, mx::float32, nullptr, {});
+        mx::array q_scaled({kKvHeads, 3, 48, kHeadDim}, mx::int8, nullptr, {});
+        mx::array q_row_scale({kKvHeads, 48, 2}, mx::float32, nullptr, {});
         mx::array partials({kQueryHeads, nq, partitions_, kHeadDim}, mx::float32, nullptr, {});
         mx::array sums({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
         mx::array maxima({kQueryHeads, nq, partitions_}, mx::float32, nullptr, {});
@@ -605,7 +605,8 @@ class Int8PagedDecodeNax : public mx::Primitive {
         encoder.set_input_array(aligned[8], 13);
         encoder.set_bytes(fast_params, 14);
         encoder.set_output_array(fast_stats, 15);
-        encoder.dispatch_threadgroups({kKvHeads, 1, static_cast<size_t>(partitions_)}, {256, 1, 1});
+        encoder.dispatch_threadgroups(
+            {kKvHeads, 1, static_cast<size_t>(partitions_)}, {256, 1, 1});
 
         encoder.set_compute_pipeline_state(fast->dec_reduce_fast);
         encoder.set_input_array(partials, 0);
@@ -617,6 +618,7 @@ class Int8PagedDecodeNax : public mx::Primitive {
         encoder.set_output_array(out, 6);
         encoder.set_output_array(need_exact_row, 7);
         encoder.set_bytes(fast_params, 8);
+        encoder.set_input_array(q_row_scale, 9);
         encoder.dispatch_threadgroups({kQueryHeads, static_cast<size_t>(nq), 1}, {256, 1, 1});
 
         encoder.barrier();
@@ -637,6 +639,9 @@ class Int8PagedDecodeNax : public mx::Primitive {
         encoder.set_bytes(overlay_params, 11);
         encoder.dispatch_threadgroups({kQueryHeads, static_cast<size_t>(nq), 1}, {32, 1, 1});
         return;
+      }
+      if (record_fast_stats_) {
+        throw std::runtime_error("INT8 NAX fast stats unavailable because fast pipeline failed to load");
       }
       // Fast pipeline unavailable: fall through to compensated NAX (mode 0) so flagged rows
       // still receive the exact DF overlay below.
@@ -815,8 +820,8 @@ class Int8PagedPrefillNax : public mx::Primitive {
       return {out_shape, {(nq_pad / 8) * kKvHeads, 3}, {kQueryHeads, inputs[0].shape(2)}};
     }
     if (record_fast_stats_) {
-      const int nq_pad = ((inputs[0].shape(2) + 7) / 8) * 8;
-      return {out_shape, {kQueryHeads, inputs[0].shape(2)}, {(nq_pad / 8) * kKvHeads, 3}};
+      const int q_tiles = (inputs[0].shape(2) + 7) / 8;
+      return {out_shape, {kQueryHeads, inputs[0].shape(2)}, {q_tiles * kKvHeads, 3}};
     }
     if (record_need_exact_) {
       return {out_shape, {kQueryHeads, inputs[0].shape(2)}};
@@ -933,8 +938,9 @@ class Int8PagedPrefillNax : public mx::Primitive {
             scale_,
             scale_ * kLog2E,
             record_fast_stats_ ? 1 : 0};
-        mx::array q_scaled({2, kKvHeads, nq_pad * 6, kHeadDim}, mx::float16, nullptr, {});
-        mx::array q_row_scale({3, kKvHeads, nq_pad * 6}, mx::float32, nullptr, {});
+        const int q_tiles = nq_pad / 8;
+        mx::array q_scaled({kKvHeads, q_tiles, 3, 48, kHeadDim}, mx::int8, nullptr, {});
+        mx::array q_row_scale({kKvHeads, q_tiles * 48, 2}, mx::float32, nullptr, {});
         mx::array fast_stats_tmp({4}, mx::uint32, nullptr, {});
         if (record_fast_stats_) {
           outputs[2].set_data(mx::allocator::malloc(outputs[2].nbytes()));
@@ -975,11 +981,14 @@ class Int8PagedPrefillNax : public mx::Primitive {
         encoder.set_output_array(need_exact_row, 10);
         encoder.set_bytes(fast_params, 11);
         encoder.set_output_array(fast_stats, 12);
-        encoder.dispatch_threadgroups({q_blks, kKvHeads, 1}, {256, 1, 1});
+        encoder.dispatch_threadgroups({static_cast<size_t>(q_tiles), kKvHeads, 1}, {256, 1, 1});
 
         encoder.barrier();
         dispatch_pref_exact_df(std::min<size_t>(static_cast<size_t>(nq), 64));
         return;
+      }
+      if (record_fast_stats_) {
+        throw std::runtime_error("INT8 NAX fast stats unavailable because fast pipeline failed to load");
       }
       // Fast pipeline unavailable: fall through to compensated NAX (mode 0) so flagged rows
       // still receive the exact DF overlay below.
@@ -1061,10 +1070,12 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
 
   std::vector<mx::Shape> output_shapes(const std::vector<mx::array>& inputs) override {
     const int nq = inputs[0].shape(2);
+    if (fast_mode_) {
+      const int q_tiles = is_prefill_ ? ((nq + 7) / 8) : 1;
+      return {{kKvHeads, q_tiles * 48, 2}, {kQueryHeads, nq}};
+    }
     const int nq_pad = is_prefill_ ? ((nq + 7) / 8) * 8 : 8;
-    const mx::Shape scale_shape =
-        fast_mode_ ? mx::Shape{3, kKvHeads, nq_pad * 6} : mx::Shape{kKvHeads, nq_pad * 6};
-    return {scale_shape, {kQueryHeads, nq}};
+    return {{kKvHeads, nq_pad * 6}, {kQueryHeads, nq}};
   }
 
   void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
@@ -1113,10 +1124,11 @@ class Int8NaxPrescaleProbe : public mx::Primitive {
     need_exact_row.set_data(mx::allocator::malloc(need_exact_row.nbytes()));
 
     const int nq_pad = is_prefill_ ? ((nq + 7) / 8) * 8 : 8;
+    const int q_tiles = is_prefill_ ? (nq_pad / 8) : 1;
     mx::array q_scaled(
-        fast_mode_ ? mx::Shape{2, kKvHeads, nq_pad * 6, kHeadDim}
+        fast_mode_ ? mx::Shape{kKvHeads, q_tiles, 3, 48, kHeadDim}
                    : mx::Shape{3, kKvHeads, nq_pad * 6, kHeadDim},
-        mx::float16,
+        fast_mode_ ? mx::int8 : mx::float16,
         nullptr,
         {});
     q_scaled.set_data(mx::allocator::malloc(q_scaled.nbytes()));
@@ -1481,8 +1493,9 @@ extern "C" int onnxrt_mlx_int8_nax_prescale_probe_fast(
     const int nq = inputs[0].shape(2);
     const bool pref = (is_prefill != 0);
     const int nq_pad = pref ? ((nq + 7) / 8) * 8 : 8;
+    const int q_tiles = pref ? (nq_pad / 8) : 1;
     auto outs = mx::array::make_arrays(
-        {{3, kKvHeads, nq_pad * 6}, {kQueryHeads, nq}},
+        {{kKvHeads, q_tiles * 48, 2}, {kQueryHeads, nq}},
         {mx::float32, mx::uint8},
         std::make_shared<Int8NaxPrescaleProbe>(execution, scale, pref, /*fast_mode=*/true),
         std::move(inputs));
@@ -1613,6 +1626,11 @@ extern "C" int onnxrt_mlx_int8_nax_fast_stats_probe(
 #ifdef ORT_MLX_HAS_METAL4_NAX
   try {
     const auto execution = *static_cast<const mx::Stream*>(stream.ctx);
+    auto& device = mx::metal::device(execution.device);
+    if (!try_load_nax_fast_pipelines(device)) {
+      write_error(error, error_len, "INT8 NAX fast stats unavailable: fast pipeline failed to load");
+      return 1;
+    }
     std::vector<mx::array> inputs;
     inputs.reserve(9);
     for (int i = 0; i < 9; ++i) {
@@ -1624,12 +1642,12 @@ extern "C" int onnxrt_mlx_int8_nax_fast_stats_probe(
       }
     }
     const int nq = inputs[0].shape(2);
+    const int q_tiles = (is_prefill != 0) ? ((nq + 7) / 8) : 1;
     const mx::Shape out_shape{nq, inputs[0].shape(1) * inputs[0].shape(3)};
     std::vector<mx::array> outs;
     if (is_prefill != 0) {
-      const int nq_pad = ((nq + 7) / 8) * 8;
       outs = mx::array::make_arrays(
-          {out_shape, {kQueryHeads, nq}, {(nq_pad / 8) * kKvHeads, 3}},
+          {out_shape, {kQueryHeads, nq}, {q_tiles * kKvHeads, 3}},
           {mx::float16, mx::uint8, mx::uint32},
           std::make_shared<Int8PagedPrefillNax>(
               execution,
