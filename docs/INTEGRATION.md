@@ -88,6 +88,14 @@ attends over the past view and the new row with an EP-local Metal kernel
 the prefix each token; set `ONNXRUNTIME_EP_MLX_NO_DECODE_ATTENTION=1` to use
 concatenation and MLX SDPA.
 
+On Apple Silicon GPUs with Metal 4.0 NAX support, INT8 paged attention uses the
+single-pass FP16-probability NAX fast path by default (with per-row prescale
+and post-PV underflow/cancellation guards that fall back to the exact
+double-float overlay when needed). Disable it per session with
+`ep.mlx.int8_nax_fast=0` (session config takes precedence over the environment)
+or process-wide with `ONNXRUNTIME_EP_MLX_INT8_NAX_FAST=0` to use the
+compensated NAX kernels instead.
+
 ## Compilation and precision
 
 Supported ONNX regions become MLX graphs with reusable compiled closures;

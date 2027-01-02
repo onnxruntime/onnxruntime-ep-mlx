@@ -74,6 +74,28 @@ pub(crate) unsafe fn boolean(
     }
 }
 
+fn parse_env_default_on(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|v| {
+        v.to_str().is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+    })
+}
+
+/// Resolves a default-on boolean feature toggle: an explicit session option takes precedence;
+/// otherwise the named environment variable disables the feature on `0`/`false`/`off`/`no`.
+pub(crate) fn env_flag_default_on(name: &str) -> bool {
+    parse_env_default_on(std::env::var_os(name).as_deref())
+}
+
+/// Resolves a default-on boolean setting where a session option overrides an environment variable.
+pub(crate) fn session_or_env_default_on(session_override: Option<bool>, env_name: &str) -> bool {
+    session_override.unwrap_or_else(|| env_flag_default_on(env_name))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SessionExecutionMode {
     Sequential,
@@ -125,7 +147,7 @@ pub(crate) unsafe fn session_execution_mode(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_parallel_mode_str, is_sequential_mode_str, parse_bool};
+    use super::{is_parallel_mode_str, is_sequential_mode_str, parse_bool, parse_env_default_on};
 
     #[test]
     fn boolean_settings_accept_only_zero_and_one() {
@@ -133,6 +155,18 @@ mod tests {
         assert_eq!(parse_bool("1"), Ok(true));
         for value in ["", "true", "false", "2", "-1", " 1", "01"] {
             assert!(parse_bool(value).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn env_default_on_parser_disables_only_explicit_falsy_values() {
+        use std::ffi::OsStr;
+        assert!(parse_env_default_on(None));
+        for on in ["", "1", "true", "TRUE", "on", "yes", "  1  "] {
+            assert!(parse_env_default_on(Some(OsStr::new(on))), "{on:?}");
+        }
+        for off in ["0", "false", "FALSE", "off", "OFF", "no", "NO", " 0 "] {
+            assert!(!parse_env_default_on(Some(OsStr::new(off))), "{off:?}");
         }
     }
 

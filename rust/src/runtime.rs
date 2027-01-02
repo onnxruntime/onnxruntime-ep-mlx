@@ -141,13 +141,14 @@ impl Drop for ParallelWorker {
 /// Session-owned execution settings copied into each fused plan.
 pub(crate) struct CompileOptions {
     pub enable_compile: bool,
+    pub int8_nax_fast: Option<bool>,
     pub quarantine: Arc<SessionQuarantine>,
     pub shadow: Arc<ShadowPipeline>,
     pub parallel_worker: Option<Arc<ParallelWorker>>,
 }
 
 impl CompileOptions {
-    /// Apply the session-wide off switch to every capture family before publishing a plan.
+    /// Apply session-wide configuration overrides before publishing a plan.
     pub(crate) fn apply(&self, plan: &mut Plan) {
         if !self.enable_compile {
             plan.compiled.enabled = false;
@@ -155,6 +156,7 @@ impl CompileOptions {
             plan.general.enabled = false;
             plan.regional = None;
         }
+        plan.int8_nax_fast_override = self.int8_nax_fast;
     }
 }
 

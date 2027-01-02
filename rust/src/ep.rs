@@ -15,6 +15,12 @@ use crate::runtime::{ParallelWorker, SessionQuarantine};
 use crate::shadow::ShadowPipeline;
 use crate::sys::ort;
 
+pub struct SessionConfig {
+    pub enable_compile: bool,
+    pub int8_nax_fast: Option<bool>,
+    pub execution_mode: SessionExecutionMode,
+}
+
 #[repr(C)]
 pub struct MlxEp {
     base: ort::OrtEp,
@@ -22,6 +28,7 @@ pub struct MlxEp {
     ep_api: *const ort::OrtEpApi,
     name: CString,
     enable_compile: bool,
+    int8_nax_fast: Option<bool>,
     memory_info: *mut ort::OrtMemoryInfo,
     quarantine: Arc<SessionQuarantine>,
     shadow: Arc<ShadowPipeline>,
@@ -34,8 +41,7 @@ impl MlxEp {
         ep_api: *const ort::OrtEpApi,
         name: &CStr,
         _logger: *const ort::OrtLogger,
-        enable_compile: bool,
-        execution_mode: SessionExecutionMode,
+        config: SessionConfig,
         memory_info: *mut ort::OrtMemoryInfo,
     ) -> Box<Self> {
         let mut base: ort::OrtEp = unsafe { std::mem::zeroed() };
@@ -48,19 +54,20 @@ impl MlxEp {
         base.OnRunStart = Some(on_run_start);
         base.OnRunEnd = Some(on_run_end);
         let shadow = Arc::new(ShadowPipeline::new());
-        if execution_mode != SessionExecutionMode::Sequential {
+        if config.execution_mode != SessionExecutionMode::Sequential {
             // Non-sequential execution modes (including `ORT_PARALLEL`) may dispatch subgraphs
             // across worker threads; disable cross-subgraph shadowing before execution.
             shadow.mark_ineligible();
         }
-        let parallel_worker = (execution_mode == SessionExecutionMode::Parallel)
+        let parallel_worker = (config.execution_mode == SessionExecutionMode::Parallel)
             .then(|| Arc::new(ParallelWorker::new()));
         Box::new(Self {
             base,
             ort_api,
             ep_api,
             name: name.to_owned(),
-            enable_compile,
+            enable_compile: config.enable_compile,
+            int8_nax_fast: config.int8_nax_fast,
             memory_info,
             quarantine: Arc::new(SessionQuarantine::new()),
             shadow,
@@ -190,6 +197,7 @@ unsafe extern "C" fn compile(
                 ep.ort_api,
                 crate::runtime::CompileOptions {
                     enable_compile: ep.enable_compile,
+                    int8_nax_fast: ep.int8_nax_fast,
                     quarantine: Arc::clone(&ep.quarantine),
                     shadow: Arc::clone(&ep.shadow),
                     parallel_worker: ep.parallel_worker.clone(),

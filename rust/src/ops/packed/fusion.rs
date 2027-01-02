@@ -2313,11 +2313,17 @@ mod certification_tests {
                                     * dense[((expert * n + col) * k + i) as usize]
                             })
                             .sum();
+                        let tol = if force_dense_fallback && rows > 4 {
+                            // Dense FP32 `mlx_matmul` fallback uses hardware TF32 (10-bit
+                            // mantissa) on Apple M5 / Metal 4.0 NAX GPUs.
+                            2e-3
+                        } else {
+                            2e-5
+                        };
+                        let got = actual[((row * selections + slot) * n + col) as usize];
                         assert!(
-                            (actual[((row * selections + slot) * n + col) as usize] - expected)
-                                .abs()
-                                < 2e-5,
-                            "S={rows}, step={step}, row={row}, slot={slot}, col={col}"
+                            (got - expected).abs() < tol,
+                            "S={rows}, step={step}, row={row}, slot={slot}, col={col}, got={got}, expected={expected}"
                         );
                     }
                 }

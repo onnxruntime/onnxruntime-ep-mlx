@@ -682,6 +682,8 @@ pub struct Plan {
     /// Precomputed top-level value-preserving reshape outputs (`output_name -> boundary CtxInput`),
     /// kept available even while `execute()` temporarily takes `self.plan.nodes`.
     pub(crate) reshaped_boundary_inputs: HashMap<String, TensorRef>,
+    /// Optional per-session override for `ep.mlx.int8_nax_fast` (`None` defers to env/default-on).
+    pub(crate) int8_nax_fast_override: Option<bool>,
 }
 
 #[derive(Default)]
@@ -1097,6 +1099,7 @@ impl Plan {
             shadow_consumer_input_indices: Vec::new(),
             scatter_stats,
             reshaped_boundary_inputs,
+            int8_nax_fast_override: None,
         }
     }
 }
@@ -1439,6 +1442,10 @@ impl<'a> TranslationContext<'a> {
         let is_gpu = kind == mlxsys::mlx_device_type__MLX_GPU;
         self.is_gpu_stream_cache.set(Some((key, is_gpu)));
         Ok(is_gpu)
+    }
+
+    pub(crate) fn int8_nax_fast_override(&self) -> Option<bool> {
+        self.plan.int8_nax_fast_override
     }
 
     fn ensure_ctx_input_addr_ranges(&mut self) -> Option<&[(usize, usize, usize)]> {

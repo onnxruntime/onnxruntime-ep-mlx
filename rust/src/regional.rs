@@ -1044,6 +1044,7 @@ mod tests {
         let mut independent = planned();
         crate::runtime::CompileOptions {
             enable_compile: false,
+            int8_nax_fast: None,
             shadow: std::sync::Arc::new(crate::shadow::ShadowPipeline::new()),
             quarantine: std::sync::Arc::new(crate::runtime::SessionQuarantine::new()),
             parallel_worker: None,
@@ -1058,6 +1059,7 @@ mod tests {
         independent.compiled.enabled = false;
         crate::runtime::CompileOptions {
             enable_compile: true,
+            int8_nax_fast: None,
             shadow: std::sync::Arc::new(crate::shadow::ShadowPipeline::new()),
             quarantine: std::sync::Arc::new(crate::runtime::SessionQuarantine::new()),
             parallel_worker: None,
